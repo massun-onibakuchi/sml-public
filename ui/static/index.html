@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Splendor AI</title>
+  <link rel="stylesheet" href="palette.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-view="start">
+  <section class="view-start" id="view-start" data-testid="view-start">
+    <div class="start-card">
+      <h1 class="start-title">Splendor AI</h1>
+      <p class="start-name" data-testid="start-ai-name">LAPIS</p>
+      <div class="start-actions">
+        <button id="btn-quick" class="primary" data-testid="btn-quick" disabled>Quick Game</button>
+        <button id="btn-custom" data-testid="btn-custom" disabled>Custom Game…</button>
+      </div>
+      <p class="error" id="start-error" data-testid="start-error"></p>
+      <a href="#/about" class="start-about" data-testid="start-about">About LAPIS</a>
+    </div>
+  </section>
+
+  <header class="topbar">
+    <h1><a href="#/" class="home-link" data-testid="link-home">Splendor AI</a></h1>
+    <a href="#/about" class="nav-link" data-testid="link-about">About</a>
+    <div id="status" class="pill" data-testid="status">No match</div>
+    <div id="clock" class="clock" data-testid="clock">--:--</div>
+    <div class="spacer"></div>
+    <button id="btn-settings" data-testid="btn-settings">New match…</button>
+    <button id="btn-start" data-testid="btn-start" disabled>Start</button>
+    <button id="btn-pause" data-testid="btn-pause" disabled>Pause</button>
+  </header>
+  <p class="dealing-note" role="status"><span class="spinner" aria-hidden="true"></span> Dealing the board…</p>
+  <div id="turn" class="turn-banner" role="status" aria-live="polite" data-testid="turn" hidden></div>
+  <div id="seedbar" class="seedbar" data-testid="seedbar"></div>
+  <div id="toast" class="toast" role="alert" data-testid="toast" hidden></div>
+
+  <main class="layout">
+    <section class="board">
+      <div class="review" id="review" data-testid="review">
+        <button id="btn-first" title="First position" data-testid="btn-first">⏮</button>
+        <button id="btn-back" title="Previous position" data-testid="btn-back">◀</button>
+        <span id="review-label" data-testid="review-label">Live</span>
+        <button id="btn-forward" title="Next position" data-testid="btn-forward">▶</button>
+        <button id="btn-live" title="Back to the live position" data-testid="btn-live">Live ⏭</button>
+      </div>
+      <div class="flat-table">
+        <div class="seats" id="far-seats"></div>
+        <div class="supply">
+          <div class="nobles" id="nobles" data-testid="nobles"></div>
+          <div class="market" id="market" data-testid="market"></div>
+          <div class="bank" id="bank" data-testid="bank"></div>
+        </div>
+        <div class="seats" id="near-seat"></div>
+      </div>
+      <div class="table-host" id="table-host" data-testid="table-host"></div>
+      <div class="composer" id="composer" data-testid="composer"></div>
+    </section>
+
+    <aside class="side">
+      <div class="panel" id="ai" data-testid="ai-panel"></div>
+      <div class="panel" id="graph" data-testid="graph-panel"></div>
+      <div class="panel log-panel">
+        <div class="panel-head">
+          <h2>Game log</h2>
+          <div class="exports">
+            <button id="btn-copy-text" data-testid="btn-copy-text">Copy text</button>
+            <button id="btn-copy-json" data-testid="btn-copy-json">Copy JSON</button>
+            <button id="dl-text" data-testid="dl-text">.txt</button>
+            <button id="dl-json" data-testid="dl-json">.json</button>
+          </div>
+        </div>
+        <ol class="log" id="log" data-testid="log"></ol>
+      </div>
+    </aside>
+  </main>
+
+  <article class="view-about" id="view-about" data-testid="view-about">
+    <nav class="about-nav">
+      <a href="#/" data-testid="about-home">← Splendor AI</a>
+      <a href="#/play" class="button" data-testid="about-play">Play LAPIS</a>
+    </nav>
+
+    <header class="about-hero">
+      <p class="about-kicker">Splendor AI</p>
+      <h1>LAPIS</h1>
+      <p class="about-lead">A Splendor AI that learns through self-play, searches ahead, and proves endgame wins.</p>
+    </header>
+
+    <section class="about-section" data-testid="about-spec">
+      <h2>1. Performance and specifications</h2>
+      <table class="spec">
+        <tbody>
+          <tr><th scope="row">Strength</th>
+            <td>An earlier LAPIS model won <strong>51 of 64 games</strong>
+              against the <a href="https://github.com/paytonjjones/splendorust/blob/1828507b8d2f0e02bc03d102b9c6d29a54fa8d57/web/public/champion.json">SplendoRust batch-8 champion</a>
+              on an L4 GPU with two seconds per turn. Endgame proofs cut missed forced wins from <strong>12.3% to 1.2%</strong>.
+              An earlier LAPIS model beat a strong human <strong>2–0</strong>.</td></tr>
+          <tr><th scope="row">Search speed</th>
+            <td><strong>≈ 1,200 simulations/s</strong> on WebGPU (Chromium, Apple M2).</td></tr>
+          <tr><th scope="row">Inference latency</th>
+            <td><strong>≈ 11&nbsp;ms</strong> per position on the same WebGPU setup.</td></tr>
+          <tr><th scope="row">Model</th>
+            <td>A 0.99&nbsp;M-parameter transformer learns from self-play and larger teacher models.
+              It ranks legal moves and estimates the chances of a win, draw or loss.</td></tr>
+          <tr><th scope="row">Thinking engine</th>
+            <td>Chance-aware tree search (PUCT) explores moves with tree reuse and pondering on the opponent's
+              turn. A df-pn prover checks endgames at the root (4 turns, 100,000 nodes).</td></tr>
+        </tbody>
+      </table>
+      <p class="notes">Browser speeds depend on the device and position.</p>
+    </section>
+
+    <section class="about-section" data-testid="about-strengths">
+      <h2>2. What makes it strong</h2>
+
+      <h3>df-pn sure-win prover</h3>
+      <p>In the endgame, depth-first proof-number search (df-pn) looks for a win that cannot be prevented.
+        It checks possible opponent replies, hidden cards, and future draws up to four turns ahead. When it
+        finds a winning line against every possibility, that line is proven rather than predicted. LAPIS plays
+        the proven line and discards moves proven to lose; not every position yields a proof. Pruning makes
+        this search 18× cheaper at four turns, and endgame decisions take under 90&nbsp;ms on average.</p>
+
+      <h3>Pondering and tree reuse</h3>
+      <p>LAPIS keeps searching during the opponent's turn, then continues from the part of its tree that
+        matches the move actually played.</p>
+
+      <h3>Batched GPU search</h3>
+      <p>Native workers run hundreds of games in lockstep and send their positions to the GPU together, so
+        each call evaluates about a hundred positions instead of one.</p>
+
+      <h3>Staged actions</h3>
+      <p>A Splendor turn is not one atomic move. LAPIS decides it in stages, so chance is revealed before
+        the decisions that depend on it:</p>
+      <figure class="staged" data-testid="staged-figure">
+        <svg viewBox="0 -50 900 290" role="img" aria-labelledby="staged-title staged-desc">
+          <title id="staged-title">Staged turn</title>
+          <desc id="staged-desc">An action decision, then its effect, then a card draw by chance, then a
+            cleanup decision combining token return and noble, then the turn ends.</desc>
+          <defs>
+            <marker id="staged-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M0 0 L10 5 L0 10 z" class="arrow-head"/>
+            </marker>
+          </defs>
+          <g class="stage decision"><rect x="10" y="40" width="170" height="90" rx="10"/>
+            <text x="95" y="75" class="stage-name">Action</text>
+            <text x="95" y="98">decision</text><text x="95" y="116" class="stage-sub">take · reserve · buy</text></g>
+          <g class="stage effect"><rect x="230" y="40" width="150" height="90" rx="10"/>
+            <text x="305" y="75" class="stage-name">Effect</text>
+            <text x="305" y="98">primary applied</text><text x="305" y="116" class="stage-sub">tokens, card, gold</text></g>
+          <g class="stage chance"><rect x="430" y="40" width="150" height="90" rx="45"/>
+            <text x="505" y="75" class="stage-name">Draw</text>
+            <text x="505" y="98">chance node</text><text x="505" y="116" class="stage-sub">refill or blind reveal</text></g>
+          <g class="stage decision"><rect x="630" y="40" width="170" height="90" rx="10"/>
+            <text x="715" y="75" class="stage-name">Cleanup</text>
+            <text x="715" y="98">decision</text><text x="715" y="116" class="stage-sub">return to 10 × noble</text></g>
+          <g class="stage end"><circle cx="855" cy="85" r="30"/><text x="855" y="90" class="stage-sub">end</text></g>
+          <g class="flow">
+            <line x1="180" y1="85" x2="226" y2="85" marker-end="url(#staged-arrow)"/>
+            <line x1="380" y1="85" x2="426" y2="85" marker-end="url(#staged-arrow)"/>
+            <line x1="580" y1="85" x2="626" y2="85" marker-end="url(#staged-arrow)"/>
+            <line x1="800" y1="85" x2="821" y2="85" marker-end="url(#staged-arrow)"/>
+            <path d="M305 40 C 330 -70, 690 -70, 712 36" class="skip" marker-end="url(#staged-arrow)"/>
+          </g>
+          <text x="95" y="160" class="caption">no noble or overflow</text>
+          <text x="95" y="177" class="caption">return pre-committed</text>
+          <text x="505" y="160" class="caption">market refill, or the</text>
+          <text x="505" y="177" class="caption">reveal to its owner</text>
+          <text x="505" y="-10" class="caption">no draw: straight to cleanup</text>
+          <text x="715" y="160" class="caption">sees the real refill</text>
+          <text x="715" y="177" class="caption">before choosing</text>
+          <text x="450" y="225" class="legend">Blue: LAPIS decides (network + search) · Gold: chance, enumerated by search · Grey: applied by the engine</text>
+        </svg>
+      </figure>
+      <ul>
+        <li><strong>See the card, then choose.</strong> The market refill, or the card a blind reservation
+          draws, is revealed before cleanup, so LAPIS picks its noble and token return knowing it.</li>
+        <li><strong>Smaller decisions.</strong> Staging bounds the otherwise huge action space. Treating every
+          combination of action, token return and noble as one move would multiply choices enormously;
+          staging chooses nobles and returns once, in cleanup.</li>
+      </ul>
+    </section>
+  </article>
+
+  <div class="menu" id="card-menu" data-testid="card-menu" hidden></div>
+
+  <dialog id="settings" data-testid="settings">
+    <form method="dialog" id="settings-form">
+      <h2>New match</h2>
+      <fieldset>
+        <legend>Players</legend>
+        <label>First player
+          <select id="set-seat-0" class="seat-choice" data-testid="set-seat-0"></select>
+        </label>
+        <label>Second player
+          <select id="set-seat-1" class="seat-choice" data-testid="set-seat-1"></select>
+        </label>
+        <button type="button" id="set-swap" data-testid="set-swap">Swap seats</button>
+      </fieldset>
+      <fieldset>
+        <legend>Time control</legend>
+        <label class="check"><input type="radio" name="clock" value="turn" checked data-testid="set-clock-turn">
+          <span>Time per turn</span></label>
+        <label class="check"><input type="radio" name="clock" value="bank" data-testid="set-clock-bank">
+          <span>Tournament</span></label>
+        <div id="set-turn-fields" data-testid="set-turn-fields">
+          <label>Each human (seconds)
+            <input id="set-human-seconds" type="number" min="1" step="1" value="120" data-testid="set-human-seconds">
+          </label>
+          <label>Each AI (seconds)
+            <input id="set-agent-seconds" type="number" min="1" step="1" value="3" data-testid="set-agent-seconds">
+          </label>
+          <label>If a human's time runs out
+            <select id="set-timeout" data-testid="set-timeout">
+              <option value="flag">Keep playing (the move is marked as late)</option>
+              <option value="forfeit">That player loses the game</option>
+            </select>
+          </label>
+        </div>
+        <div id="set-bank-fields" data-testid="set-bank-fields" hidden>
+          <label>Starting time each (minutes)
+            <input id="set-bank-minutes" type="number" min="0.1" step="any" value="3" data-testid="set-bank-minutes">
+          </label>
+        </div>
+      </fieldset>
+      <label class="check"><input type="checkbox" id="set-analysis" data-testid="set-analysis">
+        <span>See how the AI thinks during the game
+          <small class="muted">Win chances and the moves it is weighing, live. Games with a human don't count in your results.</small></span></label>
+      <details id="set-advanced">
+        <summary data-testid="set-advanced">Advanced</summary>
+        <label class="check"><input type="checkbox" id="set-ponder" checked data-testid="set-ponder">
+          Let an AI keep thinking during a human's turn</label>
+        <label>Seed (uint64)
+          <span class="row">
+            <input id="set-seed" inputmode="numeric" pattern="[0-9]+" required data-testid="set-seed">
+            <button type="button" id="set-random" data-testid="set-random">Random</button>
+          </span>
+        </label>
+        <p class="muted" id="set-search"></p>
+      </details>
+      <p class="error" id="set-error" data-testid="set-error"></p>
+      <menu>
+        <button value="cancel" formnovalidate data-testid="set-cancel">Cancel</button>
+        <button id="set-create" value="create" class="primary" data-testid="set-create">Create match</button>
+      </menu>
+    </form>
+    <section class="resume">
+      <h2>Your past games</h2>
+      <div id="archive" data-testid="archive"></div>
+      <details>
+        <summary data-testid="restore-advanced">Open a downloaded game file</summary>
+        <span class="row">
+          <input type="file" id="restore-file" accept=".json,application/json" data-testid="restore-file">
+          <button type="button" id="restore-upload" data-testid="restore-upload">Open</button>
+        </span>
+      </details>
+    </section>
+  </dialog>
+
+  <script src="transport.js"></script>
+  <script src="analysis.js"></script>
+  <script src="archive.js"></script>
+  <script src="table.js"></script>
+  <script src="app.js"></script>
+  <script type="module" src="table3d.js"></script>
+</body>
+</html>

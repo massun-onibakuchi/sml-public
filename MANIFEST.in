@@ -1,0 +1,19 @@
+# AI sdist: its native sources; the game is the separate `splendor-game` distribution.
+include cppsml/CMakeLists.txt
+recursive-include cppsml/include *.h *.hpp
+recursive-include cppsml/src *.cpp *.hpp
+recursive-include cppsml/third_party *.c *.h *.hpp *.txt
+recursive-include cppsml/third_party *.md
+include cppsml/third_party/picosha2/LICENSE
+include cppsml/third_party/onnxruntime/LICENSE
+recursive-include cppsml/tests *.cpp *.hpp
+recursive-include cppsml/data *.json
+include splendor_ai/preparation/evidence/codebook.json
+recursive-include splendor_ai/bindings *.pyx
+recursive-include splendor_ai/bindings *.pxd *.pxi
+recursive-include docs *.md
+include README.md
+
+recursive-include scripts *.py
+prune ui
+prune extern

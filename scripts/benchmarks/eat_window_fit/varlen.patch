@@ -1,0 +1,161 @@
+diff --git a/splendor_ai/eat/model.py b/splendor_ai/eat/model.py
+index 1b6322ca74..5753aa9fd3 100644
+--- a/splendor_ai/eat/model.py
++++ b/splendor_ai/eat/model.py
+@@ -162,2 +162,9 @@ class _Attention(nn.Module):
+
++    def packed(self, query: Tensor, key: Tensor, value: Tensor, queries: RowLayout, keys: RowLayout) -> Tensor:
++        """Flash attention over contiguous decisions; no pad, mask or repeated KV rows."""
++        from torch.nn.attention.varlen import varlen_attn
++
++        q, k, v = (t.reshape(-1, self.heads, self.head_width) for t in (query, key, value))
++        return varlen_attn(q, k, v, queries.offsets, keys.offsets, queries.width, keys.width).reshape_as(query)
++
+     def read(self, query: Tensor, keys: Tensor, key_masks: Tensor) -> Tensor:
+@@ -249,11 +256,7 @@ class _TransformerBlock(nn.Module):
+         attention = self.attention
+-        attended = layout.unpad(
+-            attention.attend(
+-                layout.pad(attention.query(normalized)),
+-                layout.pad(attention.key(normalized)),
+-                layout.pad(attention.value(normalized)),
+-                masks,
+-                bias,
+-            )
+-        )
++        query, key, value = attention.query(normalized), attention.key(normalized), attention.value(normalized)
++        if layout.offsets is not None and bias is None:
++            attended = attention.packed(query, key, value, layout, layout)
++        else:
++            attended = layout.unpad(attention.attend(layout.pad(query), layout.pad(key), layout.pad(value), masks, bias))
+         if self.attention_gate is not None:
+@@ -502,2 +505,3 @@ class EatPolicyValueModel(nn.Module):
+         query_owners: Tensor | None,
++        entities: RowLayout,
+     ) -> tuple[Tensor, Tensor, Tensor]:
+@@ -583,3 +587,3 @@ class EatPolicyValueModel(nn.Module):
+         attention = self.policy_cross_attention
+-        keys = self.policy_state_norm(state)
++        keys = self.policy_state_norm(entities.unpad(state) if entities.offsets is not None else state)
+         key_rows, value_rows, key_masks = (
+@@ -594,10 +598,7 @@ class EatPolicyValueModel(nn.Module):
+             )
+-        attended = query_layout.unpad(
+-            attention.attend(
+-                query_layout.pad(attention.query(self.policy_query_norm(candidates))),
+-                key_rows,
+-                value_rows,
+-                key_masks,
+-            )
+-        )
++        query = attention.query(self.policy_query_norm(candidates))
++        if entities.offsets is not None:
++            attended = attention.packed(query, key_rows, value_rows, layout, entities)
++        else:
++            attended = query_layout.unpad(attention.attend(query_layout.pad(query), key_rows, value_rows, key_masks))
+         scorer_input = torch.cat((candidates, attention.output(attended)), dim=-1)
+@@ -635,2 +636,3 @@ class EatPolicyValueModel(nn.Module):
+             query_owners,
++            entities,
+         )
+@@ -664,3 +666,3 @@ class EatPolicyValueModel(nn.Module):
+             ).reshape(rows, -1)
+-            pooled = candidates.pad(weighted).sum(dim=1)
++            pooled = candidates.sum(weighted)
+         return self.value_pool_head(torch.cat((readout.float(), pooled), dim=-1))
+@@ -753,2 +755,3 @@ class EatPolicyValueModel(nn.Module):
+         query_chunk: int | None = POLICY_QUERY_CHUNK,
++        offsets: tuple[Tensor, Tensor] | None = None,
+     ) -> tuple[Tensor, Tensor]:
+@@ -763,6 +766,12 @@ class EatPolicyValueModel(nn.Module):
+         batch_size, width = action_masks.shape
+-        candidates = RowLayout(batch_size, width, candidate_pad_index)
++        entity_offsets, candidate_offsets = offsets or (None, None)
++        head_width = self.policy_cross_attention.head_width
++        flash = (entity_offsets is not None and entity_tokens.device.type == "cuda"
++                 and torch.cuda.is_bf16_supported(including_emulation=False)
++                 and head_width <= 256 and head_width % 8 == 0
++                 and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') == torch.bfloat16)
++        candidates = RowLayout(batch_size, width, candidate_pad_index, candidate_offsets)
+         query_layout, query_owners = (
+             (candidates, None)
+-            if query_chunk is None
++            if query_chunk is None or flash
+             else candidates.chunks(query_chunk)
+@@ -776,3 +785,3 @@ class EatPolicyValueModel(nn.Module):
+             candidates=candidates,
+-            entities=RowLayout(batch_size, ENTITY_COUNT, entity_pad_index),
++            entities=RowLayout(batch_size, ENTITY_COUNT, entity_pad_index, entity_offsets if flash else None),
+             unknown_cards=unknown_cards,
+diff --git a/splendor_ai/eat/rows.py b/splendor_ai/eat/rows.py
+index 7dd76a5a55..0133289eeb 100644
+--- a/splendor_ai/eat/rows.py
++++ b/splendor_ai/eat/rows.py
+@@ -157,2 +157,19 @@ class _BroadcastRows(torch.autograd.Function):
+
++class _RepeatSegments(torch.autograd.Function):
++    """Broadcast to contiguous candidate segments, summing their adjoints without padding."""
++
++    @staticmethod
++    def forward(ctx, per_row, owners, offsets):
++        ctx.save_for_backward(offsets)
++        return per_row.index_select(0, owners)
++
++    @staticmethod
++    def backward(ctx, gradient):
++        (offsets,) = ctx.saved_tensors
++        # Match the float accumulator of a padded half/bfloat16 sum.
++        values = gradient.float() if gradient.dtype in (torch.float16, torch.bfloat16) else gradient
++        reduced = torch.segment_reduce(values, "sum", offsets=offsets)
++        return reduced.to(gradient.dtype), None, None
++
++
+ class RowLayout:
+@@ -160,5 +177,6 @@ class RowLayout:
+
+-    __slots__ = ("batch_size", "width", "pad_index", "_gather_index", "_row_index")
++    __slots__ = ("batch_size", "width", "pad_index", "_gather_index", "_row_index", "offsets")
+
+-    def __init__(self, batch_size: int, width: int, pad_index: Tensor) -> None:
++    def __init__(self, batch_size: int, width: int, pad_index: Tensor, offsets: Tensor | None = None) -> None:
++        self.offsets = offsets
+         self.batch_size = batch_size
+@@ -236,2 +254,8 @@ class RowLayout:
+
++    def sum(self, rows: Tensor) -> Tensor:
++        """Sum over present members of each decision, without widening packed segments."""
++        if self.offsets is not None:
++            return torch.segment_reduce(rows, 'sum', offsets=self.offsets)
++        return self.pad(rows).sum(dim=1)
++
+     def unpad(self, padded: Tensor) -> Tensor:
+@@ -246,2 +270,4 @@ class RowLayout:
+         """Per-decision `[batch, columns]` to one value per packed row."""
++        if self.offsets is not None:
++            return _RepeatSegments.apply(per_row, self._rows(), self.offsets)
+         return _BroadcastRows.apply(
+diff --git a/splendor_ai/training/window/data.py b/splendor_ai/training/window/data.py
+--- a/splendor_ai/training/window/data.py
++++ b/splendor_ai/training/window/data.py
+@@ -66,2 +66,13 @@
+         out, gather = pack_decision_rows(self.columns, index)
++        if self.device.type == "cuda":
++            entity_count = self.columns["entity_tokens"].shape[1]
++            entity_counts = np.bincount(out["entity_pad_index"] // entity_count, minlength=len(index))
++            counts = out["action_masks"].sum(axis=1)
++            for key, lengths in (("entity_offsets", entity_counts), ("candidate_offsets", counts)):
++                # Make varlen's prefix sums on the host, with no device readback.
++                offsets = np.empty(len(lengths) + 1, dtype=np.int32)
++                offsets[0] = 0
++                np.cumsum(lengths, out=offsets[1:])
++                out[key] = offsets
++
+         del out["pool_card_tokens"]  # static table already on the device
+diff --git a/splendor_ai/training/network.py b/splendor_ai/training/network.py
+--- a/splendor_ai/training/network.py
++++ b/splendor_ai/training/network.py
+@@ -64,2 +64,4 @@
+             eligible_nobles=batch["eligible_nobles"],
++            **({"offsets": (batch["entity_offsets"], batch["candidate_offsets"])}
++               if "entity_offsets" in batch else {}),
+         )

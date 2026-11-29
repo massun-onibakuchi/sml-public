@@ -1,0 +1,66 @@
+{
+  "contract": "sml-search-tuning-v1",
+  "models": [
+    {
+      "kind": "sml-eat-onnx-v5",
+      "payload_sha256": "ed63119cfcd7051c8e2e2e22d5dcff335de6fceb26ba6dcbddcdda16627b2ae1"
+    },
+    {
+      "kind": "sml-eat-onnx-v5",
+      "payload_sha256": "d0a5bdb76fe35059b93853caad367de90202fa84aa35d838986fb85d359a6d0c"
+    }
+  ],
+  "baseline": {
+    "contract": "sml-puct-v12",
+    "simulation_budget": 128,
+    "model_simulations": 128,
+    "proof": {
+      "horizon_turns": 4,
+      "root_node_budget": 100000,
+      "entry_node_budget": 0
+    },
+    "c_puct": 0.75,
+    "prior_temperature": 1.0,
+    "fpu_reduction": 0.0,
+    "root_noise": null,
+    "move_selection": {
+      "temperature": 0.0,
+      "opening": null
+    },
+    "reuse_tree": true,
+    "cleanup": {
+      "minimum_visits": 128,
+      "additional_simulations": 0
+    }
+  },
+  "space": {
+    "prior_temperature": {
+      "low": 0.5,
+      "high": 2.0
+    },
+    "c_puct": {
+      "low": 0.375,
+      "high": 1.5
+    },
+    "fpu_reduction": {
+      "low": -0.05,
+      "high": 0.3,
+      "step": 0.05
+    }
+  },
+  "initial_points": [
+    {
+      "c_puct": 0.75,
+      "fpu_reduction": 0.1,
+      "prior_temperature": 1.0
+    }
+  ],
+  "trials": 16,
+  "startup_trials": 6,
+  "sampler_seed": 20261112,
+  "tuning_root": "202611130701",
+  "confirmation_root": "202611130702",
+  "tuning_pairs": 24,
+  "confirmation_pairs": 128,
+  "max_game_plies": 160
+}

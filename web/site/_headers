@@ -1,0 +1,11 @@
+# Cloudflare static-asset headers; build.mjs adds explicitly configured connection origins.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'
+
+# Actor files are served under the immutable payload digest.
+/models/*
+  Cache-Control: public, max-age=31536000, immutable

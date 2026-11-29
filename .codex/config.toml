@@ -1,0 +1,7 @@
+[features]
+plugins = false
+hooks = true
+
+[features.multi_agent_v2]
+min_wait_timeout_ms = 60000
+default_wait_timeout_ms = 60000

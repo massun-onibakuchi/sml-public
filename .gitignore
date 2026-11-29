@@ -1,0 +1,106 @@
+# Local environments
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+
+# artifacts
+.sml/
+
+# Python cache and tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.import_linter_cache/
+.ty_cache/
+
+# Notebook artifacts
+.ipynb_checkpoints/
+
+# Build and packaging
+build/
+dist/
+*.so
+*.egg-info/
+splendor_ai/bindings/_cppsml.cpp
+# Per-revision native game deployments made by multi-checkout experiment runners.
+/splendor_game/
+/splendor_game-*.dist-info/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+.worktrees/
+
+# Large local outputs
+/checkpoints/
+/data/
+/models/
+/runs/
+/tmp/
+.devcontainer
+
+# Raw report row payloads belong under ~/.sml with Git pointer metadata.
+reports/**/*.csv
+reports/**/*.jsonl
+
+# Terraform local state and generated plans
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+terraform.tfvars.json
+
+# Artifact evidence
+#
+# Keep generated artifact trees ignored by default, but allow lightweight JSON
+# evidence and the experiment-owned drivers that produced it to be tracked
+# without adding one-off allowlist entries for every experiment, dataset, or
+# evaluation run. Large payload formats remain ignored. A driver that is not
+# tracked cannot be rerun, which leaves its measurements without a procedure.
+artifacts/**
+!artifacts/**/
+!artifacts/**/*.json
+!artifacts/**/*.md
+!artifacts/experiments/**/scripts/**/*.py
+!artifacts/experiments/**/scripts/**/*.sh
+!artifacts/experiments/**/scripts/**/*.mjs
+!artifacts/experiments/**/scripts/**/*.cpp
+!artifacts/experiments/**/scripts/**/*.hpp
+!artifacts/experiments/**/scripts/**/*.pyx
+!artifacts/experiments/**/scripts/**/CMakeLists.txt
+!artifacts/experiments/**/scripts/**/*.patch
+!artifacts/experiments/**/tests/**/*.py
+
+artifacts/**/*.jsonl
+!artifacts/checkpoints/**/training-curves.jsonl
+!artifacts/evals/**/match-logs.jsonl
+artifacts/**/*.pt
+artifacts/**/*.pth
+artifacts/**/*.ckpt
+artifacts/**/*.bin
+artifacts/**/*.safetensors
+artifacts/**/*.npy
+artifacts/**/*.npz
+artifacts/**/*.pkl
+artifacts/**/*.pickle
+artifacts/**/*.parquet
+artifacts/**/*.feather
+artifacts/**/*.csv
+artifacts/**/*.tsv
+artifacts/**/*.log
+artifacts/**/*.tmp
+artifacts/**/*.gz
+artifacts/**/*.tar
+artifacts/**/*.tar.gz
+artifacts/**/*.zip
+
+# Mirrored third-party Kaggle write-ups are local reading material, not repo
+# evidence: `artifacts/**/*.json` would otherwise track their metadata dumps.
+artifacts/kaggle-writeups/**

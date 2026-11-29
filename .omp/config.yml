@@ -1,0 +1,35 @@
+skills:
+  enableCodexUser: false
+  enableClaudeUser: false
+  enableAgentsUser: false
+  ignoredSkills:
+    - frontend-design
+    - claude
+    - codex*
+    - gpt-5-4-prompting
+task:
+  disabledAgents:
+    - codex-rescue
+    - designer
+    - librarian
+    - security-reviewer
+    - sonic
+disabledProviders:
+  - claude-plugins
+  - cursor
+ask:
+  enabled: false
+bash:
+  patterns:
+    - match: "pip install *"
+      approval: deny
+    - match: "pip3 install *"
+      approval: deny
+    - match: "python -m pip install *"
+      approval: deny
+    - match: "python3 -m pip install *"
+      approval: deny
+    - match: "colab"
+      approval: deny
+    - match: "colab *"
+      approval: deny

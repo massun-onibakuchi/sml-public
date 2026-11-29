@@ -1,0 +1,134 @@
+# Browser build: the WebAssembly engine and site checks run when inputs change.
+# Browser E2E is expensive and runs only through an explicit workflow_dispatch opt-in.
+# Independent of the native and Python checks.
+name: web
+
+on:
+  pull_request:
+    paths:
+      - "web/**"
+      - "cppsml/**"
+      - "extern/**"
+      - ".gitmodules"
+      - "ui/**"
+      - "splendor_ai/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/web.yml"
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "cppsml/**"
+      - "extern/**"
+      - ".gitmodules"
+      - "ui/**"
+      - "splendor_ai/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/web.yml"
+  workflow_dispatch:
+    inputs:
+      run_browser_e2e:
+        description: Run browser E2E on Linux, Windows and macOS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: web
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: mymindstorm/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+        with:
+          version: 6.0.12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install Python (native extension, ONNX runtime) for shared actor staging
+        working-directory: .
+        run: uv sync --locked --group dev --group native --extra export --extra onnxruntime
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Stage the trained actors and build the engine and site
+        run: npm run e2e:prepare
+        env:
+          ENGINE_JOBS: 2
+      - name: Test WebAssembly search heap ownership
+        run: ctest --test-dir build/engine -R web_search_heap_ownership --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-site
+          path: |
+            web/dist
+            web/build/engine/sml-engine.mjs
+          retention-days: 3
+      - name: Install browser engines
+        if: github.event_name == 'workflow_dispatch' && inputs.run_browser_e2e
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: E2E with native restart of the exported log
+        if: github.event_name == 'workflow_dispatch' && inputs.run_browser_e2e
+        run: npx playwright test --project=chromium --project=firefox --project=webkit --project=android --project=ios
+        env:
+          SML_NATIVE_VERIFY: "1"
+      - uses: actions/upload-artifact@v4
+        if: failure() && github.event_name == 'workflow_dispatch' && inputs.run_browser_e2e
+        with:
+          name: playwright-linux
+          path: web/test-results
+          retention-days: 7
+
+  browsers:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_browser_e2e
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            projects: --project=chromium --project=firefox --project=msedge
+          - os: macos-15
+            projects: --project=chromium --project=firefox --project=webkit --project=msedge
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-site
+          path: web
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium firefox webkit msedge
+        shell: bash
+      - run: npx playwright test ${{ matrix.projects }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-${{ matrix.os }}
+          path: web/test-results
+          retention-days: 7

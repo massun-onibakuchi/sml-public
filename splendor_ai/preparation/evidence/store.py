@@ -74,12 +74,6 @@ def lookup(key: str) -> np.ndarray:
     return np.stack([(codes + offset).astype(np.float32) / np.float32(d) for d, offset in entries])
 
 
-def decode(key: str, codes: np.ndarray) -> np.ndarray:
-    """Float32 features of `codes` (host-side; fits decode on the device)."""
-    table = lookup(key)
-    return table[np.arange(table.shape[0]), np.asarray(codes, np.int64)]
-
-
 def encode(key: str, values: np.ndarray) -> np.ndarray:
     """`uint8` codes of float32 feature rows; refuses values the codebook cannot reproduce."""
     entries = codebook()[key]
@@ -287,4 +281,4 @@ def concat(parts: list[Path], output: Path) -> dict:
 
 
 __all__ = ["CANDIDATE_COLUMNS", "CODED", "DECISION_COLUMNS", "EvidenceStore", "concat",
-           "decode", "encode", "input_columns", "lookup", "visit_share_rows", "write_store"]
+           "encode", "input_columns", "lookup", "visit_share_rows", "write_store"]

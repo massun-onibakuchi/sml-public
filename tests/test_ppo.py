@@ -8,7 +8,7 @@ import torch
 
 from splendor_ai.ppo.value_targets import Trajectories, lambda_returns
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def test_lambda_returns_decay_per_own_turn_with_the_bootstrap_states_lambda() -> None:

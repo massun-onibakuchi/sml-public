@@ -36,6 +36,12 @@ struct TimeAllocation {
 
 ValidationResult validate_time_allocation(const TimeAllocation& allocation);
 
+// The resolved JSON form of a time allocation (`parse_search_config`'s convention): null
+// for the default allocation, or the closed object of its fields (`settle_after` null or a
+// number). `time_allocation_json` writes the canonical form, every field present.
+TimeAllocation parse_time_allocation(const splendor::Json& raw);
+splendor::Json time_allocation_json(const TimeAllocation& allocation);
+
 // Time charged by work instead of measured: each completed simulation, evaluator row
 // and evaluator call costs a fixed time. The three costs describe one game
 // searching alone on some host at some leaf batch.

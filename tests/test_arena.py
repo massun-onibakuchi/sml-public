@@ -292,9 +292,9 @@ def test_wall_clock_arena_rejects_falsy_worker_counts(workers: object) -> None:
 def test_rule_player_games_replay_from_their_recorded_choices() -> None:
     import json
 
+    from splendor_ai.bindings import STANDARD_CATALOG as catalog
     from splendor_ai.bindings._cppsml import AnalysisEpisode
 
-    catalog = "cppsml/data/sml-standard-catalog-v1/catalog.json"
     request = {
         "max_game_plies": 120,
         "start_source": {"kind": "initial_setup"},

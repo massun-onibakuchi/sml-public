@@ -5,11 +5,12 @@ identity-and-publication). Owners keep their schemas, identities and compatibili
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from splendor_ai.artifacts.identity import sha256_file
+from splendor_ai.artifacts.scalars import decimal_uint
 
 # A checkout that never fetched its LFS objects holds this text in place of a payload.
 _LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
@@ -59,6 +60,26 @@ def verify_payload(
     return path
 
 
+def payload_descriptor(root: Path, relative: str) -> dict[str, str]:
+    """The closed `{path, byte_count, sha256}` descriptor `verify_descriptor` checks, of
+    the payload `relative` below `root`."""
+    path = root / relative
+    return {"path": relative, "byte_count": str(path.stat().st_size), "sha256": sha256_file(path)}
+
+
+def verify_descriptor(root: Path, descriptor: Any, relative: str, label: str) -> Path:
+    """`verify_payload` of the one payload a closed `{path, byte_count, sha256}` descriptor
+    names, which must be `relative`; `byte_count` is a canonical uint64 decimal string."""
+    if (
+        not isinstance(descriptor, Mapping)
+        or set(descriptor) != {"path", "byte_count", "sha256"}
+        or descriptor["path"] != relative
+    ):
+        raise ValueError(f"{label} descriptor is invalid")
+    byte_count = decimal_uint(descriptor["byte_count"], 64, f"{label} byte_count")
+    return verify_payload(root, relative, byte_count, descriptor["sha256"], label)
+
+
 def verify_inventory(root: Path, named: Collection[str], label: str) -> None:
     """`root` holds exactly the `named` files (relative POSIX paths) and the directories
     that contain them: no unnamed file or directory, and no named file missing."""
@@ -76,4 +97,7 @@ def verify_inventory(root: Path, named: Collection[str], label: str) -> None:
         raise ValueError(f"{label} contains unnamed or missing files")
 
 
-__all__ = ["open_manifest", "payload_path", "verify_inventory", "verify_payload"]
+__all__ = [
+    "open_manifest", "payload_descriptor", "payload_path", "verify_descriptor",
+    "verify_inventory", "verify_payload",
+]

@@ -1,4 +1,4 @@
-# Cloudflare static-asset headers; build.mjs adds explicitly configured connection origins.
+# Cloudflare static-asset headers for the same-origin site and runtimes.
 /*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp

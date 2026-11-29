@@ -27,7 +27,7 @@ from splendor_ai.arena.results import record_arena  # noqa: E402
 from splendor_ai.artifacts.identity import (  # noqa: E402
     canonical_json_bytes,
 )
-from splendor_ai.sources.payload import read_decisions  # noqa: E402
+from tests.helpers import read_decisions  # noqa: E402
 from splendor_ai.sources.self_play import (  # noqa: E402
     generate_self_play_source,
 )
@@ -36,9 +36,8 @@ from splendor_ai.sources.supervised import (  # noqa: E402
     open_supervised_source,
 )
 from tests.helpers import ARCHITECTURE_VARIANTS, pack_eat_rows, teacher  # noqa: E402
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG  # noqa: E402
 
-
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
 
 def test_random_and_teacher_evaluation_arena_is_native_and_deterministic(
     checkpoint, tmp_path: Path

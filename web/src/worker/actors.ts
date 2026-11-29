@@ -44,7 +44,7 @@ export async function openActor(engine: Engine, actor: StagedModel, base: string
   if ("graph" in actor) {
     const model = await createModel(engine, await verifiedFile(actor.graph, base), backend);
     return (plies, search) => {
-      const driver = new engine.EatSearchDriver(plies, actor.policy_law, search, model.leafBatch);
+      const driver = new engine.EatSearchDriver(plies, actor.policy_law, JSON.stringify(search), model.leafBatch);
       return { driver, async advance() {
         const result = await model.run(driver.inputs());
         driver.supply(result.policy, result.wdl);
@@ -54,7 +54,7 @@ export async function openActor(engine: Engine, actor: StagedModel, base: string
   const [value, policy] = await Promise.all([verifiedFile(actor.value, base), verifiedFile(actor.policy, base)]);
   const model = loadWeights(engine, value, policy, actor.actor.payload_sha256);
   return (plies, search) => {
-    const driver = new engine.SearchDriver(plies, search, NNUE_LEAF_BATCH);
+    const driver = new engine.SearchDriver(plies, JSON.stringify(search), NNUE_LEAF_BATCH);
     return { driver, advance: (ms) => model.advance(driver, ms) };
   };
 }

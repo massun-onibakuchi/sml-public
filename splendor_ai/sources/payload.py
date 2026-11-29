@@ -1,8 +1,7 @@
 """Reading the decision payload of a published PV source.
 
 One training source's decision table is gigabytes of Arrow, so preparation reads
-it in batches and reads only the columns a phase needs. `read_decisions` is for
-analysis over a single generation, never for a training-scale source.
+it in batches and reads only the columns a phase needs.
 """
 
 from __future__ import annotations
@@ -17,11 +16,6 @@ import pyarrow.parquet as pq
 # Raw rows per streamed batch. Parquet decodes column chunks eagerly, so this
 # bounds live decoded bytes rather than the retained rows a caller keeps.
 _STREAM_BATCH_ROWS = 16384
-
-
-def read_decisions(parts: Sequence[Path]) -> pa.Table:
-    """The whole decision table in memory."""
-    return pa.concat_tables([pq.read_table(part) for part in parts])
 
 
 def decision_row_count(parts: Sequence[Path]) -> int:
@@ -101,5 +95,4 @@ __all__ = [
     "decision_row_count",
     "iter_decision_batches",
     "iter_selected_batches",
-    "read_decisions",
 ]

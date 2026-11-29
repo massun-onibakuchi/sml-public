@@ -15,11 +15,11 @@ pytest.importorskip("onnxruntime")
 
 from splendor_ai.training.checkpoint import export_onnx_model
 from splendor_ai.preparation.cache import prepare_training_cache
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.sources.self_play import generate_self_play_source
 from tests.helpers import TRAIN_ONLY_SPLIT, cache_column, cache_columns
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def test_noisy_rows_train_on_effective_counts_at_the_clean_support_boundary() -> None:

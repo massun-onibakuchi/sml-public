@@ -26,16 +26,15 @@ sharing a start coordinate and distinct episode seeds; splitting never separates
 
 Only `manifest.json`, `episodes/part-NNNNN.parquet`, and
 `decisions/part-NNNNN.parquet` are present. Parts use Zstandard, contiguous
-five-digit ordinals, and lexical descriptor order. Shared path/digest/publication
-rules belong to [artifact identity](experiment-system.md#artifact-identity-and-publication).
+five-digit ordinals, and lexical descriptor order. Shared path/digest/publication rules,
+JSON integers and payload descriptors belong to
+[artifact identity](experiment-system.md#artifact-identity-and-publication).
 Episode order is `(group_id, orientation)`; decision order adds `decision_ordinal`.
 A decision part never splits an episode.
 
 Arrow schema types, nullability and fixed semantic lengths are authoritative; readers
-reject unknown schemas/enum codes and verify payload integrity. State layout is owned by
-[native Arrow schemas](../../cppsml/src/arrow/schema.cpp);
-[experiment system](experiment-system.md#artifact-identity-and-publication) owns JSON
-integers and payload descriptors.
+reject unknown schemas/enum codes and verify payload integrity. The
+[native Arrow schemas](../../cppsml/src/arrow/schema.cpp) own state layout and field types.
 
 Generation may window consecutive groups or stream finished episodes to bound memory,
 but the same rows MUST produce identical part bytes regardless of window or stream
@@ -50,10 +49,6 @@ ordinal, the actor's observation of the decision and its phase, selected key, co
 and aligned policy target.
 Supported schemas are `sml-pv-decisions-v3` and `sml-self-play-pv-decisions-v9`.
 
-The native [Arrow schema](../../cppsml/src/arrow/schema.cpp) owns field types.
-Shared row fields bind group/orientation, recorded ordinal, observation, phase,
-candidate count, selected key and policy target.
-
 `sml-candidate-policy-target-v1` is a float32 distribution in authoritative staged
 choice order: finite, nonnegative, sum within `1e-5` of one under float64 accumulation.
 Regeneration from the observation must yield the stored count and nonempty unique
@@ -64,13 +59,13 @@ Self-play additionally records candidate keys, raw/noise visit counts and totals
 value/priors/evaluator value, completed root/model simulations, turn ordinal, full-search
 class, root resolution and per-choice mean action values. Fast rows carry no training target.
 
-Key/visit/prior lists have choice-count length. Preserve:
+Every aligned list (keys, visits, priors, mean action values) has choice-count length.
+Preserve:
 
-- Saved/regenerated keys match exactly in order; every aligned list has choice count length.
+- Saved/regenerated keys match exactly in order.
 - Noise visits are nonnegative and at most raw visits; totals are sums. Gumbel and
   CLEANUP-allocation roots have zero noise attribution.
-- Root value is finite in `[-1,1]`, acting-seat relative. Completed simulations measure
-  this invocation, while visits may include reuse. The manifest search identifies
+- Root value is finite in `[-1,1]`, acting-seat relative. The manifest search identifies
   every row's algorithm; no per-row algorithm tag is needed.
 - MAIN/CLEANUP of one turn share `observation.game_ply - start_game_ply`, below turn count.
 - Root priors are finite, nonnegative and sum within `1e-4` of one; they are diagnostics,

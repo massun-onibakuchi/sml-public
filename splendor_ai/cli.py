@@ -445,10 +445,12 @@ def _ppo(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _catalog(parser: argparse.ArgumentParser) -> None:
+    from splendor_ai.bindings import STANDARD_CATALOG
+
     parser.add_argument(
         "--catalog",
-        required=True,
-        help="sml-standard-catalog-v1 locator",
+        default=str(STANDARD_CATALOG),
+        help="sml-standard-catalog-v1 locator (default: the package's standard catalog)",
     )
 
 

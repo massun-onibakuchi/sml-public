@@ -1,7 +1,7 @@
 #include "cppsml/training/sampling.hpp"
 
-#include "sha256_internal.hpp"
 #include "splendor/seed.hpp"
+#include "splendor/sha256.hpp"
 #include "cppsml/common/game.hpp"
 
 #include <algorithm>
@@ -61,7 +61,7 @@ public:
 
 private:
     Rank rank() const {
-        const auto digest = internal::Sha256::finish(internal::Sha256::kInitial, bytes_, 0);
+        const auto digest = splendor::Sha256::digest(bytes_);
         return {digest[0], digest[1], digest[2], digest[3]};
     }
 
@@ -179,6 +179,36 @@ void select_retained_rows(
     };
     std::nth_element(fill.begin(), fill.begin() + fill_budget, fill.end(), less);
     for (std::size_t index = 0; index < fill_budget; ++index) retain[fill[index].index] = 1;
+}
+
+void assign_split_groups(
+    const std::string_view prefix,
+    const std::string_view suffix,
+    const std::uint32_t train_weight,
+    const std::uint32_t validation_weight,
+    const std::uint32_t test_weight,
+    const std::uint64_t* const start_coordinate,
+    const std::size_t count,
+    std::uint8_t* const codes) {
+    const std::uint64_t total = std::uint64_t{train_weight} + validation_weight + test_weight;
+    if (total == 0) throw std::invalid_argument("split weights sum to zero");
+    splendor::Sha256 address;
+    address.update(prefix);
+    std::string digits;
+    for (std::size_t index = 0; index < count; ++index) {
+        digits.clear();
+        append_decimal(digits, start_coordinate[index]);
+        splendor::Sha256 hash = address;
+        const splendor::Sha256::Digest digest = hash.update(digits).update(suffix).finish();
+        // The digest as a big-endian integer modulo `total`, word by word: `total` stays
+        // below 2^34, so each step fits 64 bits.
+        std::uint64_t remainder = 0;
+        for (const std::uint32_t word : digest) {
+            remainder = ((remainder << 16U) | (word >> 16U)) % total;
+            remainder = ((remainder << 16U) | (word & 0xFFFFU)) % total;
+        }
+        codes[index] = remainder < train_weight ? 0 : remainder < std::uint64_t{train_weight} + validation_weight ? 1 : 2;
+    }
 }
 
 void training_permutation(

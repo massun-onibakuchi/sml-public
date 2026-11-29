@@ -1,4 +1,3 @@
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +16,7 @@ from splendor_ai.eat.layout import (
 from splendor_game import Catalog
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def test_native_seed_vector() -> None:

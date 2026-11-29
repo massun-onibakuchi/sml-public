@@ -72,9 +72,14 @@ flowchart LR
   Prepared caches and [evidence windows](eat-generations.md#window-fit) feed the same
   [supervised update engine](model-training.md#scope-and-ownership) through separate
   row sources; PPO owns its own update.
-- Configuration ownership is split once: Python resolvers own closed JSON shapes and
-  scalar types; one native validator per configuration owns value semantics (ranges,
-  relations, policy combinations) and runs during resolution.
+- Configuration ownership is split once. A configuration with a native struct (search,
+  endgame proof, CLEANUP allocation, playout cap, rule policy, time allocation, actor
+  source) crosses every boundary (Python, browser, tools) as its resolved JSON form: its
+  owning capability's native parser (`parse_*` over the engine's [JSON value](../../extern/splendor-game/include/splendor/json.hpp))
+  owns the closed shape and scalar types and writes the canonical form a Python resolver
+  returns, and one native validator owns value semantics (ranges, relations, policy
+  combinations) during resolution. Python resolvers own only what native code does not
+  hold: artifact references, request envelopes and unit conversions at the boundary.
 - The [Cython bridge](../../splendor_ai/bindings/_cppsml.pyx) exposes coarse batch
   operations. Its capability adapters share native types inside one extension. Bulk
   feature, sampling and arena-result payloads stay in Arrow or typed contiguous buffers,
@@ -252,13 +257,6 @@ cap exclusions and realized phase/row/search-work exposure. Evaluation ancestry 
 outside every training archive. Different operation roots alone do not prove disjoint
 setup seeds. Rule prefixes supply starts, not supervision: the continuation's search
 and terminal result supply its targets.
-
-## PV source semantics and lifecycle
-
-[PV source data](pv-source-data.md) owns complete feature-free episodes and publication.
-Stored targets are immutable. Preparation uses the
-[training target contract](model-training.md#prepared-rows-and-objective) or an explicitly
-bound transient view; it never applies move temperature or one-hot conversion.
 
 ## Transient target views
 
@@ -439,14 +437,13 @@ count. A native matchup seats one entrant per seat and plays each start in every
 rotation, player `p` at seat `(p + rotation) mod N`, each rotation with its own seed; each
 game's result is per player (sole winner wins, seats sharing the win draw, the rest
 lose). Two-player evidence reads a start's rotations as a pair that swaps A/B seats:
-orientation is the rotation, A's seat, and scores are A's. Retain pair outcomes, terminal facts by physical
-seat, termination reasons, seeds/settings, each player's [leaf batch](search.md#leaf-batches),
-per player completed turns, searched decisions, chosen blind reservations and null
-moves, actual simulation work and clock time. Inherited visits are not work. `budget_matched`
-requires two searched actors under one configuration; a leaf batch is an execution
-setting outside it, so budget-matched players may still search differently. Diagnostics
-are not promotion records. Per-game records exist only in published evidence;
-aggregating callers read the typed result columns.
+orientation is the rotation, A's seat, and scores are A's. Retain pair outcomes, terminal
+facts by physical seat, termination reasons, seeds/settings, each player's
+[leaf batch](search.md#leaf-batches), per player completed turns, searched decisions,
+chosen blind reservations and null moves, actual simulation work and clock time.
+`budget_matched` requires two searched actors under one configuration. Diagnostics are not
+promotion records. Per-game records exist only in published evidence; aggregating callers
+read the typed result columns.
 
 Record every exposed decision's key in play order; forced choices are regenerated.
 Initial-setup games replay from start coordinate, episode seed and these keys. Aligned
@@ -480,8 +477,7 @@ stdout; diagnostics use stderr, failure is nonzero.
   ranges; FPU uses a linear stepped range. Initial points specify exactly the selected
   dimensions, and the baseline control must lie within every selected range/grid.
 - Opening-prior schedules, move selection, noise, budgets, and leaf batch stay fixed.
-  Tuning `prior_temperature` with an opening override changes only entries outside
-  that override's window. The search contract owns parameter validity.
+  The search contract owns parameter validity.
 - Trials and actors share tuning setups. Average actors within each setup before
   computing uncertainty; actors and seat orientations are not independent replicates.
 - Freeze the highest-scoring non-baseline candidate, ties favoring the earliest trial,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "splendor/json.hpp"
 #include "splendor/turn.hpp"
 #include "cppsml/common/game.hpp"
 #include "cppsml/common/evaluator.hpp"
@@ -104,6 +105,21 @@ struct GumbelSearchConfig {
 using SearchConfig = std::variant<PuctSearchConfig, GumbelSearchConfig>;
 
 ValidationResult validate_search_config(const SearchConfig& config);
+
+// The resolved JSON form of a search configuration: the closed object of its contract,
+// every field typed and bounded (a PUCT `prior_opening` may be absent, reading as null).
+// Every boundary (Python, browser, tools) hands a configuration over in this form and the
+// parser is its one reader; `validate_search_config` then owns the semantics.
+// `search_config_json` writes the canonical form, every member present.
+SearchConfig parse_search_config(const splendor::Json& raw);
+splendor::Json search_config_json(const SearchConfig& config);
+
+// The same for the optional members that other configurations share: null or the closed
+// proof object, and null or the closed CLEANUP allocation.
+std::optional<SearchProofConfig> parse_proof_config(const splendor::Json& raw);
+splendor::Json proof_config_json(const std::optional<SearchProofConfig>& proof);
+std::optional<PuctCleanupAllocation> parse_cleanup_allocation(const splendor::Json& raw);
+splendor::Json cleanup_allocation_json(const std::optional<PuctCleanupAllocation>& cleanup);
 
 // Whether `config` can run open-ended invocations (`SearchSession::run_open_ended`,
 // docs/specs/search.md#open-ended-invocations): a valid noise-free PUCT configuration with

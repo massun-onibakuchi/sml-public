@@ -11,6 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from splendor_ai.actors.published import PublishedActor, actors_use_gpu, located_actor
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings._cppsml import _generate_self_play_arrow
 from splendor_ai.artifacts.kinds import ACTOR_KINDS
 from splendor_ai.artifacts.output import atomic_output
@@ -133,7 +134,7 @@ def generate_self_play_source(
     output_path: str | Path,
     *,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     concurrent_games: int = DEFAULT_CONCURRENT_GAMES,
     parallel_workers: int | None = None,
 ) -> SelfPlaySource:

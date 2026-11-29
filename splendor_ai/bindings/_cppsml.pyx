@@ -86,6 +86,27 @@ cdef void _require_valid(ValidationResult result) except *:
         raise ValueError(result.message.decode("utf-8"))
 
 
+import json as _json
+from collections.abc import Mapping as _Mapping
+
+
+def _json_value(value):
+    if isinstance(value, _Mapping):
+        return dict(value)
+    raise TypeError
+
+
+cdef string _json_text(object value) except *:
+    """`value` as the JSON text native parsers read: configurations cross the boundary in
+    their resolved JSON form, never field by field. Any mapping is an object; a value JSON
+    cannot hold is a contract violation (`ValueError`), as a native parse error is."""
+    try:
+        text = _json.dumps(value, allow_nan=False, separators=(",", ":"), default=_json_value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("configuration is not a JSON value") from error
+    return text.encode("utf-8")
+
+
 cdef _names(const vector[string]& names):
     cdef size_t index
     cdef list rows = []

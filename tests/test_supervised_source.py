@@ -10,7 +10,7 @@ from splendor_ai.bindings._cppsml import _generate_supervised_arrow, derive64
 from splendor_ai.starts.states import import_start_state_set, open_start_state_set
 from splendor_ai.sources import supervised
 from splendor_ai.artifacts.identity import manifest_payload_sha256
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.sources.supervised import (
     generate_supervised_source,
     open_supervised_source,
@@ -18,7 +18,7 @@ from splendor_ai.sources.supervised import (
 from tests.helpers import teacher
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def request() -> dict:

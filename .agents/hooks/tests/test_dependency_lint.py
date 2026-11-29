@@ -118,3 +118,59 @@ def test_hook_reentry_terminates_but_check_remains_enforced(tree: Path) -> None:
     put(tree, "splendor_ai/artifacts/identity.py", "import torch\n")
     assert run(tree, "hook", {"stop_hook_active": True}).stdout == ""
     assert run(tree).returncode == 1
+
+
+def test_private_names_stay_in_their_module_except_native_entry_points(tree: Path) -> None:
+    put(tree, "splendor_ai/arena/tuning.py",
+        "from splendor_ai.bindings._cppsml import _run_arenas\n"
+        "from splendor_ai.bindings import _cppsml\n"
+        "from splendor_ai.arena.play import __all__\n")
+    put(tree, "ui/search.py", "from splendor_ai.bindings._cppsml import _TurnTimer\n")
+    assert run(tree).returncode == 0
+    put(tree, "splendor_ai/arena/tuning.py", "from .play import (\n    run,\n    _execution,\n)\n")
+    put(tree, "ui/board.py", "from splendor_ai.eat.model import _REFERENCE_SPANS\n")
+    result = run(tree)
+    assert result.returncode == 1
+    assert "splendor_ai/arena/tuning.py:1: [private] splendor_ai.arena.play._execution" in result.stdout
+    assert "ui/board.py:1: [private] splendor_ai.eat.model._REFERENCE_SPANS" in result.stdout
+
+
+def test_private_attributes_of_imported_modules_are_findings(tree: Path) -> None:
+    put(tree, "splendor_ai/arena/cells.py",
+        "from splendor_ai.bindings import _cppsml as _native\n_native._run()\n")
+    assert run(tree).returncode == 0
+    put(tree, "splendor_ai/arena/cells.py",
+        "import splendor_ai.eat.model as m\nfrom splendor_ai.eat import model\n"
+        "import splendor_ai.arena.play\n"
+        "m._SPANS\nmodel._SPANS\nsplendor_ai.arena.play._execution\n")
+    result = run(tree)
+    assert result.returncode == 1
+    assert "cells.py:4: [private] splendor_ai.eat.model._SPANS" in result.stdout
+    assert "cells.py:5: [private] splendor_ai.eat.model._SPANS" in result.stdout
+    assert "cells.py:6: [private] splendor_ai.arena.play._execution" in result.stdout
+
+
+def test_only_the_bindings_owner_spells_the_catalog_path(tree: Path) -> None:
+    literal = '"cppsml/data/sml-standard-catalog-v1/catalog.json"'
+    put(tree, "splendor_ai/bindings/__init__.py", f"STANDARD_CATALOG = {literal}\n")
+    assert run(tree).returncode == 0
+    put(tree, "tests/test_x.py", f"import pathlib\nCATALOG = pathlib.Path({literal})\n")
+    put(tree, "web/node_modules/pkg/x.py", f"C = {literal}\n")
+    result = run(tree)
+    assert result.returncode == 1
+    assert result.stdout.count("[catalog]") == 1
+    assert "tests/test_x.py:2: [catalog]" in result.stdout
+
+
+def test_native_code_has_one_sha256_and_one_json_parser(tree: Path) -> None:
+    put(tree, "extern/splendor-game/include/splendor/sha256.hpp", "constexpr int k = 0x428a2f98;\n")
+    put(tree, "cppsml/src/search/config.cpp", '#include "splendor/json.hpp"\n')
+    assert run(tree).returncode == 0
+    put(tree, "cppsml/src/training/sampling.cpp", "// round\nconst unsigned k[] = {0x428A2F98U};\n")
+    put(tree, "web/engine/bindings.cpp", '#include "nlohmann/json.hpp"\n')
+    put(tree, "scripts/tool/main.cpp", "class JsonCursor {};\n")
+    result = run(tree)
+    assert result.returncode == 1
+    assert "cppsml/src/training/sampling.cpp:2: [native-sha256]" in result.stdout
+    assert "web/engine/bindings.cpp:1: [native-json]" in result.stdout
+    assert "scripts/tool/main.cpp:1: [native-json]" in result.stdout

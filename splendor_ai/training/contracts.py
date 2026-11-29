@@ -37,20 +37,6 @@ _COSINE_DECAY_CONTRACT = "sml-cosine-decay-v1"
 _SETTINGS_FIELDS = {"preparation", "model", "objective", "optimization"}
 
 
-def _resolved_split(raw: Mapping[str, Any]) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        raise ValueError("training split must be an object")
-    return resolve_split(raw)
-
-
-def _resolved_sampling(raw: Any) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise ValueError("training sampling must be an object or null")
-    return resolve_sampling(raw)
-
-
 def _resolve_search_value_mix(raw: Any) -> dict[str, float] | None:
     """`null` or `{weight}`, the searched-value share of a training value target."""
     if raw is None:
@@ -244,8 +230,8 @@ def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
     resolved_model = _resolve_model(raw["model"])
     resolved_preparation = {
         **_resolve_preparation_contracts(preparation, resolved_model),
-        "split": _resolved_split(preparation["split"]),
-        "sampling": _resolved_sampling(preparation["sampling"]),
+        "split": resolve_split(preparation["split"]),
+        "sampling": None if preparation["sampling"] is None else resolve_sampling(preparation["sampling"]),
     }
     resolved_objective = _resolve_objective(raw["objective"])
 

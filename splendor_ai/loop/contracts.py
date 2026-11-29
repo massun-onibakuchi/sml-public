@@ -8,13 +8,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from splendor_ai.bindings import (
-    STAGED_ACTION_CONTRACT,
-    CATALOG_CONTRACT,
-    CATALOG_SHA256,
-    GAME_CONTRACT,
-    derive64,
-)
+from splendor_ai.bindings import derive64, game_identity
 from splendor_ai.bindings._cppsml import _start_coordinates
 from splendor_ai.actors.published import PublishedActor, located_actor
 from splendor_ai.arena.statistics import (
@@ -93,10 +87,8 @@ def _compatible_source(
 ) -> None:
     manifest = source.manifest
     expected = {
-        "game_contract": game["game_contract"],
+        **game,
         "max_game_plies": max_game_plies,
-        "catalog": game["catalog"],
-        "candidate_contract": game["candidate_contract"],
         "policy_target_contract": POLICY_TARGET_CONTRACT,
         "value_target_contract": VALUE_TARGET_CONTRACT,
     }
@@ -119,12 +111,7 @@ def _resolve_supplied(
     states = resolve_supplied_states(
         resolved,
         locator,
-        expected={
-            "game_contract": game["game_contract"],
-            "max_game_plies": max_game_plies,
-            "catalog": game["catalog"],
-            "candidate_contract": game["candidate_contract"],
-        },
+        expected={**game, "max_game_plies": max_game_plies},
     )
     return resolved, states
 
@@ -290,18 +277,8 @@ def resolve_loop(
     ):
         raise ValueError("initial incumbent actor and checkpoint are incompatible")
 
-    raw_game = raw["game"]
-    closed(
-        raw_game,
-        {"game_contract", "catalog", "candidate_contract"},
-        "loop game",
-    )
-    game = {
-        "game_contract": GAME_CONTRACT,
-        "catalog": {"contract": CATALOG_CONTRACT, "payload_sha256": CATALOG_SHA256},
-        "candidate_contract": STAGED_ACTION_CONTRACT,
-    }
-    if raw_game != game:
+    game = game_identity()
+    if raw["game"] != game:
         raise ValueError("loop game contracts are incompatible")
     max_game_plies = uint(raw["max_game_plies"], 32, "max_game_plies", positive=True)
 

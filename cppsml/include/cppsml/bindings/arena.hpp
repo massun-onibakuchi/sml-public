@@ -14,7 +14,7 @@ namespace cppsml::bindings {
 // An entrant of `player` with the defaults of every other field: the bridge sets those
 // fields, never the player variant. `selection` is `greedy`, `stage_greedy` or `sampled`;
 // any other name is rejected. The exploration reference holds `null_share` when
-// `has_null_share`; `proof` applies when `has_proof`.
+// `has_null_share`.
 ArenaEntrant make_rule_arena_entrant(const RulePolicy& policy);
 ArenaEntrant make_model_raw_arena_entrant(
     const ActorSource& actor,
@@ -22,8 +22,7 @@ ArenaEntrant make_model_raw_arena_entrant(
     double exploration_floor,
     bool has_null_share,
     double null_share,
-    bool has_proof,
-    const SearchProofConfig& proof);
+    const std::optional<SearchProofConfig>& proof);
 ArenaEntrant make_model_search_arena_entrant(const ActorSource& actor, const SearchConfig& search);
 
 // `validate_arena_player` of the entrant's player, and `validate_clocked_arena_player`

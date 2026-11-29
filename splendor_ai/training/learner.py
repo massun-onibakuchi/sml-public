@@ -9,6 +9,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.training.engine import SupervisedLearner
 from splendor_ai.training.metric_reduction import EvaluationTotals
 from splendor_ai.training.network import build_training_network
@@ -26,7 +27,7 @@ class PolicyValueLearner(SupervisedLearner):
         initial_optimizer_state: Mapping[str, Any] | None = None,
         execution_device_type: str = "cpu",
         evaluation_split: str = "test",
-        catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+        catalog_path: str | Path = STANDARD_CATALOG,
     ) -> None:
         model = resolved_run["model"]
         initialization = resolved_run["initialization"]

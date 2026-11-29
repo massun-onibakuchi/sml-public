@@ -20,6 +20,7 @@ import numpy as np
 import pyarrow as pa
 import torch
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.eat.actor import OnnxModelArtifact
 from splendor_ai.eat.config import EAT_CHECKPOINT_CONTRACT
 from splendor_ai.eat.model import EatPolicyValueModel, build_eat_model, load_eat_checkpoint
@@ -28,13 +29,18 @@ from splendor_ai.nnue.actor import NnueActorArtifact
 from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT
 from splendor_ai.nnue.export import export_nnue_actor
 from splendor_ai.nnue.model import NnuePolicyValueModel, load_nnue_model
-from splendor_ai.artifacts.envelope import open_manifest, verify_inventory, verify_payload
+from splendor_ai.artifacts.envelope import (
+    open_manifest,
+    payload_descriptor,
+    verify_descriptor,
+    verify_inventory,
+)
 from splendor_ai.artifacts.kinds import PV_LEARNER_CHECKPOINT_KIND
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.preparation.cache import PreparedCache
 from splendor_ai.preparation.composition import PVSource, open_pv_source
 from splendor_ai.sources.payload import iter_decision_batches
-from splendor_ai.artifacts.scalars import decimal_uint, json_uint
+from splendor_ai.artifacts.scalars import json_uint
 from splendor_ai.artifacts.identity import (
     canonical_json_bytes,
     manifest_payload_sha256,
@@ -199,7 +205,7 @@ def export_nnue_checkpoint(
     *,
     check_source: str | Path | PVSource,
     check_decisions: int = 4096,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> NnueActorArtifact:
     """Publish the integer actor of an NNUE learner checkpoint: its rounding is measured on
     the first `check_decisions` decisions of the PV source at `check_source`, read in
@@ -287,11 +293,7 @@ def publish_checkpoint(
             "training_identity": identity,
             "resolved_run": resolved_run,
             "progress": encoded_progress,
-            "checkpoint": {
-                "path": "checkpoint.ckpt",
-                "byte_count": str(checkpoint_path.stat().st_size),
-                "sha256": sha256_file(checkpoint_path),
-            },
+            "checkpoint": payload_descriptor(temporary, "checkpoint.ckpt"),
             "runtime_evidence": dict(runtime_evidence),
         }
         manifest["payload_sha256"] = manifest_payload_sha256(manifest)
@@ -371,16 +373,8 @@ def open_learner_checkpoint(path: str | Path) -> LearnerCheckpoint:
     ):
         raise ValueError("learner checkpoint progress encoding is invalid")
     _validate_runtime_evidence(manifest["runtime_evidence"])
-    descriptor = manifest["checkpoint"]
-    if (
-        not isinstance(descriptor, Mapping)
-        or set(descriptor) != {"path", "byte_count", "sha256"}
-        or descriptor["path"] != "checkpoint.ckpt"
-    ):
-        raise ValueError("learner checkpoint descriptor is invalid")
-    byte_count = decimal_uint(descriptor["byte_count"], 64, "checkpoint.byte_count")
-    checkpoint_path = verify_payload(
-        root, "checkpoint.ckpt", byte_count, descriptor["sha256"], "learner checkpoint"
+    checkpoint_path = verify_descriptor(
+        root, manifest["checkpoint"], "checkpoint.ckpt", "learner checkpoint"
     )
     verify_inventory(root, {"manifest.json", "checkpoint.ckpt"}, "learner checkpoint")
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)

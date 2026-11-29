@@ -6,7 +6,7 @@ import pyarrow.parquet as pq
 from splendor_ai.starts.sampling import sample_start_states
 from splendor_ai.starts.states import open_start_state_set
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def request(start_source: dict) -> dict:

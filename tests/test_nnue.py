@@ -30,7 +30,7 @@ from splendor_ai.loop.monitor import run_loop_monitor
 from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT, nnue_features
 from splendor_ai.nnue.model import nnue_choice_sharing, nnue_row_sharing
 from splendor_ai.preparation.cache import prepare_training_cache
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.sources.self_play import SELF_PLAY_REQUEST_CONTRACT, generate_self_play_source
 from splendor_ai.sources.supervised import generate_supervised_source, open_supervised_source
 from splendor_ai.training.checkpoint import export_nnue_checkpoint, export_onnx_model

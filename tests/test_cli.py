@@ -17,7 +17,7 @@ from splendor_ai.training.contracts import resolve_training_run
 from tests.helpers import teacher, three_way_split
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def _write_yaml(path: Path, text: str) -> Path:

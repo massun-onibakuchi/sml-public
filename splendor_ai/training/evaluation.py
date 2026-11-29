@@ -8,6 +8,7 @@ import lightning as L
 import torch
 from lightning.pytorch.loggers import TensorBoardLogger
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.preparation.cache import PreparedCache
 from splendor_ai.training.checkpoint import (
     LearnerCheckpoint,
@@ -31,7 +32,7 @@ def validation_loss(
     *,
     device_type: str,
     data_workers: int,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> float:
     resolved = checkpoint.manifest["resolved_run"]
     precision = lightning_precision(resolved, device_type)
@@ -81,7 +82,7 @@ def evaluate_checkpoint(
     split: str,
     device_type: str = "cpu",
     data_workers: int = 0,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> dict[str, float]:
     """Explicitly evaluate one learner checkpoint on one split of its own cache."""
     validate_execution(device_type, data_workers)

@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from splendor_ai import bindings
-from splendor_ai.artifacts.envelope import open_manifest, verify_inventory, verify_payload
+from splendor_ai.artifacts.envelope import open_manifest, verify_descriptor, verify_inventory
 from splendor_ai.artifacts.identity import manifest_payload_sha256
 from splendor_ai.artifacts.kinds import NNUE_ACTOR_KIND, PV_LEARNER_CHECKPOINT_KIND
-from splendor_ai.artifacts.scalars import artifact_ref, closed, decimal_uint, sha256_digest
-from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT
+from splendor_ai.artifacts.scalars import artifact_ref, closed, sha256_digest
+from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT, resolve_seat_offsets
 
 VALUE_WEIGHTS = "value.nnue"
 POLICY_WEIGHTS = "policy.nnue"
@@ -32,8 +32,6 @@ _NETWORK_FIELDS = {
     "value": {"contract", "width", "hidden", "quantization", "integer_check", "weights"},
     "policy": {"contract", "width", "quantization", "integer_check", "weights"},
 }
-# Seat offsets a row layout may hold (`NnueRowLayout`).
-_SEAT_OFFSETS = range(2, 5)
 
 
 @dataclass(frozen=True)
@@ -117,20 +115,12 @@ def open_nnue_actor(path: str | Path) -> NnueActorArtifact:
     if mismatch is not None:
         raise ValueError(f"NNUE actor does not match this build: {mismatch}; re-export it")
     sha256_digest(manifest["catalog_sha256"], "NNUE actor catalog_sha256")
-    seat_offsets = manifest["seat_offsets"]
-    if isinstance(seat_offsets, bool) or seat_offsets not in _SEAT_OFFSETS:
-        raise ValueError("NNUE actor seat_offsets is invalid")
+    resolve_seat_offsets(manifest["seat_offsets"], "NNUE actor seat_offsets")
     if manifest["source_checkpoint"] is not None:
         artifact_ref(
             manifest["source_checkpoint"], PV_LEARNER_CHECKPOINT_KIND, "NNUE source checkpoint")
     for name, weights in (("value", VALUE_WEIGHTS), ("policy", POLICY_WEIGHTS)):
-        descriptor = closed(manifest[name]["weights"], {"path", "byte_count", "sha256"},
-                            f"NNUE {name} weights")
-        if descriptor["path"] != weights:
-            raise ValueError(f"NNUE {name} weights descriptor is invalid")
-        verify_payload(
-            root, weights, decimal_uint(descriptor["byte_count"], 64, f"NNUE {name} byte_count"),
-            descriptor["sha256"], f"NNUE {name} weights")
+        verify_descriptor(root, manifest[name]["weights"], weights, f"NNUE {name} weights")
     if manifest_payload_sha256(manifest) != manifest["payload_sha256"]:
         raise ValueError("NNUE actor payload identity is invalid")
     verify_inventory(root, NnueActorArtifact.files, "NNUE actor")

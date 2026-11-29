@@ -102,8 +102,9 @@ export interface Engine {
     create(host: string, settings: string, unixMs: number): HostMatch;
     restore(host: string, log: string, nowMs: number): HostMatch;
   };
-  SearchDriver: new (maxGamePlies: number, search: unknown, leafBatch: number) => SearchDriver;
-  EatSearchDriver: new (maxGamePlies: number, law: PolicyLaw, search: unknown, leafBatch: number) => EatSearchDriver;
+  /** `search` is the resolved search's JSON text (`cppsml::parse_search_config`). */
+  SearchDriver: new (maxGamePlies: number, search: string, leafBatch: number) => SearchDriver;
+  EatSearchDriver: new (maxGamePlies: number, law: PolicyLaw, search: string, leafBatch: number) => EatSearchDriver;
   NnueActor: new (valuePath: string, policyPath: string, identity: string) => NativeActor;
   FS: {
     writeFile(path: string, bytes: Uint8Array, options: { canOwn: boolean }): void;

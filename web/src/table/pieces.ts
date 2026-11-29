@@ -6,9 +6,8 @@ import {
   MeshStandardMaterial, RingGeometry, Shape, ShapeGeometry, type Material, type Object3D, type Texture,
 } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { PIECE_NAMES } from "../../pieces/pieces.mjs";
+import { CARD_HEIGHT, CARD_WIDTH, PIECE_NAMES } from "../../pieces/pieces.mjs";
 import type { Faces } from "./faces.ts";
-import { CARD_HEIGHT, CARD_WIDTH } from "./layout.ts";
 import { COLORS, GOLD, type Card, type Color, type Noble } from "./model.ts";
 import type { Palette } from "./palette.ts";
 

@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from splendor_ai import bindings
+from splendor_ai.artifacts.scalars import finite, positive_int, uint
 from splendor_ai.eat.layout import EAT_INPUT_CONTRACT, EAT_ONNX_INTERFACE, WDL_CLASS_ORDER
 
 EAT_MODEL_CONTRACT = bindings.EAT_MODEL_CONTRACT
@@ -89,8 +90,8 @@ def _resolve_value_readout(raw: Any, width: int) -> dict[str, Any]:
     if raw["kind"] not in VALUE_READOUT_KINDS:
         raise ValueError(f"value_readout.kind must be one of {list(VALUE_READOUT_KINDS)}")
     heads = raw["heads"]
-    if isinstance(heads, bool) or not isinstance(heads, int) or not 0 < heads <= width:
-        raise ValueError("value_readout.heads must be a positive integer no wider than width")
+    if positive_int(heads, "value_readout.heads") > width:
+        raise ValueError("value_readout.heads must be no wider than width")
     if width % heads:
         raise ValueError("width must be divisible by value_readout.heads")
     return {"kind": raw["kind"], "heads": heads}
@@ -117,21 +118,11 @@ def resolve_eat_model_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         "feed_forward_width",
     )
     for field in integer_fields:
-        value = raw[field]
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 < value < 1 << 16
-        ):
-            raise ValueError(f"{field} must be a positive uint16")
+        uint(raw[field], 16, field, positive=True)
     if raw["width"] % raw["attention_heads"] != 0:
         raise ValueError("width must be divisible by attention_heads")
     dropout = raw["dropout"]
-    if (
-        isinstance(dropout, bool)
-        or not isinstance(dropout, (int, float))
-        or not 0.0 <= dropout < 1.0
-    ):
+    if finite(dropout, "dropout", nonnegative=True) >= 1.0:
         raise ValueError("dropout must be finite in [0, 1)")
     resolved = {
         "contract": raw["contract"],

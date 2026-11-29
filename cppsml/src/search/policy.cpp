@@ -15,19 +15,21 @@
 namespace cppsml::internal {
 namespace {
 
+// Subtracts in double before scaling: finite float logits can differ by more than FLT_MAX.
 template <typename Logit>
-void softmax_into(const std::vector<Logit>& logits, std::vector<double>& result) {
+void softmax_into(
+    const std::vector<Logit>& logits, std::vector<double>& result, const double temperature) {
     if (logits.empty()) throw std::invalid_argument("policy logits are empty");
     if (std::any_of(logits.begin(), logits.end(), [](const Logit value) {
             return !std::isfinite(value);
         })) {
         throw std::invalid_argument("policy logits must be finite");
     }
-    const Logit maximum = *std::max_element(logits.begin(), logits.end());
+    const double maximum = *std::max_element(logits.begin(), logits.end());
     result.resize(logits.size());
     double total = 0.0;
     for (std::size_t index = 0; index < logits.size(); ++index) {
-        result[index] = std::exp(static_cast<double>(logits[index] - maximum));
+        result[index] = std::exp((static_cast<double>(logits[index]) - maximum) / temperature);
         total += result[index];
     }
     if (!std::isfinite(total) || total <= 0.0) {
@@ -54,30 +56,16 @@ private:
 }  // namespace
 
 void softmax(const std::vector<float>& logits, std::vector<double>& result) {
-    softmax_into(logits, result);
+    softmax_into(logits, result, 1.0);
 }
 
 void softmax(
     const std::vector<float>& logits, std::vector<double>& result, const double temperature) {
-    if (logits.empty()) throw std::invalid_argument("policy logits are empty");
-    if (std::any_of(logits.begin(), logits.end(), [](const float value) {
-            return !std::isfinite(value);
-        })) {
-        throw std::invalid_argument("policy logits must be finite");
-    }
-    const double maximum = *std::max_element(logits.begin(), logits.end());
-    result.resize(logits.size());
-    double total = 0.0;
-    for (std::size_t index = 0; index < logits.size(); ++index) {
-        // Subtract in double before dividing: finite float logits can differ by > FLT_MAX.
-        result[index] = std::exp((static_cast<double>(logits[index]) - maximum) / temperature);
-        total += result[index];
-    }
-    for (double& value : result) value /= total;
+    softmax_into(logits, result, temperature);
 }
 
 void softmax(const std::vector<double>& logits, std::vector<double>& result) {
-    softmax_into(logits, result);
+    softmax_into(logits, result, 1.0);
 }
 
 std::vector<double> policy_distribution(std::vector<double> values) {

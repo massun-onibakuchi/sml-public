@@ -7,13 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from splendor_ai.bindings import (
-    CATALOG_CONTRACT,
-    CATALOG_SHA256,
-    GAME_CONTRACT,
-    STAGED_ACTION_CONTRACT,
-)
-from splendor_ai.eat.actor import OnnxModelArtifact, located_onnx_model
+from splendor_ai.bindings import game_identity
+from splendor_ai.actors.published import located_actor
+from splendor_ai.eat.actor import OnnxModelArtifact
 from splendor_ai.eat.model import EatPolicyValueModel, build_eat_model
 from splendor_ai.eat.config import POLICY_LAWS, resolve_eat_model_config, with_policy_law
 from splendor_ai.policies.evaluation import resolve_stage_reference
@@ -229,7 +225,8 @@ def _probe(
         return None, None
     closed(raw, {"every", "opponent", "greedy_pairs", "searched"}, "PPO probe")
     reference = artifact_ref(raw["opponent"], EAT_ONNX_KIND, "probe opponent")
-    opponent = located_onnx_model(reference, locate(reference, locations), "probe opponent")
+    # The reference names an EAT ONNX kind, so the matching actor is an ONNX model.
+    opponent = located_actor(reference, locate(reference, locations), "probe opponent")
     searched = raw["searched"]
     if searched is not None:
         closed(searched, {"pairs", "search"}, "searched probe")
@@ -252,11 +249,7 @@ def resolve_ppo_run(
     closed(raw, _RUN_FIELDS, "PPO run")
     if raw["contract"] != PPO_RUN_CONTRACT:
         raise ValueError("unsupported PPO run contract")
-    game = {
-        "game_contract": GAME_CONTRACT,
-        "catalog": {"contract": CATALOG_CONTRACT, "payload_sha256": CATALOG_SHA256},
-        "candidate_contract": STAGED_ACTION_CONTRACT,
-    }
+    game = game_identity()
     if raw["game"] != game:
         raise ValueError("PPO game contracts are incompatible")
     initialization, model = _initialization(raw["initialization"], locations)

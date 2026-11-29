@@ -40,7 +40,10 @@ _CONTRACT_NAMES = (
     "GAME_CONTRACT",
     "GUMBEL_CONTRACT",
     "NNUE_CHOICE_ROW_CONTRACT",
+    "NNUE_MAX_HIDDEN",
+    "NNUE_MAX_WIDTH",
     "NNUE_POLICY_CONTRACT",
+    "NNUE_SEAT_OFFSETS",
     "NNUE_ROW_CONTRACT",
     "NNUE_VALUE_CONTRACT",
     "OPPONENT_DENIAL_POLICY_CONTRACT",
@@ -84,4 +87,15 @@ def derive64(root: int, domain: str, coordinates: tuple[int, ...] = ()) -> int:
     return _require_native().derive64(root, domain, coordinates)
 
 
-__all__ = [*_CONTRACT_NAMES, "STANDARD_CATALOG", "derive64"]
+def game_identity() -> dict[str, object]:
+    """The game every artifact and run of this build plays: its contract, the catalog's
+    identity and the candidate (staged action) contract. A fresh mapping per call."""
+    native = _require_native()
+    return {
+        "game_contract": native.GAME_CONTRACT,
+        "catalog": {"contract": native.CATALOG_CONTRACT, "payload_sha256": native.CATALOG_SHA256},
+        "candidate_contract": native.STAGED_ACTION_CONTRACT,
+    }
+
+
+__all__ = [*_CONTRACT_NAMES, "STANDARD_CATALOG", "derive64", "game_identity"]

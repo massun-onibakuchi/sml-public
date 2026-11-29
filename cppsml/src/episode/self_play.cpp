@@ -309,6 +309,29 @@ ValidationResult validate_playout_cap(const SearchConfig& full, const PlayoutCap
     return validate_search_config(fast_search_config(*puct, cap));
 }
 
+std::optional<PlayoutCap> parse_playout_cap(const splendor::Json& raw) {
+    if (raw.is_null()) return std::nullopt;
+    raw.closed({"full_search_probability", "fast_search"}, "playout cap");
+    const splendor::Json& fast = raw.at("fast_search");
+    fast.closed({"simulation_budget", "model_simulations", "cleanup"}, "fast search");
+    return PlayoutCap{
+        raw.at("full_search_probability").as_double("full_search_probability"),
+        static_cast<std::uint32_t>(fast.at("simulation_budget").as_uint("fast simulation_budget", 32)),
+        static_cast<std::uint32_t>(fast.at("model_simulations").as_uint("fast model_simulations", 32)),
+        parse_cleanup_allocation(fast.at("cleanup"))};
+}
+
+splendor::Json playout_cap_json(const std::optional<PlayoutCap>& cap) {
+    using splendor::Json;
+    if (!cap) return Json();
+    return Json(Json::Object{
+        {"full_search_probability", cap->full_search_probability},
+        {"fast_search", Json(Json::Object{
+             {"simulation_budget", cap->simulation_budget},
+             {"model_simulations", cap->model_simulations},
+             {"cleanup", cleanup_allocation_json(cap->cleanup)}})}});
+}
+
 std::vector<EpisodeStart> self_play_initial_setup_starts(
     const Catalog& catalog,
     const std::uint32_t max_game_plies,

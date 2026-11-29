@@ -2,9 +2,8 @@
 include cppsml/CMakeLists.txt
 recursive-include cppsml/include *.h *.hpp
 recursive-include cppsml/src *.cpp *.hpp
-recursive-include cppsml/third_party *.c *.h *.hpp *.txt
+recursive-include cppsml/third_party *.c *.h *.txt
 recursive-include cppsml/third_party *.md
-include cppsml/third_party/picosha2/LICENSE
 include cppsml/third_party/onnxruntime/LICENSE
 recursive-include cppsml/tests *.cpp *.hpp
 recursive-include cppsml/data *.json

@@ -1,7 +1,6 @@
 import copy
 import json
 import shutil
-from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -14,7 +13,7 @@ pytest.importorskip("onnxruntime")
 from splendor_ai.eat.model import save_eat_checkpoint
 from splendor_ai.loop.controller import run_self_play_loop
 from splendor_ai.loop.monitor import run_loop_monitor
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.sources.self_play import open_self_play_source
 from splendor_ai.sources.supervised import open_supervised_source
 from splendor_ai.starts.states import import_start_state_set
@@ -23,7 +22,7 @@ from splendor_ai.training.checkpoint import (
 )
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def _challenger_training(resolved_run: dict) -> dict:

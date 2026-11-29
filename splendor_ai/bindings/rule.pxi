@@ -1,89 +1,47 @@
 cdef extern from "cppsml/rule/rule_policy.hpp" namespace "cppsml":
-    cppclass UniformRandomPolicy:
-        pass
     cppclass TeacherConfig:
-        uint32_t max_depth_plies
-        uint32_t root_top_k
-        uint32_t opponent_top_k
-        uint32_t self_continuation_top_k
-        double depth2_opponent_scale
-        double depth3_self_weight
-        double prior_probability_floor
-        double output_temperature
-    cppclass PointRushConfig:
-        double output_temperature
-    cppclass ReserveAnchorConfig:
-        double output_temperature
-    cdef enum class DenialOpponentProfile:
-        EngineBuilder
-        ReserveAnchor
-        PointRush
-    cppclass OpponentDenialConfig:
-        DenialOpponentProfile opponent_profile
-        double output_temperature
-    # `std::variant` of the configurations above; each converts to it.
+        pass
+    # `std::variant` of the rule policies' configurations.
     cppclass RulePolicy:
         RulePolicy() except +
-        RulePolicy(const UniformRandomPolicy&) except +
-        RulePolicy(const TeacherConfig&) except +
-        RulePolicy(const PointRushConfig&) except +
-        RulePolicy(const ReserveAnchorConfig&) except +
-        RulePolicy(const OpponentDenialConfig&) except +
-    ValidationResult validate_rule_policy(const RulePolicy&) except +
 
 
-cdef TeacherConfig _teacher_config(dict raw):
-    cdef TeacherConfig config
-    config.max_depth_plies = raw["max_depth_plies"]
-    config.root_top_k = raw["root_top_k"]
-    config.opponent_top_k = raw["opponent_top_k"]
-    config.self_continuation_top_k = raw["self_continuation_top_k"]
-    config.depth2_opponent_scale = raw["depth2_opponent_scale"]
-    config.depth3_self_weight = raw["depth3_self_weight"]
-    config.prior_probability_floor = raw["prior_probability_floor"]
-    config.output_temperature = raw["output_temperature"]
-    return config
+cdef extern from *:
+    """
+    #include "cppsml/common/contracts.hpp"
+    #include "cppsml/rule/rule_policy.hpp"
+    #include <stdexcept>
+    static cppsml::RulePolicy sml_rule_policy(const std::string& text) {
+        return cppsml::parse_rule_policy(splendor::Json::parse(text));
+    }
+    static cppsml::TeacherConfig sml_teacher_config(const std::string& text) {
+        const cppsml::RulePolicy policy = sml_rule_policy(text);
+        const auto* teacher = std::get_if<cppsml::TeacherConfig>(&policy);
+        if (!teacher) throw std::invalid_argument("unsupported teacher contract");
+        return *teacher;
+    }
+    // The canonical resolved form of a rule policy, checked by its native validator;
+    // `teacher` admits only the teacher, the one rule policy that supplies targets.
+    static std::string sml_resolve_rule_policy(const std::string& text, bool teacher) {
+        const cppsml::RulePolicy policy = sml_rule_policy(text);
+        if (teacher && !std::holds_alternative<cppsml::TeacherConfig>(policy)) {
+            throw std::invalid_argument("unsupported teacher contract");
+        }
+        const cppsml::ValidationResult result = cppsml::validate_rule_policy(policy);
+        if (!result.valid) throw std::invalid_argument(result.message);
+        return cppsml::rule_policy_json(policy).dump();
+    }
+    """
+    RulePolicy sml_rule_policy(const string&) except +
+    TeacherConfig sml_teacher_config(const string&) except +
+    string sml_resolve_rule_policy(const string&, bint) except +
 
 
-cdef OpponentDenialConfig _opponent_denial_config(dict raw):
-    cdef OpponentDenialConfig config
-    profile = raw["opponent_profile"]
-    if profile == "engine-builder":
-        config.opponent_profile = DenialOpponentProfile.EngineBuilder
-    elif profile == "reserve-anchor":
-        config.opponent_profile = DenialOpponentProfile.ReserveAnchor
-    elif profile == "point-rush":
-        config.opponent_profile = DenialOpponentProfile.PointRush
-    else:
-        raise ValueError(
-            "opponent denial opponent_profile must be engine-builder, reserve-anchor, "
-            "or point-rush"
-        )
-    config.output_temperature = raw["output_temperature"]
-    return config
+cdef RulePolicy _rule_policy(object raw) except *:
+    return sml_rule_policy(_json_text(raw))
 
 
-cdef RulePolicy _rule_policy(dict raw) except *:
-    """The native rule policy of one resolved rule-policy configuration."""
-    cdef UniformRandomPolicy uniform
-    cdef PointRushConfig point_rush
-    cdef ReserveAnchorConfig reserve_anchor
-    contract = raw["contract"]
-    if contract == RANDOM_POLICY_CONTRACT:
-        return RulePolicy(uniform)
-    if contract == TEACHER_POLICY_CONTRACT:
-        return RulePolicy(_teacher_config(raw))
-    if contract == POINT_RUSH_POLICY_CONTRACT:
-        point_rush.output_temperature = raw["output_temperature"]
-        return RulePolicy(point_rush)
-    if contract == RESERVE_ANCHOR_POLICY_CONTRACT:
-        reserve_anchor.output_temperature = raw["output_temperature"]
-        return RulePolicy(reserve_anchor)
-    if contract == OPPONENT_DENIAL_POLICY_CONTRACT:
-        return RulePolicy(_opponent_denial_config(raw))
-    raise ValueError("unsupported rule policy contract")
-
-
-def _validate_rule_policy(dict policy):
-    """Raise unless a resolved rule-policy configuration satisfies its native policy."""
-    _require_valid(validate_rule_policy(_rule_policy(policy)))
+def _resolve_rule_policy(object raw, bint teacher=False):
+    """The canonical resolved form of a rule policy (`cppsml::parse_rule_policy`), checked
+    natively; `teacher` admits only the teacher."""
+    return _json.loads(sml_resolve_rule_policy(_json_text(raw), teacher))

@@ -5,8 +5,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from splendor_ai.eat.layout import CANDIDATE_WIDTH, NOBLE_REFERENCE_COLUMN, TIER_COUNT, TIER_ROW_BASE
-from splendor_ai.eat.model import _REFERENCE_SPANS
+from splendor_ai.eat.layout import (
+    CANDIDATE_REFERENCE_SPANS, CANDIDATE_WIDTH, NOBLE_REFERENCE_COLUMN, TIER_COUNT, TIER_ROW_BASE,
+)
 from splendor_ai.eat.rows import MASKED_LOGIT
 
 
@@ -40,8 +41,8 @@ class DenseGraph(nn.Module):
         m = self.model
         first, activation, output = m.candidate_embedding
         hidden = F.linear(tokens, first.weight[:, :CANDIDATE_WIDTH], first.bias)
-        weights = first.weight[:, CANDIDATE_WIDTH:].reshape(first.out_features, len(_REFERENCE_SPANS), -1)
-        for role, (low, end) in enumerate(_REFERENCE_SPANS):
+        weights = first.weight[:, CANDIDATE_WIDTH:].reshape(first.out_features, len(CANDIDATE_REFERENCE_SPANS), -1)
+        for role, (low, end) in enumerate(CANDIDATE_REFERENCE_SPANS):
             # Route K candidates against the small constant span for this role.
             # In particular, do not expand the noble table to [B,K,nobles,width].
             select = references[..., role:role + 1] == torch.arange(low, end, device=state.device)

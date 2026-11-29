@@ -17,6 +17,16 @@ cdef extern from "cppsml/training/sampling.hpp" namespace "cppsml":
         size_t row_count,
         uint8_t* retain,
     ) except + nogil
+    void native_assign_split_groups "cppsml::assign_split_groups" (
+        const string& prefix,
+        const string& suffix,
+        uint32_t train_weight,
+        uint32_t validation_weight,
+        uint32_t test_weight,
+        const uint64_t* start_coordinate,
+        size_t count,
+        uint8_t* codes,
+    ) except + nogil
 
 cdef extern from "cppsml/training/policy_targets.hpp" namespace "cppsml":
     void native_clean_support_fallback "cppsml::clean_support_fallback" (
@@ -87,6 +97,26 @@ def _select_retained_rows(
     with nogil:
         native_select_retained_rows(seed, quota, budget, starts, seats, ordinals, count, mask)
     return output.view(np.bool_)
+
+
+def _assign_split_groups(
+    bytes prefix, bytes suffix, uint32_t train_weight, uint32_t validation_weight,
+    uint32_t test_weight, const uint64_t[::1] start_coordinate,
+):
+    """sml-group-split-v2 codes of contiguous uint64 start coordinates."""
+    import numpy as np
+    cdef Py_ssize_t count = start_coordinate.shape[0]
+    output = np.empty(count, dtype=np.uint8)
+    if not count:
+        return output
+    cdef uint8_t[::1] codes = output
+    cdef string native_prefix = prefix
+    cdef string native_suffix = suffix
+    with nogil:
+        native_assign_split_groups(
+            native_prefix, native_suffix, train_weight, validation_weight, test_weight,
+            &start_coordinate[0], count, &codes[0])
+    return output
 
 
 def _clean_support_fallback(

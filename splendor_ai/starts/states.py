@@ -11,12 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from splendor_ai.bindings import (
-    STAGED_ACTION_CONTRACT,
-    CATALOG_CONTRACT,
-    CATALOG_SHA256,
-    GAME_CONTRACT,
-)
+from splendor_ai.bindings import STANDARD_CATALOG, game_identity
 from splendor_ai.bindings._cppsml import (
     _import_start_states_arrow,
     _start_coordinates,
@@ -67,8 +62,7 @@ class StartStateSet:
         domain: str = "group-start",
     ) -> pa.RecordBatchReader:
         """Read only parts containing coordinates selected for `groups`."""
-        if isinstance(execution_root, bool) or not isinstance(execution_root, int) or not 0 <= execution_root < 1 << 64:
-            raise ValueError("execution_root must be a uint64")
+        uint(execution_root, 64, "execution_root")
         if not isinstance(groups, range) or groups.step != 1 or not groups:
             raise ValueError("groups must be a non-empty contiguous ascending range")
         if not (0 <= groups.start and groups.stop <= 1 << 64):
@@ -109,7 +103,7 @@ def import_start_state_set(
     max_game_plies: int,
     output_path: str | Path,
     *,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> StartStateSet:
     """Validate every authored row natively and publish one immutable state set."""
     max_game_plies = uint(
@@ -130,10 +124,8 @@ def import_start_state_set(
         pq.write_table(canonical, state_path, compression="zstd")
         manifest: dict[str, Any] = {
             "artifact_contract": START_STATE_SET_KIND,
-            "game_contract": GAME_CONTRACT,
+            **game_identity(),
             "max_game_plies": max_game_plies,
-            "catalog": {"contract": CATALOG_CONTRACT, "payload_sha256": CATALOG_SHA256},
-            "candidate_contract": STAGED_ACTION_CONTRACT,
             "state_schema": _STATE_SCHEMA_ID,
             "state_count": str(canonical.num_rows),
             "files": [part_descriptor(state_path, temporary, canonical.num_rows)],
@@ -149,13 +141,10 @@ def open_start_state_set(path: str | Path) -> StartStateSet:
     closed(manifest, _MANIFEST_FIELDS, "start-state manifest")
     if (
         manifest["artifact_contract"] != START_STATE_SET_KIND
-        or manifest["game_contract"] != GAME_CONTRACT
-        or manifest["candidate_contract"] != STAGED_ACTION_CONTRACT
         or manifest["state_schema"] != _STATE_SCHEMA_ID
+        or any(manifest[field] != value for field, value in game_identity().items())
     ):
         raise ValueError("start-state manifest contracts are incompatible")
-    if manifest["catalog"] != {"contract": CATALOG_CONTRACT, "payload_sha256": CATALOG_SHA256}:
-        raise ValueError("start-state catalog is incompatible")
     uint(manifest["max_game_plies"], 32, "max_game_plies", positive=True)
     state_count = decimal_uint(manifest["state_count"], 64, "state_count", positive=True)
     if manifest_payload_sha256(manifest) != manifest["payload_sha256"]:

@@ -44,6 +44,12 @@ CANDIDATE_REFERENCE_RANGES = tuple(
     )
     for column in range(CANDIDATE_REFERENCE_WIDTH)
 )
+# Per reference column: the contiguous state-row span `[low, end)` covering its ranges; a
+# reference value is an absolute entity row, so the span's first row is what zero names.
+CANDIDATE_REFERENCE_SPANS = tuple(
+    (min(first for (first, _), _ in ranges), max(end for (_, end), _ in ranges))
+    for ranges in CANDIDATE_REFERENCE_RANGES
+)
 # The staged decision phase one-hot `[main, cleanup]`.
 DECISION_CONTEXT_WIDTH = _LAYOUT["decision_context_width"]
 KIND_COLUMNS = {
@@ -70,6 +76,7 @@ __all__ = [
     "ACTOR_SEAT_COLUMN",
     "BANK_ROW",
     "CANDIDATE_REFERENCE_RANGES",
+    "CANDIDATE_REFERENCE_SPANS",
     "CANDIDATE_REFERENCE_WIDTH",
     "CANDIDATE_WIDTH",
     "CARD_COUNT",

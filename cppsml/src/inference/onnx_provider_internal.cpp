@@ -3,13 +3,14 @@
 #include "cppsml/eat/features.hpp"
 
 #include "onnxruntime/onnxruntime_c_api.h"
-#include "picosha2/picosha2.h"
+#include "splendor/sha256.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -51,30 +52,22 @@ struct Library {
     void* handle;
 };
 
+using splendor::Sha256;
+
+std::string sha256_hex(const std::string_view bytes) { return Sha256::hex(Sha256::digest(bytes)); }
+
 std::string hash_file(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("cannot hash ONNX cache input: " + path.string());
-    picosha2::hash256_one_by_one hash;
+    Sha256 hash;
     std::array<char, 65536> buffer{};
     while (input) {
         input.read(buffer.data(), buffer.size());
         const std::streamsize count = input.gcount();
-        if (count > 0) hash.process(buffer.begin(), buffer.begin() + count);
+        if (count > 0) hash.update(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
     }
     if (!input.eof()) throw std::runtime_error("cannot read ONNX cache input: " + path.string());
-    hash.finish();
-    return picosha2::get_hash_hex_string(hash);
-}
-
-std::string hash_bytes(const std::span<const char> bytes) {
-    picosha2::hash256_one_by_one hash;
-    for (std::size_t offset = 0; offset < bytes.size();) {
-        const std::size_t count = std::min<std::size_t>(65536, bytes.size() - offset);
-        hash.process(bytes.begin() + offset, bytes.begin() + offset + count);
-        offset += count;
-    }
-    hash.finish();
-    return picosha2::get_hash_hex_string(hash);
+    return Sha256::hex(hash.finish());
 }
 
 std::filesystem::path cache_root();
@@ -97,7 +90,7 @@ std::string file_signature(const std::filesystem::path& path) {
         + std::to_string(changed.tv_nsec);
 }
 
-bool sha256_hex(const std::string_view text) {
+bool is_sha256_hex(const std::string_view text) {
     return text.size() == 64 && std::all_of(text.begin(), text.end(), [](const char digit) {
         return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
     });
@@ -111,10 +104,10 @@ std::string hash_stack_file(const std::filesystem::path& path) {
     const std::filesystem::path canonical = std::filesystem::canonical(path);
     const std::string signature = file_signature(canonical);
     const std::filesystem::path memo = cache_root() / "file-digests"
-        / picosha2::hash256_hex_string(canonical.string() + "\n" + signature);
+        / sha256_hex(canonical.string() + "\n" + signature);
     if (std::ifstream input(memo, std::ios::binary); input) {
         std::string digest;
-        if (std::getline(input, digest) && sha256_hex(digest)) return digest;
+        if (std::getline(input, digest) && is_sha256_hex(digest)) return digest;
     }
     const std::string digest = hash_file(canonical);
     if (file_signature(canonical) != signature) return digest;  // changed while hashing
@@ -175,7 +168,17 @@ std::string stack_identity(
         + ";trt=" + std::to_string(infer_version()) + ":"
         + hash_stack_file(tensorrt_info.dli_fname)
         + ";driver=" + driver.data()
-        + ";gpu=" + picosha2::bytes_to_hex_string(std::begin(uuid.bytes), std::end(uuid.bytes));
+        + ";gpu=" + [&uuid] {
+              // The v4 cache key spells each UUID `char` as `%02x` of its `unsigned int`
+              // conversion, sign-extended where `char` is signed; existing caches key on it.
+              std::string out;
+              char digits[9];
+              for (const char byte : uuid.bytes) {
+                  std::snprintf(digits, sizeof digits, "%02x", static_cast<unsigned int>(byte));
+                  out += digits;
+              }
+              return out;
+          }();
 }
 
 std::filesystem::path cache_root() {
@@ -206,7 +209,7 @@ std::filesystem::path cache_directory_for_graph_hash(
     const std::size_t profile_width) {
     const std::string identity = "sml-trt-cache-v4;graph=" + graph + ";" + stack
         + ";" + configuration + ";profile_maxK=" + std::to_string(profile_width);
-    return cache_root() / picosha2::hash256_hex_string(identity);
+    return cache_root() / sha256_hex(identity);
 }
 
 // Timing records describe layer/tactic measurements, not weights, so every graph built
@@ -214,7 +217,7 @@ std::filesystem::path cache_directory_for_graph_hash(
 std::filesystem::path timing_directory(
     const std::string& stack, const std::string& configuration) {
     const std::string identity = "sml-trt-timing-v1;" + stack + ";" + configuration;
-    return cache_root() / ("timing-" + picosha2::hash256_hex_string(identity));
+    return cache_root() / ("timing-" + sha256_hex(identity));
 }
 
 constexpr std::string_view kContextModelName = "context.onnx";
@@ -560,7 +563,8 @@ TensorRtCacheLock::TensorRtCacheLock(
     const std::string& configuration,
     const std::size_t profile_width)
     : directory_(cache_directory_for_graph_hash(
-        hash_bytes(graph_bytes), loaded_stack_identity(runtime_library_path, runtime_version),
+        sha256_hex(std::string_view(graph_bytes.data(), graph_bytes.size())),
+        loaded_stack_identity(runtime_library_path, runtime_version),
         configuration, profile_width)),
       timing_directory_(timing_directory(
           loaded_stack_identity(runtime_library_path, runtime_version), configuration)) {

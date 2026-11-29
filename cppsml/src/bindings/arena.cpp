@@ -23,8 +23,7 @@ ArenaEntrant make_model_raw_arena_entrant(
     const double exploration_floor,
     const bool has_null_share,
     const double null_share,
-    const bool has_proof,
-    const SearchProofConfig& proof) {
+    const std::optional<SearchProofConfig>& proof) {
     RawSelection decoded;
     if (selection == "greedy") {
         decoded = RawSelection::Greedy;
@@ -37,7 +36,7 @@ ArenaEntrant make_model_raw_arena_entrant(
     }
     ModelRawArenaPlayer player{actor, decoded, exploration_floor};
     if (has_null_share) player.exploration_reference.null_share = null_share;
-    if (has_proof) player.proof = proof;
+    player.proof = proof;
     return ArenaEntrant{std::move(player)};
 }
 

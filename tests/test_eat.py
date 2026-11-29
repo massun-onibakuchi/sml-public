@@ -31,7 +31,6 @@ from splendor_ai.eat.layout import (
 )
 from tests.helpers import ARCHITECTURE_VARIANTS
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
 SMALL_CONFIG = {
     "contract": EAT_MODEL_CONTRACT,
     "width": 32,

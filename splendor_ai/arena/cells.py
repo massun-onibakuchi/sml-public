@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from splendor_ai.artifacts.output import replace_file
 from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.policies.deployed import MAX_GAME_PLIES, board_search
 
@@ -51,9 +52,7 @@ def pairing_cells(pairing: str, *, seed: int, cells: int, cell_pairs: int, root:
 
 def _save(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n")
-    temporary.replace(path)
+    replace_file(path, (json.dumps(value, indent=1, sort_keys=True) + "\n").encode())
 
 
 def _completed(path: Path, cell: dict) -> bool:

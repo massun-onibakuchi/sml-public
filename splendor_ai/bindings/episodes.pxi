@@ -24,11 +24,27 @@ cdef extern from "cppsml/arrow/supervised.hpp" namespace "cppsml::arrow":
 
 cdef extern from "cppsml/episode/self_play.hpp" namespace "cppsml":
     cppclass PlayoutCap:
-        double full_search_probability
-        uint32_t simulation_budget
-        uint32_t model_simulations
-        optional[PuctCleanupAllocation] cleanup
-    ValidationResult validate_playout_cap(const SearchConfig&, const PlayoutCap&) except +
+        pass
+
+cdef extern from *:
+    """
+    #include "cppsml/episode/self_play.hpp"
+    static std::optional<cppsml::PlayoutCap> sml_playout_cap(const std::string& text) {
+        return cppsml::parse_playout_cap(splendor::Json::parse(text));
+    }
+    // The canonical resolved form of a playout cap against its resolved full search.
+    static std::string sml_resolve_playout_cap(const std::string& cap, const std::string& search) {
+        const std::optional<cppsml::PlayoutCap> parsed = sml_playout_cap(cap);
+        if (parsed) {
+            const cppsml::ValidationResult result = cppsml::validate_playout_cap(
+                cppsml::parse_search_config(splendor::Json::parse(search)), *parsed);
+            if (!result.valid) throw std::invalid_argument(result.message);
+        }
+        return cppsml::playout_cap_json(parsed).dump();
+    }
+    """
+    optional[PlayoutCap] sml_playout_cap(const string&) except +
+    string sml_resolve_playout_cap(const string&, const string&) except +
 
 cdef extern from "cppsml/arrow/self_play.hpp" namespace "cppsml::arrow":
     void* search_states_arrow(
@@ -52,9 +68,10 @@ cdef extern from "cppsml/arrow/self_play.hpp" namespace "cppsml::arrow":
     ) except +
 
 
-def _validate_playout_cap(dict playout_cap, dict search):
-    """Raise unless a resolved playout cap shrinks its resolved full search natively."""
-    _require_valid(validate_playout_cap(_search_config(search), _playout_cap(playout_cap).value()))
+def _resolve_playout_cap(object playout_cap, object search):
+    """Null, or the canonical resolved playout cap, which natively shrinks its resolved
+    full search."""
+    return _json.loads(sml_resolve_playout_cap(_json_text(playout_cap), _json_text(search)))
 
 
 def _generate_supervised_arrow(
@@ -94,7 +111,7 @@ def _generate_supervised_arrow(
             raise ValueError("native supervised matchup fields are invalid")
         native_matchup.teachers.clear()
         for teacher in matchup["teachers"]:
-            native_teacher.config = _teacher_config(teacher["config"])
+            native_teacher.config = sml_teacher_config(_json_text(teacher["config"]))
             native_teacher.index = teacher["index"]
             native_matchup.teachers.push_back(native_teacher)
         native_matchup.group_count = matchup["group_count"]
@@ -117,24 +134,6 @@ def _generate_supervised_arrow(
         <uint64_t>state_count,
     )
     return _export_stream_pair(streams.episodes, streams.decisions)
-
-
-cdef optional[PlayoutCap] _playout_cap(raw):
-    cdef optional[PlayoutCap] output
-    cdef PlayoutCap cap
-    cdef PuctCleanupAllocation cleanup
-    if raw is None:
-        return output
-    fast = raw["fast_search"]
-    cap.full_search_probability = raw["full_search_probability"]
-    cap.simulation_budget = fast["simulation_budget"]
-    cap.model_simulations = fast["model_simulations"]
-    if fast["cleanup"] is not None:
-        cleanup.minimum_visits = fast["cleanup"]["minimum_visits"]
-        cleanup.additional_simulations = fast["cleanup"]["additional_simulations"]
-        cap.cleanup = cleanup
-    output = cap
-    return output
 
 
 def _generate_self_play_arrow(
@@ -177,7 +176,7 @@ def _generate_self_play_arrow(
         input_stream = _stream_pointer(input_capsule, "selected_state_reader")
     streams = generate_self_play_arrow(
         native_catalog, max_game_plies, native_generator, native_library,
-        _search_config(search), _playout_cap(playout_cap),
+        _search_config(search), sml_playout_cap(_json_text(playout_cap)),
         execution_root, group_count, input_stream, state_count,
         concurrent_games, parallel_workers,
     )

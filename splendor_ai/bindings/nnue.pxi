@@ -31,7 +31,15 @@ cdef extern from "cppsml/arrow/nnue.hpp" namespace "cppsml::arrow":
     ) except + nogil
 
 
+cdef extern from "splendor/contracts.hpp" namespace "splendor":
+    const uint8_t kMinPlayers
+    const uint8_t kMaxPlayers
+
+
 cdef extern from "cppsml/nnue/network.hpp" namespace "cppsml":
+    const uint32_t kNnueMaxWidth
+    const uint32_t kNnueMaxHidden
+
     cppclass NnueQuantization:
         uint8_t fraction_bits
         uint8_t shifts[3]
@@ -115,6 +123,11 @@ NNUE_ROW_CONTRACT = native_nnue_row_contract().decode("ascii")
 NNUE_VALUE_CONTRACT = native_nnue_value_contract().decode("ascii")
 NNUE_CHOICE_ROW_CONTRACT = native_nnue_choice_row_contract().decode("ascii")
 NNUE_POLICY_CONTRACT = native_nnue_policy_contract().decode("ascii")
+# Integer-network shape limits, and the seat offsets a row layout may hold
+# (`NnueRowLayout`): every seat count the engine supports.
+NNUE_MAX_WIDTH = kNnueMaxWidth
+NNUE_MAX_HIDDEN = kNnueMaxHidden
+NNUE_SEAT_OFFSETS = range(kMinPlayers, kMaxPlayers + 1)
 
 
 def _nnue_row_table(str catalog_path, uint8_t seat_offsets):

@@ -66,14 +66,6 @@ Reproducibility therefore requires the same driver/evaluator/runtime, not merely
 search configuration; stored PV targets remain authoritative. CPU thread counts
 must not alter batch membership, row order, evaluations, or results.
 
-A PUCT [leaf batch](#leaf-batches) lets one root contribute up to `leaf_batch` leaves
-to a batch, alone or beside other roots. Unlike parallel roots, a leaf batch above one
-changes the selection sequence by design, with identical evaluator floats: it is an
-execution setting of the driver, never of the closed search configuration, so equal
-configurations stay budget-matched, not identical search operators. Drivers record each
-searched player's leaf batch with their evidence, and a comparison holds it fixed unless
-it is the subject.
-
 ## Utilities
 
 Every value in search is a physical-seat-indexed utility vector in `[-1,1]`:
@@ -169,12 +161,10 @@ conditions on the leaf actor's view, including its components for other seats.
 Expand/evaluate root outside budget. Each simulation traverses to one unexpanded entry
 of its population or a terminal, evaluates the former unless
 [resolved](#resolved-decisions), and backs up its utility vector
-into the entries it wrote. Terminal utilities follow [utilities](#utilities); cap-only
-successors are terminal zero, never evaluated. Target-score equal-turn termination takes
-precedence over the cap. Backup is unweighted through chance; each edge reads its own
-actor's component, so nothing changes sign at actor transitions or MAIN-to-CLEANUP. Each
-completed root simulation adds one root-edge visit; model simulations never visit the
-root entry.
+into the entries it wrote. Terminal utilities follow [utilities](#utilities), never an
+evaluation; target-score equal-turn termination takes precedence over the cap. Backup is
+unweighted through chance. Each completed root simulation adds one root-edge visit; model
+simulations never visit the root entry.
 
 Ordinary `B` is `simulation_budget`, replaced only by root
 [CLEANUP allocation](#cleanup-allocation). A fixed-budget invocation completes `B` root
@@ -394,9 +384,14 @@ authored tradeoff, not a certified quality level.
 ### Leaf batches
 
 A PUCT driver may descend up to `leaf_batch` simulations of one tree per evaluator call
-(`SearchSession`, `ArenaMatchup::leaf_batch`, `TurnSearchDriver`); one is the sequential
-search above, whose every simulation reads its predecessor's backup. A leaf batch is a
-*round*:
+(`SearchSession`, `ArenaMatchup::leaf_batch`, `TurnSearchDriver`), alone or beside other
+roots' leaves; one is the sequential search above, whose every simulation reads its
+predecessor's backup. Unlike [parallel roots](#parallel-roots), a leaf batch above one
+changes the selection sequence by design, with identical evaluator floats: it is an
+execution setting of the driver, never of the closed search configuration, so equal
+configurations stay budget-matched, not identical search operators. Drivers record each
+searched player's leaf batch with their evidence, and a comparison holds it fixed unless
+it is the subject. A leaf batch is a *round*:
 
 - **Virtual visits.** An edge counts its in-flight simulations `F[a]` (selected, not yet
   backed up), each as a visit at its current estimate: selection reads
@@ -522,10 +517,9 @@ noise counts are zero. Root priors are diagnostics, never a target.
 
 Unresolved root value is effective-count-weighted `Q` for ordinary PUCT or
 `pi_improved`-weighted completed Q for Gumbel; resolved/CLEANUP roots use their rules.
-Targets are float64 at the search boundary, including detached fixed-state exports:
-narrowing a peaked improved target may erase visited-choice mass. PV persistence
-precision is owned by [source data](pv-source-data.md#decision-tables). Invalid/nonfinite
-settings, evaluations, chance sets, or results fail before consumption.
+Targets are float64 at the search boundary, including detached fixed-state exports; PV
+persistence precision is owned by [source data](pv-source-data.md#decision-tables).
+Invalid/nonfinite settings, evaluations, chance sets, or results fail before consumption.
 
 ## Seeds and reuse
 

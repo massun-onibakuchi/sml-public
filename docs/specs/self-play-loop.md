@@ -124,9 +124,9 @@ distinguishes value-head drift from changing replay composition.
 ## Self-play and replay
 
 `group_budget` counts paired groups. Both seats use the incumbent and one search;
-targets come from the selecting invocation. Midgame starts still use episode-relative
-opening ordinals. [Training](model-training.md#prepared-rows-and-objective) owns target
-transformations and anchor compatibility; locate any frozen reference before collection.
+targets come from the selecting invocation.
+[Training](model-training.md#prepared-rows-and-objective) owns target transformations and
+anchor compatibility; locate any frozen reference before collection.
 Cap games remain in sources and termination counts cover every game;
 [composition](experiment-system.md#composition-split-and-sampling) owns training eligibility.
 
@@ -144,10 +144,10 @@ the window fills. Changing the anchor requires a new loop from an accepted pair.
 
 ### Playout cap
 
-Each turn is full with `full_search_probability`, otherwise fast; MAIN and CLEANUP share
-the class. [Search](search.md#playout-capped-self-play) owns fast/full allocation and reuse.
-Record every searched decision; [composition](experiment-system.md#composition-split-and-sampling)
-admits only full-search rows. The cap increases outcomes per trained row, not target budget.
+[Search](search.md#playout-capped-self-play) owns the per-turn full/fast class, its
+allocation and reuse. Record every searched decision;
+[composition](experiment-system.md#composition-split-and-sampling) admits only full-search
+rows. The cap increases outcomes per trained row, not target budget.
 
 ## Arena and promotion
 
@@ -158,7 +158,6 @@ Freeze challenger/incumbent, identical search settings, start distribution, and 
 coordinate/seed schedule before play. PUCT promotion uses no root noise, zero final
 temperature, and no opening. Starts are independent with-replacement pair draws;
 each pair shares its start, swaps challenger seats, and has distinct orientation seeds.
-Same search configuration is budget-matched, not equal realized work.
 
 The pair is the statistical unit because its games share a start. Incomplete pairs
 are inadmissible. Run all predeclared pairs; do not inspect interim outcomes to add

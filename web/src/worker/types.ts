@@ -35,6 +35,4 @@ export interface Setup {
   max_game_plies: number;
   search: { [key: string]: Json };
   models: StagedModel[];
-  // Null disables WebGPU; otherwise an external HTTPS URL or explicit bundled `ort/` path.
-  webgpu_runtime_url: string | null;
 }

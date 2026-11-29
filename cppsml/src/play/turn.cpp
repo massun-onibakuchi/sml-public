@@ -5,7 +5,7 @@
 #include "cppsml/search/worker.hpp"
 #include "turn_report_internal.hpp"
 
-#include "splendor/play/json.hpp"
+#include "splendor/json.hpp"
 #include "splendor/play/render.hpp"
 
 #include <algorithm>
@@ -158,7 +158,7 @@ std::uint64_t root_visits(const TurnSearchReport& report) {
 std::string report_summary(
     const TurnSearchReport& report, const TurnSearchRoot& root, const std::uint8_t seat,
     const Catalog& catalog) {
-    using splendor::play::Json;
+    using splendor::Json;
     const Decision& decision = root.decision;
     // Two seats are zero-sum: the other seat's root value is the negation of this one's.
     const double sign = decision.state.current_player == seat ? 1.0 : -1.0;

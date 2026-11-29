@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -10,6 +9,7 @@ import numpy as np
 
 from splendor_ai.artifacts.scalars import closed, json_uint, sha256_digest, uint
 from splendor_ai.artifacts.identity import canonical_json_bytes
+from splendor_ai.bindings._cppsml import _assign_split_groups
 
 GROUP_SPLIT_CONTRACT = "sml-group-split-v2"
 SPLIT_NAMES = ("train", "validation", "test")
@@ -49,7 +49,7 @@ def resolve_split(raw: Mapping[str, Any]) -> dict[str, Any]:
     ]
     raw_routes = raw.get("routes", [])
     if not isinstance(raw_routes, list):
-        raise ValueError("routes must be a list")  # noqa: TRY004
+        raise ValueError("routes must be a list")
     routes = [_resolve_route(route) for route in raw_routes]
     digests = [digest for digest, _ in routes]
     if len(set(digests)) != len(digests):
@@ -88,32 +88,21 @@ def assign_groups(
         for route in routes:
             if route["payload_sha256"] == payload_sha256:
                 return np.full(coordinates.shape, SPLIT_NAMES.index(route["split"]), dtype=np.uint8)
-    weight_sum = (
-        split["train_weight"] + split["validation_weight"] + split["test_weight"]
-    )
-    if weight_sum == 0:
-        raise ValueError("split weights sum to zero")
     address = {
         "contract": GROUP_SPLIT_CONTRACT,
         "seed": split["seed"],
         "start_source": start_source,
         "start_coordinate": "",
     }
-    # Only the decimal coordinate changes. Canonicalize the complete address once;
-    # the quoted uint64 decimal needs no JSON escaping.
+    # Only the decimal coordinate changes. Canonicalize the complete address once; the
+    # quoted uint64 decimal needs no JSON escaping. The native law hashes each address.
     prefix, suffix = canonical_json_bytes(address).split(b'"start_coordinate":""', 1)
-    base = hashlib.sha256(prefix + b'"start_coordinate":"')
-    suffix = b'"' + suffix
     unique, inverse = np.unique(coordinates, return_inverse=True)
-    codes = np.empty(len(unique), dtype=np.uint8)
-    train_end = split["train_weight"]
-    validation_end = train_end + split["validation_weight"]
-    for index, coordinate in enumerate(unique.tolist()):
-        digest = base.copy()
-        digest.update(str(coordinate).encode("ascii"))
-        digest.update(suffix)
-        remainder = int.from_bytes(digest.digest(), "big") % weight_sum
-        codes[index] = 0 if remainder < train_end else 1 if remainder < validation_end else 2
+    codes = _assign_split_groups(
+        prefix + b'"start_coordinate":"', b'"' + suffix,
+        split["train_weight"], split["validation_weight"], split["test_weight"],
+        np.ascontiguousarray(unique, dtype=np.uint64),
+    )
     return codes[inverse].reshape(coordinates.shape)
 
 

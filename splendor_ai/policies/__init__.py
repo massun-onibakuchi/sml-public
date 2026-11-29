@@ -1,4 +1,5 @@
 """Resolved player policies: rule policies, searches, and the evaluation-policy union.
-Resolvers own closed JSON shapes; native validators own their semantics."""
+Native parsers own the forms of native configurations (docs/specs/experiment-system.md
+#architecture); resolvers here own artifact references and envelopes."""
 
 __all__: list[str] = []

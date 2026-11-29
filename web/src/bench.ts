@@ -9,6 +9,7 @@ import createEngine from "sml-engine";
 import type { Engine, EatSearchDriver } from "./worker/engine.js";
 import { verifiedFile } from "./worker/actors.js";
 import { configureRuntime, createModel, LEAF_BATCH, webGpuAvailable, type Backend, type Model } from "./worker/inference.js";
+import { LOG_CONTRACT } from "./worker/match.js";
 import type { Setup } from "./worker/types.js";
 
 const base = document.baseURI;
@@ -42,17 +43,14 @@ async function drive(driver: EatSearchDriver, model: Model): Promise<{ calls: nu
 async function main(): Promise<object> {
   const engine = await createEngine({ locateFile: (file: string) => new URL(`engine/${file}`, base).href }) as Engine;
   const setup = await (await fetch(new URL("setup.json", base))).json() as Setup;
-  configureRuntime({
-    wasm: new URL("ort/ort-wasm-simd-threaded.wasm", base).href,
-    webgpu: setup.webgpu_runtime_url === null ? null : new URL(setup.webgpu_runtime_url, base).href,
-  });
+  configureRuntime(base);
   const staged = setup.models.findLast((actor) => "graph" in actor);
   if (!staged) throw new Error("The ONNX backend benchmark needs a staged EAT actor");
   const bytes = await verifiedFile(staged.graph, base);
   // The setup position of a two-human match: no agent schedule runs, the root is the
   // benchmark's own.
   const match = engine.HostMatch.create(JSON.stringify({
-    log_contract: "sml-match-log-v1", max_game_plies: setup.max_game_plies, conditions: {}, actors: [],
+    log_contract: LOG_CONTRACT, max_game_plies: setup.max_game_plies, conditions: {}, actors: [],
   }), JSON.stringify({
     seats: [{ kind: "human" }, { kind: "human" }],
     time_control: { kind: "bank", seconds: 3600 }, show_analysis: false, seed: "42",
@@ -67,7 +65,7 @@ async function main(): Promise<object> {
   for (const backend of backends) {
     const model = await createModel(engine, bytes, backend);
     const root = match.root();
-    const probe = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, setup.search, 1);
+    const probe = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, JSON.stringify(setup.search), 1);
     probe.begin(root, 1);
     const feeds = probe.inputs();
     opening.set(backend, await model.run(feeds));
@@ -82,7 +80,7 @@ async function main(): Promise<object> {
     const searches = [];
     for (const leafBatch of leafBatches ?? [LEAF_BATCH[backend]]) {
       // A fresh tree per leaf batch; its root evaluation stays outside the timings.
-      const driver = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, setup.search, leafBatch);
+      const driver = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, JSON.stringify(setup.search), leafBatch);
       driver.begin(root, 1);
       await drive(driver, model);
       for (const limit of visits) {

@@ -53,7 +53,7 @@ from splendor_ai.training.objective import evaluation_metrics, joint_loss
 from splendor_ai.training.row_metrics import dump_checkpoint_row_metrics
 from tests.helpers import cache_column, teacher, three_way_split
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 SPLIT = {
     "contract": "sml-group-split-v2",
     "seed": 123,

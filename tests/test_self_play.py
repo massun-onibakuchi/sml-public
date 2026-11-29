@@ -14,7 +14,7 @@ from splendor_ai.training.checkpoint import export_onnx_model
 from splendor_ai.arena.play import run_arena
 from splendor_ai.preparation.cache import prepare_training_cache
 from splendor_ai.preparation.composition import eligible_group_mask
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.policies.search import resolve_playout_cap, resolve_search
 from splendor_ai.sources.self_play import (
     generate_self_play_source,
@@ -25,7 +25,7 @@ from splendor_ai.sources.supervised import open_supervised_source
 from tests.helpers import TRAIN_ONLY_SPLIT, cache_column
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def test_lockstep_concurrency_preserves_discrete_self_play_results(

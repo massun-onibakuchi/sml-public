@@ -9,7 +9,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 expect = sync_api.expect
 
 from splendor_game import Catalog, Episode  # noqa: E402
-from ui.board import CATALOG  # noqa: E402
+from splendor_ai.bindings import STANDARD_CATALOG  # noqa: E402
 
 _TIMEOUT_MS = 20_000
 _YOUR_TURN = re.compile(r"^Your turn")
@@ -180,7 +180,7 @@ def test_a_human_plays_reviews_and_exports_a_game(page) -> None:
         "kind": "turn", "human_seconds": 600, "agent_seconds": 1, "timeout": "flag"
     }
     replay = Episode(
-        Catalog(CATALOG), 2, export["max_game_plies"], int(export["setup_seed"]),
+        Catalog(STANDARD_CATALOG), 2, export["max_game_plies"], int(export["setup_seed"]),
         int(export["episode_seed"]),
     )
     for step in export["steps"]:

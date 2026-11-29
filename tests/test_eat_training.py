@@ -22,7 +22,7 @@ from splendor_ai.eat.layout import (
     TIER_COLUMN_BASE,
 )
 from splendor_ai.preparation.cache import prepare_training_cache
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.sources.supervised import (
     generate_supervised_source,
     open_supervised_source,

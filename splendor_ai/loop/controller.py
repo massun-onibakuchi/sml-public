@@ -14,6 +14,7 @@ from splendor_ai.arena.play import run_arena
 from splendor_ai.arena.results import record_arena
 from splendor_ai.arena.statistics import promotion_gate
 from splendor_ai.artifacts.output import replace_file
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.preparation.cache import PreparedCache, prepare_training_cache
 from splendor_ai.preparation.composition import PVSource
 from splendor_ai.artifacts.scalars import closed, json_uint
@@ -613,7 +614,7 @@ def run_self_play_loop(
     request: Mapping[str, Any],
     artifact_locations: Mapping[str, str | Path],
     *,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     device_type: str = "cpu",
     data_workers: int = 0,
 ) -> list[GenerationRecord]:

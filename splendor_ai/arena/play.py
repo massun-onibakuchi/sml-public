@@ -17,10 +17,9 @@ from splendor_ai.arena.requests import (
 from splendor_ai.actors.published import PublishedActor, actors_use_gpu, located_actor
 from splendor_ai.arena.results import ArenaGames, matchup_evidence
 from splendor_ai.artifacts.scalars import uint
-from splendor_ai.bindings import PLAYER_COUNT, SEARCH_POLICY_CONTRACT
+from splendor_ai.bindings import PLAYER_COUNT, SEARCH_POLICY_CONTRACT, STANDARD_CATALOG
 from splendor_ai.bindings._cppsml import _run_arenas
 from splendor_ai.bindings.execution import (
-    DEFAULT_PARALLEL_WORKERS,
     default_parallel_workers,
     execution_settings,
 )
@@ -40,7 +39,7 @@ DEFAULT_CONCURRENT_GAMES = 32
 CUDA_CONCURRENT_GAMES = 512
 
 
-def _execution(
+def resolve_execution(
     actors: Iterable[PublishedActor | None],
     concurrent_games: int | None,
     parallel_workers: int | None,
@@ -178,7 +177,7 @@ def run_arena(
     request: Mapping[str, Any],
     *,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     concurrent_games: int | None = None,
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
@@ -194,7 +193,7 @@ def run_arena(
     parallel roots). `None` selects the native runtime's default.
     """
     resolved = resolve_arena_request(request)
-    concurrent_games, parallel_workers = _execution(
+    concurrent_games, parallel_workers = resolve_execution(
         (challenger, incumbent), concurrent_games, parallel_workers
     )
     search = resolved["search"]
@@ -227,7 +226,7 @@ def run_evaluation_arena(
     *,
     model_locations: Mapping[str, str | Path | PublishedActor] | None = None,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     concurrent_games: int | None = None,
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
@@ -261,7 +260,7 @@ def run_timed_arena(
     *,
     model_locations: Mapping[str, str | Path | PublishedActor] | None = None,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     concurrent_games: int | None = None,
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
@@ -286,7 +285,7 @@ def run_timed_arena(
             parallel_workers = 1
         execution_settings(concurrent_games, parallel_workers)
     else:
-        concurrent_games, parallel_workers = _execution(
+        concurrent_games, parallel_workers = resolve_execution(
             models, concurrent_games, parallel_workers
         )
     matchup = _Matchup(
@@ -360,7 +359,7 @@ def _play_evaluation(
     parallel_workers: int | None,
 ) -> tuple[list[ArenaGames], dict[str, Any] | None]:
     """`_play` under the runtime defaults of the matchups' players."""
-    concurrent_games, parallel_workers = _execution(
+    concurrent_games, parallel_workers = resolve_execution(
         [model for matchup in matchups for model in matchup.models],
         concurrent_games,
         parallel_workers,

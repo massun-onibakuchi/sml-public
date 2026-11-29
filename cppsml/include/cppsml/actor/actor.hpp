@@ -1,5 +1,6 @@
 #pragma once
 
+#include "splendor/json.hpp"
 #include "cppsml/common/game.hpp"
 #include "cppsml/policy/action_law.hpp"
 #include "cppsml/common/evaluator.hpp"
@@ -35,6 +36,10 @@ struct ActorSource {
     std::string identity;
     bool operator==(const ActorSource&) const = default;
 };
+
+// An actor's native description, as its published artifact writes it: `{family: "eat",
+// graph, law, identity}` or `{family: "nnue", value, policy, identity}`.
+ActorSource parse_actor_source(const splendor::Json& raw);
 
 // The policy law of an actor's logits: an EAT graph's own; NNUE logits are a leaf law.
 PolicyLaw actor_policy_law(const ActorSource& actor);

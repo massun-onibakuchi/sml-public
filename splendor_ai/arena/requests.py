@@ -1,6 +1,6 @@
 """Closed arena requests: promotion and evaluation matchups, and the clock a timed arena
-plays on. Resolvers own the JSON shapes and scalar types; the native validators own the
-values."""
+plays on. Resolvers own the request envelopes and the boundary's unit conversions;
+native parsers and validators own the configurations within."""
 
 from __future__ import annotations
 
@@ -9,10 +9,9 @@ from typing import Any
 
 from splendor_ai.artifacts.scalars import closed, finite, json_uint, uint
 from splendor_ai.bindings._cppsml import (
-    _default_time_allocation,
+    _resolve_time_allocation,
     _validate_clocked_policy,
     _validate_simulated_time,
-    _validate_time_allocation,
     _validate_time_control,
 )
 from splendor_ai.policies.evaluation import resolve_evaluation_policy
@@ -63,20 +62,9 @@ def resolve_evaluation_arena_request(request: Mapping[str, Any]) -> dict[str, An
 
 def resolve_time_allocation(value: Any) -> dict[str, Any]:
     """How a player spends its clock (versus spec, time allocation): `None` is the
-    default allocation, which every board plays. Its values are the native allocation's
-    to check."""
-    default = _default_time_allocation()
-    if value is None:
-        return default
-    closed(value, set(default), "time allocation")
-    resolved = {
-        name: None
-        if name == "settle_after" and value[name] is None
-        else finite(value[name], name)
-        for name in default
-    }
-    _validate_time_allocation(resolved)
-    return resolved
+    default allocation, which every board plays; the native allocation owns its form
+    (`cppsml::parse_time_allocation`) and values."""
+    return _resolve_time_allocation(value)
 
 
 def resolve_arena_time_control(value: Any) -> dict[str, Any]:

@@ -17,6 +17,7 @@ from splendor_ai.actors.published import PublishedActor, located_actor
 from splendor_ai.arena.play import run_arena
 from splendor_ai.arena.results import record_arena
 from splendor_ai.arena.statistics import MONITOR_MINIMUM_PAIRS, paired_t_interval
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.loop.contracts import (
     ResolvedLoop,
     arena_request,
@@ -157,7 +158,7 @@ def run_loop_monitor(
     run_root: str | Path,
     artifact_locations: Mapping[str, str | Path],
     *,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     concurrent_games: int | None = None,
     parallel_workers: int | None = None,
     poll_seconds: float | None = None,

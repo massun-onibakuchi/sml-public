@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from splendor_ai.bindings import TEACHER_POLICY_CONTRACT
+from splendor_ai.bindings import STANDARD_CATALOG, TEACHER_POLICY_CONTRACT
 from splendor_ai.bindings._cppsml import _generate_supervised_arrow, _start_coordinates
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.artifacts.scalars import closed, json_uint, uint
@@ -141,7 +141,7 @@ def generate_supervised_source(
     output_path: str | Path,
     *,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> PublishedArtifact:
     """Generate and atomically publish one immutable supervised source artifact."""
     resolved, native_matchups, teacher_configs = _resolve_request(request)

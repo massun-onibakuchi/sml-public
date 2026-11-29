@@ -12,10 +12,6 @@ from splendor_ai.artifacts.scalars import closed
 # The float value and policy networks one learner fits jointly; their integer forms are the
 # native `sml-nnue-value-v1` and `sml-nnue-policy-v1`.
 NNUE_MODEL_CONTRACT = "sml-nnue-policy-value-v1"
-# Native limits of the integer networks (`kNnueMaxWidth`, `kNnueMaxHidden`).
-_MAX_WIDTH = 2048
-_MAX_HIDDEN = 256
-_SEAT_OFFSETS = range(2, 5)
 
 
 def _count(value: Any, maximum: int, name: str) -> int:
@@ -24,9 +20,11 @@ def _count(value: Any, maximum: int, name: str) -> int:
     return value
 
 
-def _seat_offsets(value: Any) -> int:
-    if isinstance(value, bool) or value not in _SEAT_OFFSETS:
-        raise ValueError("seat_offsets must be 2, 3 or 4")
+def resolve_seat_offsets(value: Any, name: str = "seat_offsets") -> int:
+    """A row layout's seat offsets: a seat count the native row layout supports."""
+    offsets = bindings.NNUE_SEAT_OFFSETS
+    if isinstance(value, bool) or value not in offsets:
+        raise ValueError(f"{name} must be an integer in [{offsets.start}, {offsets.stop - 1}]")
     return value
 
 
@@ -44,12 +42,14 @@ def resolve_nnue_model_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("NNUE value hidden must hold two layer widths")
     return {
         "contract": NNUE_MODEL_CONTRACT,
-        "seat_offsets": _seat_offsets(raw["seat_offsets"]),
+        "seat_offsets": resolve_seat_offsets(raw["seat_offsets"]),
         "value": {
-            "width": _count(value["width"], _MAX_WIDTH, "value width"),
-            "hidden": [_count(width, _MAX_HIDDEN, "value hidden width") for width in hidden],
+            "width": _count(value["width"], bindings.NNUE_MAX_WIDTH, "value width"),
+            "hidden": [
+                _count(width, bindings.NNUE_MAX_HIDDEN, "value hidden width") for width in hidden
+            ],
         },
-        "policy": {"width": _count(policy["width"], _MAX_WIDTH, "policy width")},
+        "policy": {"width": _count(policy["width"], bindings.NNUE_MAX_WIDTH, "policy width")},
     }
 
 
@@ -64,7 +64,7 @@ def resolve_nnue_features(raw: Any) -> dict[str, Any]:
     closed(raw, {"contract", "seat_offsets"}, "NNUE features")
     if raw["contract"] != bindings.NNUE_CHOICE_ROW_CONTRACT:
         raise ValueError("unsupported NNUE feature contract")
-    return {"contract": raw["contract"], "seat_offsets": _seat_offsets(raw["seat_offsets"])}
+    return {"contract": raw["contract"], "seat_offsets": resolve_seat_offsets(raw["seat_offsets"])}
 
 
 __all__ = [
@@ -72,4 +72,5 @@ __all__ = [
     "nnue_features",
     "resolve_nnue_features",
     "resolve_nnue_model_config",
+    "resolve_seat_offsets",
 ]

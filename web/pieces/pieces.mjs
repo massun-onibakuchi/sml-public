@@ -6,6 +6,9 @@
 // Chips: a poker chip whose top ring frames a recessed well, where its gem sits.
 export const CHIP_RADIUS = 0.36;
 export const CHIP_HEIGHT = 0.11;
+// Cards: the unit of the table's layout is one card width.
+export const CARD_WIDTH = 1;
+export const CARD_HEIGHT = 1.4;
 const WELL_DEPTH = 0.014;
 
 // Every mesh name the table reads, in the game's color order for the gems.
@@ -31,7 +34,7 @@ export function buildPieces(THREE) {
   add("gem-red", cutStone(THREE, trillion(THREE, 0.15), { lift: 0.05, size: 0.05, segments: 1 }));
   add("gem-black", cutStone(THREE, polygon(THREE, 6, 0.15, Math.PI / 6), { lift: 0.06, size: 0.06, segments: 3 }));
   add("gem-gold", cutStone(THREE, star(THREE, 5, 0.165, 0.075), { lift: 0.03, size: 0.03, segments: 1 }));
-  add("card", slab(THREE, roundedRect(THREE, 1, 1.4, 0.06), 0.008, 0.003));
+  add("card", slab(THREE, roundedRect(THREE, CARD_WIDTH, CARD_HEIGHT, 0.06), 0.008, 0.003));
   add("noble", slab(THREE, roundedRect(THREE, 1, 1, 0.08), 0.03, 0.012));
   return scene;
 }

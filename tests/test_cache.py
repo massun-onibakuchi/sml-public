@@ -21,7 +21,7 @@ from splendor_ai.preparation.cache import (
     prepare_training_cache,
 )
 from splendor_ai.artifacts.identity import canonical_json_bytes
-from splendor_ai.sources.payload import read_decisions
+from tests.helpers import read_decisions
 from splendor_ai.preparation.sampling import resolve_sampling, select_retained_rows
 from splendor_ai.preparation.split import assign_groups, resolve_split
 from splendor_ai.sources.supervised import (
@@ -31,7 +31,7 @@ from splendor_ai.sources.supervised import (
 from splendor_ai.training.objective import expand_policy_targets
 from tests.helpers import cache_column, cache_columns, teacher
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 TRAIN_ONLY = {
     "contract": "sml-group-split-v2",
     "seed": 123,

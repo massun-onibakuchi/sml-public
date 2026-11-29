@@ -13,7 +13,7 @@ cdef extern from "cppsml/arena/arena.hpp" namespace "cppsml":
 cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
     ArenaEntrant make_rule_arena_entrant(const RulePolicy&) except +
     ArenaEntrant make_model_raw_arena_entrant(
-        const ActorSource&, const string&, double, bint, double, bint, const SearchProofConfig&,
+        const ActorSource&, const string&, double, bint, double, const optional[SearchProofConfig]&,
     ) except +
     ArenaEntrant make_model_search_arena_entrant(const ActorSource&, const SearchConfig&) except +
     ValidationResult validate_entrant(const ArenaEntrant&) except +
@@ -96,7 +96,6 @@ cdef ArenaEntrant _arena_entrant(dict raw, dict actor):
     """The native entrant of a resolved policy, every other field at its default. A model
     policy plays `actor`, a published actor's `native` description; validation, which
     reads only the configuration, passes none."""
-    cdef SearchProofConfig raw_proof
     cdef ActorSource source
     # Every contract but the model policies' is a rule policy.
     if raw["contract"] not in {SEARCH_POLICY_CONTRACT, RAW_POLICY_CONTRACT}:
@@ -106,13 +105,11 @@ cdef ArenaEntrant _arena_entrant(dict raw, dict actor):
     if raw["contract"] == RAW_POLICY_CONTRACT:
         exploration = raw["exploration"]
         null_share = None if exploration is None else exploration["reference"]["null_share"]
-        if raw["proof"] is not None:
-            raw_proof = _search_proof_config(raw["proof"])
         return make_model_raw_arena_entrant(
             source, raw["selection"].encode("utf-8"),
             0.0 if exploration is None else exploration["floor"],
             null_share is not None, 0.0 if null_share is None else null_share,
-            raw["proof"] is not None, raw_proof,
+            sml_proof_config(_json_text(raw["proof"])),
         )
     return make_model_search_arena_entrant(source, _search_config(raw["search"]))
 

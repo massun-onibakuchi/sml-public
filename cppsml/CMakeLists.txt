@@ -35,7 +35,7 @@ target_link_libraries(cppsml_policy PUBLIC cppsml_common)
 # The model-free rule policies: engine and common helpers only, never search, features,
 # models or training (docs/specs/rule-policy.md).
 add_library(cppsml_rules STATIC
-  src/rule/rule_internal.cpp src/rule/rule_policy.cpp src/rule/teacher.cpp
+  src/rule/rule_internal.cpp src/rule/rule_policy.cpp src/rule/rule_config.cpp src/rule/teacher.cpp
   src/rule/point_rush.cpp src/rule/reserve_anchor.cpp src/rule/opponent_denial.cpp)
 target_link_libraries(cppsml_rules PUBLIC cppsml_common)
 
@@ -47,7 +47,7 @@ add_library(cppsml_dfpn OBJECT
 target_link_libraries(cppsml_dfpn PUBLIC cppsml_common)
 
 add_library(cppsml_search STATIC
-  src/search/search.cpp src/search/worker.cpp src/search/tree.cpp src/search/round.cpp
+  src/search/search.cpp src/search/config.cpp src/search/worker.cpp src/search/tree.cpp src/search/round.cpp
   src/search/root.cpp src/search/proof.cpp src/search/policy.cpp src/search/memo.cpp
   src/search/expand.cpp src/search/belief.cpp src/search/turn_timer.cpp)
 target_link_libraries(cppsml_search PUBLIC cppsml_common Threads::Threads PRIVATE cppsml_dfpn)
@@ -177,6 +177,7 @@ cppsml_executable(cppsml_tests cppsml_bindings
   tests/action_law_test.cpp
   tests/arena_test.cpp
   tests/arrow_features_test.cpp
+  tests/config_json_test.cpp
   tests/eat_features_test.cpp
   tests/nnue_test.cpp
   tests/onnx_test.cpp

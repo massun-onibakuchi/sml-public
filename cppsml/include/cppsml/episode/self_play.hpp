@@ -78,6 +78,11 @@ struct PlayoutCap {
 // itself a valid search.
 ValidationResult validate_playout_cap(const SearchConfig& full, const PlayoutCap& cap);
 
+// The resolved JSON form of a playout cap (`parse_search_config`'s convention): null, or
+// `{full_search_probability, fast_search: {simulation_budget, model_simulations, cleanup}}`.
+std::optional<PlayoutCap> parse_playout_cap(const splendor::Json& raw);
+splendor::Json playout_cap_json(const std::optional<PlayoutCap>& cap);
+
 // Receives each episode the moment it finishes, from the thread that played it: calls for
 // different episodes may run concurrently and in any order. `job` is the episode's position
 // in source order, `kPlayerCount * group_id + orientation` over the run's starts.

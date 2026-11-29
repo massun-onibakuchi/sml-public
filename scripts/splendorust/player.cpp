@@ -2,7 +2,7 @@
 #include "cppsml/actor/actor.hpp"
 #include "cppsml/inference/onnx.hpp"
 #include "cppsml/search/search.hpp"
-#include "splendor/play/json.hpp"
+#include "splendor/json.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -12,7 +12,7 @@
 
 namespace {
 using namespace cppsml;
-using splendor::play::Json;
+using splendor::Json;
 constexpr std::uint8_t absent = 255;
 
 Decision decision_of(const duel::Board& b, const Catalog& catalog) {
@@ -90,13 +90,9 @@ public:
         if (!greedy) {
             PuctSearchConfig config{.simulation_budget = 128, .c_puct = 0.75, .reuse_tree = true, .model_simulations = 128};
             if (!tactics.is_null()) {
-                const auto count = [](const Json& j, const char* k) {
-                    return static_cast<std::uint32_t>(j.at(k).as_uint(k, 32));
-                };
-                const auto& p = tactics.at("proof");
-                config.proof = SearchProofConfig{count(p, "horizon_turns"), count(p, "root_node_budget"), count(p, "entry_node_budget")};
-                const auto& c = tactics.at("cleanup");
-                config.cleanup = PuctCleanupAllocation{count(c, "minimum_visits"), count(c, "additional_simulations")};
+                tactics.closed({"proof", "cleanup"}, "sml tactics");
+                config.proof = parse_proof_config(tactics.at("proof"));
+                config.cleanup = parse_cleanup_allocation(tactics.at("cleanup"));
             }
             search_ = std::make_unique<SearchSession>(config, evaluator_, cap, catalog_, batch);
         }
@@ -128,13 +124,6 @@ private:
     std::shared_ptr<SearchEvaluator> evaluator_;
     std::unique_ptr<SearchSession> search_;
 };
-
-ActorSource source(const Json& j) {
-    const auto str = [&](const char* key) { return j.at(key).as_string(key); };
-    if (str("family") == "eat") return {EatOnnxActorFiles{str("graph"), policy_law_named(str("law"))}, str("identity")};
-    if (str("family") == "nnue") return {NnueActorFiles{str("value"), str("policy")}, str("identity")};
-    throw std::invalid_argument("unknown actor family");
-}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -143,7 +132,7 @@ int main(int argc, char** argv) try {
     if (mode != "search" && mode != "greedy") throw std::invalid_argument("expected search or greedy");
     const auto batch = Json::parse(argv[5]).as_uint("leaf batch", 32, true);
     const auto cap = Json::parse(argv[6]).as_uint("cap", 32, true);
-    const auto actor = source(Json::parse(argv[3]));
+    const auto actor = parse_actor_source(Json::parse(argv[3]));
     const auto provider = onnx_execution_info(argv[4]).resolved_provider;
     duel::Conditions conditions;
     conditions.setup = Json::parse(argv[7]).as_uint("seed");

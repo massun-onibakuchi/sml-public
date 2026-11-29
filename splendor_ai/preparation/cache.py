@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings._cppsml import _eat_pool_card_tokens
 from splendor_ai.eat.layout import EAT_INPUT_CONTRACT
 from splendor_ai.bindings.columns import SegmentedArray, SegmentedOffsets
@@ -777,7 +778,7 @@ def prepare_training_cache(
     policy_target_contract: str | Mapping[str, Any] = POLICY_TARGET_CONTRACT,
     reference_entropy: ReferenceEntropy | None = None,
     feature_contract: Any = EAT_INPUT_CONTRACT,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> PreparedCache:
     """Prepare (or reuse) the cache of `source_paths` holding the features of
     `feature_contract` (`feature_family`) under one training policy target: a contract

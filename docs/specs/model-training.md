@@ -362,7 +362,6 @@ owns canonical configuration and interface declarations without importing PyTorc
 Export ([eat/onnx_export.py](../../splendor_ai/eat/onnx_export.py)) remains separate from
 these deployment contracts.
 
-The interface is the ordered names/types/shapes above with only `B`/`K` dynamic.
 Export uses selected checkpoint state from a PV learner checkpoint or an
 `sml-eat-checkpoint-v5` weights file. Reference weights by their file SHA-256; the producing
 run owns training provenance.

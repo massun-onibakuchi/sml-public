@@ -1,13 +1,14 @@
 """Play paired, fixed-turn-clock games against the pinned SplendoRust strength model."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 
 from splendor_ai.actors.published import open_actor
+from splendor_ai.artifacts.identity import sha256_file
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings.onnx_runtime import runtime_library
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,10 +50,9 @@ def main() -> None:
     public = BUILD / "upstream/web/public"
     metadata = json.loads((public / {1: "webgpu.json", 8: "webgpu-batch8.json"}[args.sr_batch]).read_text())
     graph = public / "models" / (metadata["sha256"] + ".onnx")
-    with graph.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != metadata["sha256"]:
-            raise ValueError("SplendoRust graph does not match its published digest")
-    cmd = [str(BUILD / "native/match"), str(ROOT / "cppsml/data/sml-standard-catalog-v1/catalog.json"),
+    if sha256_file(graph) != metadata["sha256"]:
+        raise ValueError("SplendoRust graph does not match its published digest")
+    cmd = [str(BUILD / "native/match"), str(STANDARD_CATALOG),
            str(graph), json.dumps(actor.native), ort,
            str(args.leaf_batch), str(args.max_plies)]
     with args.output.open("x") as out:

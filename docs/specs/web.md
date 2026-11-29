@@ -160,7 +160,7 @@ runtime's standalone module and WASM must come from the same pinned build; host 
 module on the same origin so its pthreads work with `worker-src 'self'`, without
 blob workers or JavaScript eval.
 
-Externally hosted WebGPU runtime assets require `application/wasm`, allowed CSP
-origins and CORS permission under isolation. The site cannot be framed. Deployment
-addresses belong to [web configuration](../../web/wrangler.toml); build and bundling
-commands belong to the [web guide](../../web/README.md).
+The WebGPU runtime also comes from the pinned build and stays on the same origin.
+Serve its WASM as a gzip asset that the browser decompresses on first WebGPU use.
+The site cannot be framed. Deployment settings belong to [web configuration](../../web/wrangler.toml);
+build and bundling commands belong to the [web guide](../../web/README.md).

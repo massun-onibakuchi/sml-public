@@ -6,7 +6,8 @@ import argparse
 from typing import Sequence
 
 from splendor_play import serve
-from ui.board import CATALOG, make_board_server
+from splendor_ai.bindings import STANDARD_CATALOG
+from ui.board import make_board_server
 from ui.models import DEFAULT_SETUP, open_board_setup
 
 
@@ -17,7 +18,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=str(DEFAULT_SETUP),
         help="shared board setup JSON (default: ui/versus.json)",
     )
-    parser.add_argument("--catalog", default=CATALOG)
+    parser.add_argument("--catalog", default=str(STANDARD_CATALOG))
     parser.add_argument(
         "--archive",
         default=".sml/board-games",

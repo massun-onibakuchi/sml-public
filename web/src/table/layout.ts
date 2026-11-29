@@ -3,10 +3,8 @@
 // The shown seat sits nearest the viewer; the others share the far edge, in turn order, so
 // three- and four-seat tables reuse the same zones at a smaller scale.
 
-import { CHIP_HEIGHT, CHIP_RADIUS } from "../../pieces/pieces.mjs";
+import { CARD_HEIGHT, CARD_WIDTH, CHIP_HEIGHT, CHIP_RADIUS } from "../../pieces/pieces.mjs";
 
-export const CARD_WIDTH = 1;
-export const CARD_HEIGHT = 1.4;
 const GAP = 0.16;
 const PITCH_X = CARD_WIDTH + GAP;
 const PITCH_Z = CARD_HEIGHT + GAP;

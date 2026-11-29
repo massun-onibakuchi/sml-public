@@ -14,7 +14,7 @@ from torch.nn import functional as F
 
 from splendor_ai.eat.layout import (
     ACTOR_SEAT_COLUMN,
-    CANDIDATE_REFERENCE_RANGES,
+    CANDIDATE_REFERENCE_SPANS,
     CANDIDATE_REFERENCE_WIDTH,
     CANDIDATE_WIDTH,
     CONCEALED_COLUMN,
@@ -41,16 +41,7 @@ from splendor_ai.eat.config import (
 )
 
 
-# The contiguous state-row span `[low, end)` each reference role may name; a reference
-# value is an absolute entity row, so the span's first row is what zero would name.
-_REFERENCE_SPANS = tuple(
-    (
-        min(first for (first, _), _ in ranges),
-        max(end for (_, end), _ in ranges),
-    )
-    for ranges in CANDIDATE_REFERENCE_RANGES
-)
-_REFERENCE_BASES = tuple(low for low, _ in _REFERENCE_SPANS)
+_REFERENCE_BASES = tuple(low for low, _ in CANDIDATE_REFERENCE_SPANS)
 # Policy-attention query chunk of the packed entry: a training batch's widest
 # decision (~180 candidates at batch 1,024 against a mean of 26) would otherwise
 # pad every decision's queries to its width.
@@ -539,7 +530,7 @@ class EatPolicyValueModel(nn.Module):
                 first.weight[:, :CANDIDATE_WIDTH],
                 first.bias,
             )
-            for role, (low, end) in enumerate(_REFERENCE_SPANS):
+            for role, (low, end) in enumerate(CANDIDATE_REFERENCE_SPANS):
                 weight = role_weights[:, role]
                 projected = F.linear(grid[:, low:end], weight)
                 rows = projected.shape[1]

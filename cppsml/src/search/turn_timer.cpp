@@ -40,6 +40,26 @@ ValidationResult validate_time_allocation(const TimeAllocation& allocation) {
     return ValidationResult{true, {}};
 }
 
+TimeAllocation parse_time_allocation(const splendor::Json& raw) {
+    if (raw.is_null()) return TimeAllocation{};
+    raw.closed({"horizon_turns", "minimum_turns_to_go", "settle_after", "extension"}, "time allocation");
+    const splendor::Json& settle_after = raw.at("settle_after");
+    return TimeAllocation{
+        raw.at("horizon_turns").as_double("horizon_turns"),
+        raw.at("minimum_turns_to_go").as_double("minimum_turns_to_go"),
+        settle_after.is_null() ? std::nullopt : std::optional(settle_after.as_double("settle_after")),
+        raw.at("extension").as_double("extension")};
+}
+
+splendor::Json time_allocation_json(const TimeAllocation& allocation) {
+    using splendor::Json;
+    return Json(Json::Object{
+        {"horizon_turns", allocation.horizon_turns},
+        {"minimum_turns_to_go", allocation.minimum_turns_to_go},
+        {"settle_after", allocation.settle_after ? Json(*allocation.settle_after) : Json()},
+        {"extension", allocation.extension}});
+}
+
 ValidationResult validate_simulated_time(const SimulatedTime& time) {
     // A free simulation would let an evaluation-free search run to its visit limit.
     if (!std::isfinite(time.simulation_ms) || time.simulation_ms <= 0.0) {

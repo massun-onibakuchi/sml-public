@@ -1,8 +1,7 @@
-from pathlib import Path
 
 import pytest
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 @pytest.fixture(scope="session")

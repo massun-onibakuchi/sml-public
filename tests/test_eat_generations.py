@@ -14,7 +14,7 @@ from splendor_ai.eat.onnx_export import publish_onnx_actor
 from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.preparation.evidence.build import build_store
 from splendor_ai.preparation.evidence.labels import anchored_policy
-from splendor_ai.preparation.evidence.store import decode
+from tests.helpers import decode_evidence
 from splendor_ai.training.window.fit import run
 from splendor_ai.training.window.scoring import predict
 from splendor_ai.sources.generation import request
@@ -46,10 +46,10 @@ def test_store_inputs_decode_to_the_extractor_floats_and_ids_stay_unique(generat
     table = pq.read_table(chunk / "decisions", columns=["observation", "decision_phase"])
     rows, _ = extract_feature_columns(table, STANDARD_CATALOG, 160)
     np.testing.assert_array_equal(
-        decode("ent", store.ent[np.arange(len(store))].reshape(-1, 45)).reshape(rows["entity_tokens"].shape),
+        decode_evidence("ent", store.ent[np.arange(len(store))].reshape(-1, 45)).reshape(rows["entity_tokens"].shape),
         rows["entity_tokens"])
-    np.testing.assert_array_equal(decode("cand", np.asarray(store.cand)), rows["candidate_action_tokens"])
-    np.testing.assert_array_equal(decode("ctx", np.asarray(store.ctx)), rows["decision_context"])
+    np.testing.assert_array_equal(decode_evidence("cand", np.asarray(store.cand)), rows["candidate_action_tokens"])
+    np.testing.assert_array_equal(decode_evidence("ctx", np.asarray(store.ctx)), rows["decision_context"])
     np.testing.assert_array_equal(np.asarray(store.offsets), rows["candidate_offsets"].astype(np.int64))
     assert len(np.unique(store.game)) == 4 and len(np.unique(store.group)) == 2
 

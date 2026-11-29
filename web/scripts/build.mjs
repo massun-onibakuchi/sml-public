@@ -6,6 +6,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { compilePieces } from "./build-pieces.mjs";
 
@@ -23,18 +24,8 @@ for (const [path, hint] of [
 }
 
 const setup = JSON.parse(readFileSync(join(staged, "setup.json"), "utf8"));
-if (setup.setup_contract !== "sml-web-setup-v4") {
+if (setup.setup_contract !== "sml-web-setup-v5") {
   throw new Error(`staged ${setup.setup_contract} setup is stale: rerun uv run python web/scripts/stage_models.py …`);
-}
-const gpuBinary = "ort-wasm-simd-threaded.asyncify.wasm";
-const bundledGpu = setup.webgpu_runtime_url === `ort/${gpuBinary}`;
-const connectSources = new Set(["'self'"]);
-if (setup.webgpu_runtime_url !== null && !bundledGpu) {
-  const url = new URL(setup.webgpu_runtime_url);
-  if (url.protocol !== "https:" || url.username || url.password || url.hash) {
-    throw new Error("external WebGPU runtime must be an absolute HTTPS URL without credentials or a fragment");
-  }
-  connectSources.add(url.origin);
 }
 
 rmSync(dist, { recursive: true, force: true });
@@ -72,30 +63,19 @@ for (const name of ["index.html", "app.js", "analysis.js", "archive.js", "table.
   cpSync(join(repo, "ui/static", name), join(dist, name));
 }
 cpSync(join(engine, "sml-engine.wasm"), join(dist, "engine/sml-engine.wasm"));
-// CPU-only unless staging explicitly selected an external or bundled WebGPU runtime.
-// Bundled WebGPU is for non-Cloudflare hosting: the binary exceeds its 25 MiB asset cap.
 const ort = join(web, "node_modules/onnxruntime-web/dist");
-const runtimes = ["ort-wasm-simd-threaded.wasm"];
-if (bundledGpu) {
-  runtimes.push(gpuBinary);
-  console.warn("Bundled WebGPU exceeds Cloudflare's 25 MiB asset limit; use an external runtime URL for Cloudflare.");
-}
-for (const name of runtimes) cpSync(join(ort, name), join(dist, "ort", name));
+cpSync(join(ort, "ort-wasm-simd-threaded.wasm"), join(dist, "ort", "ort-wasm-simd-threaded.wasm"));
+// Keep the pinned Asyncify binary intact while fitting Cloudflare's per-file limit.
+const webGpuBinary = "ort-wasm-simd-threaded.asyncify.wasm";
+writeFileSync(join(dist, "ort", `${webGpuBinary}.gz`), gzipSync(readFileSync(join(ort, webGpuBinary))));
 // Keep the CPU pthread entry point intact: import.meta.url must name this module.
 cpSync(join(ort, "ort-wasm-simd-threaded.mjs"), join(dist, "ort", "ort-wasm-simd-threaded.mjs"));
 cpSync(staged, dist, { recursive: true });
 cpSync(join(web, "site"), dist, { recursive: true });
-// The external runtime host must also return CORS allowing the deployed site's origin.
-const headersPath = join(dist, "_headers");
-const headers = readFileSync(headersPath, "utf8");
-if (!headers.includes("connect-src 'self';")) throw new Error("header template is missing connect-src");
-writeFileSync(headersPath, headers.replace("connect-src 'self';", `connect-src ${[...connectSources].join(" ")};`));
-if (!bundledGpu) {
-  for (const path of readdirSync(dist, { recursive: true })) {
-    const stat = statSync(join(dist, path));
-    if (stat.isFile() && stat.size > 25 * 1024 * 1024) {
-      throw new Error(`Cloudflare asset exceeds 25 MiB: ${path}; host it externally`);
-    }
+for (const path of readdirSync(dist, { recursive: true })) {
+  const stat = statSync(join(dist, path));
+  if (stat.isFile() && stat.size > 25 * 1024 * 1024) {
+    throw new Error(`Cloudflare asset exceeds 25 MiB: ${path}`);
   }
 }
 console.log(`built ${dist}`);

@@ -17,11 +17,8 @@ import pyarrow as pa
 import torch
 
 from splendor_ai import bindings
-from splendor_ai.artifacts.identity import (
-    canonical_json_bytes,
-    manifest_payload_sha256,
-    sha256_file,
-)
+from splendor_ai.artifacts.envelope import payload_descriptor
+from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256
 from splendor_ai.artifacts.kinds import NNUE_ACTOR_KIND
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.bindings import _cppsml as _native
@@ -37,10 +34,6 @@ from splendor_ai.nnue.model import NnuePolicyNetwork, NnueValueNetwork
 
 def _float32(tensor: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(tensor.detach().cpu().numpy(), dtype=np.float32)
-
-
-def _descriptor(path: Path) -> dict[str, str]:
-    return {"path": path.name, "byte_count": str(path.stat().st_size), "sha256": sha256_file(path)}
 
 
 def _write_value(
@@ -78,7 +71,7 @@ def _write_value(
         "integer_check": {"decisions": str(decisions.num_rows),
                           "share_abs_error_mean": float(gap.mean()),
                           "share_abs_error_max": float(gap.max())},
-        "weights": _descriptor(weights),
+        "weights": payload_descriptor(weights.parent, weights.name),
     }
 
 
@@ -111,7 +104,7 @@ def _write_policy(
         "integer_check": {"decisions": str(decisions.num_rows), "top1_flip_share": flips,
                           "kl_mean": divergence,
                           "logit_abs_error_max": float(np.abs(float_logits - integer_logits).max())},
-        "weights": _descriptor(weights),
+        "weights": payload_descriptor(weights.parent, weights.name),
     }
 
 

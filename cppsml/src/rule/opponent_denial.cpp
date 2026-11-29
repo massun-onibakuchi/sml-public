@@ -1,4 +1,5 @@
 #include "rule_internal.hpp"
+#include "cppsml/common/purchase.hpp"
 
 #include <algorithm>
 #include <array>
@@ -98,15 +99,6 @@ double own_plan(const Board& board, const PlayerState& player) {
     return weighted(best, kOwnWeights);
 }
 
-// Bonuses the opponent still lacks for a noble.
-int noble_need(const PlayerState& player, const Noble& noble) {
-    int result = 0;
-    for (std::size_t color = 0; color < kGemColorCount; ++color) {
-        result += std::max(0, noble.requirements[color] - player.bonuses[color]);
-    }
-    return result;
-}
-
 // Engine builder: cheap cards whose bonus advances a visible noble, nearer nobles weighing
 // more. Prestige is incidental to this opponent and ignored.
 double engine_prospect(const Board& board, const PlayerState& opponent) {
@@ -120,7 +112,7 @@ double engine_prospect(const Board& board, const PlayerState& opponent) {
             if (!board.state.noble_ids[slot] || board.claimed_slot == slot) continue;
             const Noble& noble = board.catalog.noble(*board.state.noble_ids[slot]);
             if (opponent.bonuses[color] >= noble.requirements[color]) continue;
-            enabler += static_cast<double>(noble.prestige) / noble_need(opponent, noble);
+            enabler += static_cast<double>(noble.prestige) / noble_deficit(opponent, noble);
         }
         keep_best(best, enabler * std::pow(kEngineDiscount, reach.turns));
     });

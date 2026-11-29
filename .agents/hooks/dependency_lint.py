@@ -9,8 +9,19 @@ their contracts and published-actor access) must not reach the training stack th
 chain of local imports. Literal `importlib.import_module`/`__import__` calls are
 followed; unresolved dynamic imports fail inspection rather than passing. Native includes
 across capabilities must use public `cppsml/<capability>/` headers allowed by
-`NATIVE_CAPABILITIES`. This is a static source boundary, not a runtime isolation proof. The game engine and the play host live in the `splendor-game`
-repository, which cannot import this one.
+`NATIVE_CAPABILITIES`. This is a static source boundary, not a runtime isolation proof. The
+game engine and the play host live in the `splendor-game` repository, which cannot import
+this one.
+
+Source rules keep eliminated duplication from returning. `[private]`: `splendor_ai` and
+`ui` modules reach no `_private` name of another `splendor_ai` module, by import or by
+attribute of an imported module; the native extension's raw entry points
+(`splendor_ai.bindings._cppsml`) are the one exception.
+`[catalog]`: `splendor_ai.bindings.STANDARD_CATALOG` is the one path of the standard catalog
+in Python; no other module spells it (`CATALOG_PATH_EXEMPT` lists remote-tree templates).
+`[native-sha256]`, `[native-json]`: native code (engine, cppsml, browser glue, tools) has one
+SHA-256 (`splendor/sha256.hpp`) and one JSON parser (`splendor/json.hpp`): no second
+implementation, vendored library or hand-written JSON cursor.
 """
 
 from __future__ import annotations
@@ -184,6 +195,99 @@ def _layer_findings(root: Path, path: Path, edges: list[tuple[int, str]]) -> lis
     return findings
 
 
+# Python trees whose modules may not spell the catalog path, and those that may not import
+# another module's private names.
+_CATALOG_TREES = ("splendor_ai", "ui", "tests", "web", "scripts")
+_PRIVATE_TREES = ("splendor_ai", "ui")
+_CATALOG_SUFFIX = "sml-standard-catalog-v1/catalog.json"
+CATALOG_PATH_EXEMPT = {
+    "splendor_ai/bindings/__init__.py",  # the owner
+    "scripts/kaggle/python_entry.py",  # a path in the remote kernel's source tree
+}
+# Generated, vendored and environment directories inside the scanned trees.
+_SKIPPED_PARTS = frozenset({"node_modules", "build", "dist", "target", ".venv", "__pycache__"})
+
+
+_NATIVE_MODULE = "splendor_ai.bindings._cppsml"
+
+
+def _private_name(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+def _dotted(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return None if base is None else f"{base}.{node.attr}"
+    return None
+
+
+def _is_module(root: Path, module: str) -> bool:
+    parts = module.split(".")
+    return root.joinpath(*parts).with_suffix(".py").is_file() or root.joinpath(
+        *parts, "__init__.py"
+    ).is_file()
+
+
+def _private_findings(root: Path, path: Path, tree: ast.AST, location: str) -> list[str]:
+    """`_private` names of another `splendor_ai` module reached by `from m import _x` or by
+    attribute access through an imported module (`m._x`), except native entry points."""
+    findings = []
+    modules: dict[str, str] = {}  # local name -> imported splendor_ai module
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "splendor_ai":
+                    if alias.asname:
+                        modules[alias.asname] = alias.name
+                    else:
+                        modules["splendor_ai"] = "splendor_ai"
+        elif isinstance(node, ast.ImportFrom):
+            module = _absolute(root, path, node.module or "", node.level)
+            if module != "splendor_ai" and not module.startswith("splendor_ai."):
+                continue
+            for alias in node.names:
+                target = f"{module}.{alias.name}"
+                if target == _NATIVE_MODULE or _is_module(root, target):
+                    modules[alias.asname or alias.name] = target
+                if _private_name(alias.name) and module != _NATIVE_MODULE and target != _NATIVE_MODULE:
+                    findings.append(
+                        f"{location}:{node.lineno}: [private] {target} is private to its module"
+                    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or not _private_name(node.attr):
+            continue
+        base = _dotted(node.value)
+        if base is None:
+            continue
+        head, _, rest = base.partition(".")
+        if head not in modules:
+            continue
+        module = modules[head] + (f".{rest}" if rest else "")
+        if module != _NATIVE_MODULE and _is_module(root, module):
+            findings.append(
+                f"{location}:{node.lineno}: [private] {module}.{node.attr} is private to its module"
+            )
+    return findings
+
+
+def _source_findings(root: Path, path: Path, tree: ast.AST) -> list[str]:
+    location = path.relative_to(root).as_posix()
+    findings = [
+        f"{location}:{node.lineno}: [catalog] use splendor_ai.bindings.STANDARD_CATALOG"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.endswith(_CATALOG_SUFFIX)
+        and location not in CATALOG_PATH_EXEMPT
+    ]
+    if location.split("/", 1)[0] in _PRIVATE_TREES:
+        findings.extend(_private_findings(root, path, tree, location))
+    return findings
+
+
 def _native_findings(root: Path) -> list[str]:
     """Every include of a native capability that reaches a capability its entry in
     `NATIVE_CAPABILITIES` does not allow, and every undeclared capability directory."""
@@ -219,6 +323,39 @@ def _native_findings(root: Path) -> list[str]:
     return findings
 
 
+# The engine owns the one SHA-256 and the one JSON parser (game-engine spec, dependency
+# boundary). A second SHA-256 carries its first round constant; a second JSON parser is a
+# vendored library or a hand-written cursor.
+_SHA256_OWNER = "extern/splendor-game/include/splendor/sha256.hpp"
+_SHA256_CONSTANT = re.compile(r"0x428a2f98", re.IGNORECASE)
+_FOREIGN_JSON = re.compile(r"nlohmann|rapidjson|simdjson|picojson|yyjson|picosha2|class\s+Json\w*Cursor")
+_NATIVE_TREES = ("cppsml", "web/engine", "scripts", "extern/splendor-game/include",
+                 "extern/splendor-game/src")
+_NATIVE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".pxi", ".pyx"}
+
+
+def _one_owner_findings(root: Path) -> list[str]:
+    findings = []
+    for tree in _NATIVE_TREES:
+        base = root / tree
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if path.suffix not in _NATIVE_SUFFIXES or _SKIPPED_PARTS.intersection(path.parts):
+                continue
+            location = path.relative_to(root).as_posix()
+            text = path.read_text(errors="replace")
+            if location != _SHA256_OWNER and (match := _SHA256_CONSTANT.search(text)):
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(f"{location}:{line}: [native-sha256] use splendor/sha256.hpp")
+            if match := _FOREIGN_JSON.search(text):
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(
+                    f"{location}:{line}: [native-json] use splendor/json.hpp and splendor/sha256.hpp"
+                )
+    return findings
+
+
 def scan(root: Path) -> list[str]:
     root = root.resolve()
     findings: list[str] = []
@@ -240,6 +377,15 @@ def scan(root: Path) -> list[str]:
     modules = sorted((root / "splendor_ai").rglob("*.py"))
     for path in modules:
         findings.extend(_layer_findings(root, path, imports(path)))
+    for tree_name in _CATALOG_TREES:
+        for path in sorted((root / tree_name).rglob("*.py")):
+            if _SKIPPED_PARTS.intersection(path.relative_to(root).parts):
+                continue
+            try:
+                tree = ast.parse(path.read_text(), filename=str(path))
+            except SyntaxError as error:
+                raise ValueError(f"{path.relative_to(root)}:{error.lineno}: {error.msg}") from error
+            findings.extend(_source_findings(root, path, tree))
 
     def torch_free(path: Path) -> bool:
         location = path.relative_to(root).as_posix()
@@ -265,6 +411,7 @@ def scan(root: Path) -> list[str]:
                 (child, (*chain, str(child.relative_to(root)))) for child in module_paths(module)
             )
     findings.extend(_native_findings(root))
+    findings.extend(_one_owner_findings(root))
     return sorted(set(findings))
 
 

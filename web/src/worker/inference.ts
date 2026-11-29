@@ -23,13 +23,7 @@ export interface Model {
 // Each backend's leaf batch (docs/specs/web.md, "Model and search").
 export const LEAF_BATCH: Record<Backend, number> = { wasm: 1, webgpu: 16 };
 
-// Deployment-selected binaries. CPU-only staging has no WebGPU URL.
-export interface RuntimeUrls {
-  wasm: string;
-  webgpu: string | null;
-}
-
-let urls: RuntimeUrls | null = null;
+let runtimeBase: URL | null = null;
 let cpu: Promise<Runtime> | null = null;
 let gpu: Promise<Runtime> | null = null;
 
@@ -42,43 +36,53 @@ function cpuThreads(): number {
   return Math.max(1, Math.min(cap, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 }
 
-export function configureRuntime(runtimeUrls: RuntimeUrls): void {
-  urls = runtimeUrls;
+export function configureRuntime(base: string): void {
+  runtimeBase = new URL("ort/", base);
 }
 
 export function webGpuAvailable(): boolean {
-  return urls?.webgpu != null && typeof navigator !== "undefined" && "gpu" in navigator;
+  return "gpu" in navigator && typeof DecompressionStream !== "undefined";
 }
 
 async function runtime(backend: Backend): Promise<Runtime> {
+  if (!runtimeBase) throw new Error("ONNX Runtime base URL has not been configured");
+  const base = runtimeBase;
   if (backend === "wasm") {
-    if (!urls) throw new Error("ONNX Runtime URLs have not been configured");
-    const { wasm } = urls;
     cpu ??= import("onnxruntime-web/wasm").then((loaded) => {
       // Pthreads need the original same-origin module, not the application's chunk.
-      loaded.env.wasm.wasmPaths = { wasm, mjs: new URL("ort-wasm-simd-threaded.mjs", wasm).href };
+      loaded.env.wasm.wasmPaths = {
+        wasm: new URL("ort-wasm-simd-threaded.wasm", base).href,
+        mjs: new URL("ort-wasm-simd-threaded.mjs", base).href,
+      };
       loaded.env.wasm.numThreads = cpuThreads();
       return loaded;
     });
     return cpu;
   }
-  const webgpu = urls?.webgpu;
-  if (!webgpu) throw new Error("WebGPU is disabled for this deployment");
   // Imported on first use: WebGPU is opt-in, and its runtime is several times the CPU one.
-  gpu ??= import("onnxruntime-web/webgpu").then((loaded) => {
-    loaded.env.wasm.wasmPaths = { wasm: webgpu };
+  gpu ??= (async () => {
+    const [loaded, response] = await Promise.all([
+      import("onnxruntime-web/webgpu"),
+      fetch(new URL("ort-wasm-simd-threaded.asyncify.wasm.gz", base)),
+    ]);
+    if (!response.ok || !response.body) throw new Error(`WebGPU runtime fetch failed: HTTP ${response.status}`);
+    const decoded = response.body.pipeThrough(new DecompressionStream("gzip"));
+    loaded.env.wasm.wasmBinary = await new Response(decoded).arrayBuffer();
     loaded.env.wasm.numThreads = 1;
     return loaded;
-  });
+  })();
   return gpu;
 }
 
 export async function createModel(engine: Engine, bytes: Uint8Array, backend: Backend): Promise<Model> {
-  if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser or deployment");
+  if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
   const ort = await runtime(backend);
   const session = await ort.InferenceSession.create(engine.boundGraph(bytes), {
     executionProviders: [backend],
     graphOptimizationLevel: "all",
+  }).finally(() => {
+    // ORT only reads these bytes on its first initialization.
+    if (backend === "webgpu") delete ort.env.wasm.wasmBinary;
   });
   return {
     backend,

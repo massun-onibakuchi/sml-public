@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pyarrow.parquet as pq
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings._cppsml import _sample_states_arrow, _validate_sampling
 from splendor_ai.policies.rule import resolve_rule_policy
 from splendor_ai.artifacts.output import atomic_output
@@ -114,7 +115,7 @@ def sample_start_states(
     output_path: str | Path,
     *,
     start_states: str | Path | StartStateSet | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
     parallel_workers: int,
 ) -> SampledStartStates:
     """Publish `states/` as a start-state set and `provenance.parquet` beside it."""

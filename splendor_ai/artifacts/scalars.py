@@ -86,7 +86,10 @@ def finite(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite float64")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # an integer beyond float64
+        result = math.inf
     if not math.isfinite(result) or (positive and result <= 0) or (nonnegative and result < 0):
         bound = " and positive" if positive else " and nonnegative" if nonnegative else ""
         raise ValueError(f"{name} must be finite{bound}")

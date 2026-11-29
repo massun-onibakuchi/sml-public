@@ -3,16 +3,19 @@
 // (test IDs, `data-card`, `pickable`), so keyboard, screen readers and tests act through the
 // board's own callbacks, which a proxy's click hands to `onAct`.
 
-import { CARD_HEIGHT, CHIP_STEP, hoverHeight, LAYER, type Arrangement, type Layout, type Pose } from "./layout.ts";
+import { CARD_HEIGHT } from "../../pieces/pieces.mjs";
+import { CHIP_STEP, hoverHeight, LAYER, type Arrangement, type Layout, type Pose } from "./layout.ts";
 import { COLORS, type Act, type Card, type Seat, type TableModel } from "./model.ts";
 import type { Box, Overlay } from "./overlay.ts";
 
 const DECK_CARD = 0.0065;
 
-const cardLabel = (card: Card) => {
-  const cost = card.cost.map((count, index) => (count ? `${count} ${COLORS[index]}` : "")).filter(Boolean).join(", ");
-  return `Tier ${card.tier} ${card.bonus} card #${card.id}, ${card.prestige} points, costs ${cost}`;
-};
+// The words of a per-color count vector: "2 blue, 1 gold" (the 2D board's `tokenWords`).
+const countWords = (counts: readonly number[]) =>
+  counts.map((count, index) => (count ? `${count} ${COLORS[index]}` : "")).filter(Boolean).join(", ");
+
+const cardLabel = (card: Card) =>
+  `Tier ${card.tier} ${card.bonus} card #${card.id}, ${card.prestige} points, costs ${countWords(card.cost)}`;
 
 export class Proxies {
   // What each proxy acts on, and what each buyable card's proxy would pay, from the latest model.
@@ -118,7 +121,7 @@ export class Proxies {
       if (!slot.noble) continue;
       const key = `noble:${slot.slot}`;
       const pose = layout.noble(slot.slot);
-      const needs = slot.noble.requirements.map((count, index) => (count ? `${count} ${COLORS[index]}` : "")).filter(Boolean).join(", ");
+      const needs = countWords(slot.noble.requirements);
       const node = this.proxy(key, `noble-${slot.slot}`, `Noble #${slot.noble.id}, ${slot.noble.prestige} points, visits ${needs} cards`);
       node.className = `table-proxy is-noble ${slot.pickable ? "pickable" : ""} ${slot.picked ? "picked" : ""}`;
       node.dataset.noble = String(slot.noble.id);

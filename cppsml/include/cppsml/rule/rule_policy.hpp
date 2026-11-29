@@ -1,5 +1,6 @@
 #pragma once
 
+#include "splendor/json.hpp"
 #include "splendor/turn.hpp"
 #include "cppsml/common/game.hpp"
 
@@ -75,6 +76,11 @@ using RulePolicy = std::variant<
 std::string_view rule_policy_contract(const RulePolicy& policy) noexcept;
 
 ValidationResult validate_rule_policy(const RulePolicy& policy);
+
+// The resolved JSON form of a rule policy (`parse_search_config`'s convention): the closed
+// object of its contract. `rule_policy_json` writes the canonical form.
+RulePolicy parse_rule_policy(const splendor::Json& raw);
+splendor::Json rule_policy_json(const RulePolicy& policy);
 
 // The policy's law over `choices`, the legal choices of the MAIN or CLEANUP decision `view`
 // presents to its own actor, in choice order: one finite non-negative float32 per choice,

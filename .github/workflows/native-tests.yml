@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # The boundary lint also checks the engine's native sources (one SHA-256, one JSON).
+          submodules: true
       - name: Test change routing
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       - name: Determine required checks
@@ -94,5 +96,5 @@ jobs:
         run: uv run --no-sync ruff check .
       - name: Verify native extension import
         run: uv run --no-sync python -c "import splendor_ai.bindings._cppsml"
-      - name: Run complete Python suite
-        run: uv run --no-sync python -m pytest tests .agents/hooks/tests
+      - name: Run complete Python suite (pyproject testpaths)
+        run: uv run --no-sync python -m pytest

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from splendor_ai.artifacts.envelope import payload_descriptor
 from splendor_ai.artifacts.identity import (
     canonical_json_bytes,
     manifest_payload_sha256,
@@ -596,11 +597,7 @@ def publish_onnx_actor(
             "model_config_sha256": sha256_bytes(canonical_json_bytes(config)),
             "interface": eat_interface(),
             "source_checkpoint": dict(source),
-            "graph": {
-                "path": "model.onnx",
-                "byte_count": str(graph_path.stat().st_size),
-                "sha256": sha256_file(graph_path),
-            },
+            "graph": payload_descriptor(temporary, "model.onnx"),
         }
         manifest["payload_sha256"] = manifest_payload_sha256(manifest)
         (temporary / "manifest.json").write_bytes(canonical_json_bytes(manifest))

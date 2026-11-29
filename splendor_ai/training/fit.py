@@ -13,6 +13,7 @@ import lightning as L
 import torch
 from lightning.pytorch.loggers import TensorBoardLogger
 
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.preparation.cache import PreparedCache
 from splendor_ai.training.checkpoint import (
     SELECTION_STATE_KEY,
@@ -241,7 +242,7 @@ def _train(
     initial_model_state: Mapping[str, torch.Tensor] | None = None,
     initial_optimizer_state: Mapping[str, Any] | None = None,
     resume_checkpoint: LearnerCheckpoint | None = None,
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
     validate_execution(device_type, data_workers)
     if checkpoint_selection not in {"validation_loss", "external"}:
@@ -442,7 +443,7 @@ def train_fresh(
     latest_checkpoint_path: str | Path | None = None,
     selected_checkpoint_path: str | Path | None = None,
     checkpoint_selection: Literal["validation_loss", "external"] = "validation_loss",
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
     """Fit fresh parameters; an NNUE model's parameter sharing reads the catalog at
     `catalog_path`."""
@@ -476,7 +477,7 @@ def train_warm_start(
     latest_checkpoint_path: str | Path | None = None,
     selected_checkpoint_path: str | Path | None = None,
     checkpoint_selection: Literal["validation_loss", "external"] = "validation_loss",
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
     """Fit from a parent's parameters: a learner checkpoint's trained AdamW state carries
     over, a weights file (a PPO actor) starts fresh moments."""
@@ -516,7 +517,7 @@ def resume_training(
     latest_checkpoint_path: str | Path | None = None,
     selected_checkpoint_path: str | Path | None = None,
     checkpoint_selection: Literal["validation_loss", "external"] = "validation_loss",
-    catalog_path: str | Path = "cppsml/data/sml-standard-catalog-v1/catalog.json",
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
     resume = (
         checkpoint

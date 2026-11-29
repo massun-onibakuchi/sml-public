@@ -8,14 +8,7 @@ from typing import Any, Callable, Mapping
 
 import pyarrow.parquet as pq
 
-from splendor_ai.bindings import (
-    STAGED_ACTION_CONTRACT,
-    CATALOG_CONTRACT,
-    CATALOG_SHA256,
-    GAME_CONTRACT,
-    PLAYER_COUNT,
-    SEED_CONTRACT,
-)
+from splendor_ai.bindings import PLAYER_COUNT, SEED_CONTRACT, game_identity
 from splendor_ai.artifacts.scalars import (
     closed,
     decimal_uint,
@@ -83,10 +76,8 @@ def publish_pv_source_manifest(
     """Publish one PV source manifest after its Parquet payloads are closed."""
     manifest: dict[str, Any] = {
         "artifact_contract": artifact_contract,
-        "game_contract": GAME_CONTRACT,
+        **game_identity(),
         "max_game_plies": max_game_plies,
-        "catalog": {"contract": CATALOG_CONTRACT, "payload_sha256": CATALOG_SHA256},
-        "candidate_contract": STAGED_ACTION_CONTRACT,
         "policy_target_contract": POLICY_TARGET_CONTRACT,
         "value_target_contract": VALUE_TARGET_CONTRACT,
         "seed_contract": SEED_CONTRACT,
@@ -130,8 +121,7 @@ def _verify_manifest(
     if manifest_payload_sha256(manifest) != manifest["payload_sha256"]:
         raise ValueError("manifest payload identity is invalid")
     for field, expected in {
-        "game_contract": GAME_CONTRACT,
-        "candidate_contract": STAGED_ACTION_CONTRACT,
+        **game_identity(),
         "policy_target_contract": POLICY_TARGET_CONTRACT,
         "value_target_contract": VALUE_TARGET_CONTRACT,
         "seed_contract": SEED_CONTRACT,
@@ -140,11 +130,6 @@ def _verify_manifest(
             raise ValueError(f"manifest {field} is incompatible")
     if resolve_start_source(manifest["start_source"]) != manifest["start_source"]:
         raise ValueError("manifest start_source is not resolved")
-    if manifest["catalog"] != {
-        "contract": CATALOG_CONTRACT,
-        "payload_sha256": CATALOG_SHA256,
-    }:
-        raise ValueError("manifest catalog is incompatible")
     uint(manifest["max_game_plies"], 32, "max_game_plies", positive=True)
     decimal_uint(manifest["execution_root"], 64, "execution_root")
     group_count = decimal_uint(manifest["group_count"], 64, "group_count", positive=True)

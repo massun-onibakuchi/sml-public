@@ -20,7 +20,7 @@ interface Request {
 type Answer = string | object;
 
 const base = self.location.href;
-const SETUP_CONTRACT = "sml-web-setup-v4";
+const SETUP_CONTRACT = "sml-web-setup-v5";
 // deviceMemory is a coarse, optional GiB hint, not free RAM. Leave room for
 // the board, weights, ORT and allocator growth. Use a modest unknown tier.
 const memoryGiB = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 3;
@@ -119,7 +119,7 @@ class Host {
       if (backend !== "auto" && backend !== "wasm" && backend !== "webgpu") {
         throw new Error("backend must be auto, wasm or webgpu");
       }
-      if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser or deployment");
+      if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
       update.backend = backend;
     }
     const table = field(raw, "table");
@@ -247,10 +247,7 @@ async function start(): Promise<Host> {
   ]);
   activeEngine = engine;
   if (setup.setup_contract !== SETUP_CONTRACT) throw new Error(`setup.json is not ${SETUP_CONTRACT}`);
-  configureRuntime({
-    wasm: new URL("ort/ort-wasm-simd-threaded.wasm", base).href,
-    webgpu: setup.webgpu_runtime_url === null ? null : new URL(setup.webgpu_runtime_url, base).href,
-  });
+  configureRuntime(base);
   return new Host(engine, setup, store);
 }
 

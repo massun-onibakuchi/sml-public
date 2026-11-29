@@ -93,7 +93,6 @@ cache-keys = [
     { file = "cppsml/src/**/*.hpp" },
     { file = "cppsml/include/**/*.hpp" },
     { file = "cppsml/third_party/**/*.h" },
-    { file = "cppsml/third_party/**/*.hpp" },
     { file = "cppsml/third_party/**/*.c" },
     { file = "splendor_ai/bindings/_cppsml.pyx" },
     { file = "splendor_ai/bindings/*.pxi" },
@@ -151,12 +150,7 @@ testpaths = [
 ]
 
 [tool.ruff]
-extend-exclude = ["artifacts", "scripts/colab"]
+extend-exclude = ["artifacts"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "RUF100"]
-ignore = ["TRY004"]
-
-[tool.ruff.lint.per-file-ignores]
-"splendor_ai/preparation/split.py" = ["RUF100"]
-"tests/test_onnx_export.py" = ["RUF100"]

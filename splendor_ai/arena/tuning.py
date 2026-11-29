@@ -14,7 +14,7 @@ import numpy as np
 from splendor_ai.actors.published import located_actor
 from splendor_ai.bindings import ARENA_WORK_FIELDS, PUCT_CONTRACT, SEARCH_POLICY_CONTRACT
 from splendor_ai.bindings.onnx_runtime import execution_info
-from splendor_ai.arena.play import _execution, play_initial_setups
+from splendor_ai.arena.play import resolve_execution, play_initial_setups
 from splendor_ai.arena.statistics import pair_statistics
 from splendor_ai.artifacts.output import atomic_output, replace_file
 from splendor_ai.artifacts.kinds import ACTOR_KINDS
@@ -186,7 +186,7 @@ def tune_search(
     info = (
         execution_info() if any(model.uses_onnx_runtime for model in models.values()) else None
     )
-    concurrent, workers = _execution(models.values(), concurrent_games, parallel_workers)
+    concurrent, workers = resolve_execution(models.values(), concurrent_games, parallel_workers)
     protocol = {
         "request": resolved,
         "execution": {"parallel_workers": workers, "concurrent_games": concurrent,

@@ -13,7 +13,6 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Sequence
-from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -21,24 +20,14 @@ sys.path.insert(0, str(REPO))
 from splendor_ai.nnue.actor import NnueActorArtifact  # noqa: E402
 from ui.models import DEFAULT_SETUP, open_board_setup  # noqa: E402
 
-SETUP_CONTRACT = "sml-web-setup-v4"
+SETUP_CONTRACT = "sml-web-setup-v5"
 
 
 def stage(
     setup_path: str | Path = DEFAULT_SETUP,
     *,
     out: Path,
-    webgpu_runtime_url: str | None = None,
-    bundle_webgpu_runtime: bool = False,
 ) -> dict:
-    if bundle_webgpu_runtime and webgpu_runtime_url is not None:
-        raise ValueError("choose external or bundled WebGPU, not both")
-    if webgpu_runtime_url is not None:
-        url = urlsplit(webgpu_runtime_url)
-        if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None or url.fragment:
-            raise ValueError("the external WebGPU runtime must be an absolute HTTPS URL without credentials or a fragment")
-    if bundle_webgpu_runtime:
-        webgpu_runtime_url = "ort/ort-wasm-simd-threaded.asyncify.wasm"
     setup = open_board_setup(setup_path)
     if out.exists():
         shutil.rmtree(out)
@@ -68,7 +57,6 @@ def stage(
         "max_game_plies": setup.max_game_plies,
         "search": dict(setup.search),
         "models": models,
-        "webgpu_runtime_url": webgpu_runtime_url,
     }
     (out / "setup.json").write_text(json.dumps(staged, indent=1), encoding="utf-8")
     return staged
@@ -79,25 +67,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--setup", default=str(DEFAULT_SETUP), help="shared board setup JSON"
     )
-    webgpu = parser.add_mutually_exclusive_group()
-    webgpu.add_argument(
-        "--webgpu-runtime-url",
-        help="enable WebGPU with its binary at an external HTTPS URL (requires CORS); "
-        "omitted: CPU only",
-    )
-    webgpu.add_argument(
-        "--bundle-webgpu-runtime",
-        action="store_true",
-        help="enable WebGPU and bundle its binary for local/other hosting; "
-        "the binary exceeds Cloudflare's 25 MiB asset cap",
-    )
     parser.add_argument("--out", default=str(REPO / "web" / "staged"))
     args = parser.parse_args(argv)
     staged = stage(
         args.setup,
         out=Path(args.out),
-        webgpu_runtime_url=args.webgpu_runtime_url,
-        bundle_webgpu_runtime=args.bundle_webgpu_runtime,
     )
     labels = ", ".join(model["label"] for model in staged["models"])
     print(f"staged {labels} in {args.out}")

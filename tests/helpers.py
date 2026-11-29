@@ -1,12 +1,29 @@
 import random
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 from splendor_ai.eat.config import REFERENCE_ARCHITECTURE
+from splendor_ai.preparation.evidence.store import lookup
 from splendor_ai.preparation.split import assign_groups, resolve_split
 from splendor_ai.eat.layout import PLAYER_COUNT
 from splendor_game import NO_FIELD, PRIMARY_FAMILIES, Catalog
+
+
+def read_decisions(parts: Sequence[Path]) -> pa.Table:
+    """A test-sized source's whole decision table in memory."""
+    return pa.concat_tables([pq.read_table(part) for part in parts])
+
+
+def decode_evidence(key: str, codes: np.ndarray) -> np.ndarray:
+    """Float32 features of evidence-store `codes`, decoded on the host."""
+    table = lookup(key)
+    return table[np.arange(table.shape[0]), np.asarray(codes, np.int64)]
+
 
 # Prepared arrays a window exposes through `batch`: per candidate, flat in row order.
 _CANDIDATE_COLUMNS = (
@@ -50,7 +67,6 @@ def cache_columns(cache) -> dict[str, np.ndarray]:
     return {name: cache_column(cache, name) for name in CACHE_COLUMNS}
 
 
-CATALOG = Path("cppsml/data/sml-standard-catalog-v1/catalog.json")
 # Every structural variant of the U evaluator alone and all together.
 ARCHITECTURE_VARIANTS = {
     "relation_bias": {**REFERENCE_ARCHITECTURE, "relation_bias": True},

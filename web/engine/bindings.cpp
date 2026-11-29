@@ -32,7 +32,7 @@ namespace {
 
 using cppsml::TurnSearchDriver;
 using emscripten::val;
-using splendor::play::Json;
+using splendor::Json;
 
 // Embedded at link time (`--embed-file`); every match and driver shares one catalog.
 constexpr const char* kCatalogPath = "/catalog.json";
@@ -160,49 +160,11 @@ private:
     std::unique_ptr<splendor::play::Match> match_;
 };
 
-cppsml::SearchConfig puct_config(const val& raw) {
-    if (raw["contract"].as<std::string>() != cppsml::kPuctContract) {
+// The board's resolved search (`cppsml::parse_search_config`); browser play runs PUCT.
+cppsml::SearchConfig puct_config(const std::string& search) {
+    cppsml::SearchConfig config = cppsml::parse_search_config(Json::parse(search));
+    if (!std::holds_alternative<cppsml::PuctSearchConfig>(config)) {
         throw std::invalid_argument("browser play needs a PUCT search");
-    }
-    cppsml::PuctSearchConfig config;
-    config.simulation_budget = raw["simulation_budget"].as<std::uint32_t>();
-    config.c_puct = raw["c_puct"].as<double>();
-    config.prior_temperature = raw["prior_temperature"].as<double>();
-    const val prior_opening = raw["prior_opening"];
-    if (!prior_opening.isUndefined() && !prior_opening.isNull()) {
-        const double cutoff = prior_opening["before_game_ply"].as<double>();
-        if (!std::isfinite(cutoff) || cutoff < 1.0
-            || cutoff > std::numeric_limits<std::uint32_t>::max()
-            || cutoff != std::floor(cutoff)) {
-            throw std::invalid_argument("prior_opening.before_game_ply must be a positive uint32");
-        }
-        config.prior_opening = cppsml::PuctPriorOpening{
-            static_cast<std::uint32_t>(cutoff), prior_opening["temperature"].as<double>()};
-    }
-    config.fpu_reduction = raw["fpu_reduction"].as<double>();
-    const val selection = raw["move_selection"];
-    config.move_selection.temperature = selection["temperature"].as<double>();
-    if (!selection["opening"].isNull()) {
-        config.move_selection.opening = cppsml::PuctOpeningMoveSelection{
-            selection["opening"]["turns"].as<std::uint32_t>(),
-            selection["opening"]["temperature"].as<double>()};
-    }
-    config.reuse_tree = raw["reuse_tree"].as<bool>();
-    if (!raw["root_noise"].isNull()) {
-        config.root_noise = cppsml::PuctRootNoise{
-            raw["root_noise"]["alpha"].as<double>(), raw["root_noise"]["epsilon"].as<double>()};
-    }
-    if (!raw["cleanup"].isNull()) {
-        config.cleanup = cppsml::PuctCleanupAllocation{
-            raw["cleanup"]["minimum_visits"].as<std::uint32_t>(),
-            raw["cleanup"]["additional_simulations"].as<std::uint32_t>()};
-    }
-    config.model_simulations = raw["model_simulations"].as<std::uint32_t>();
-    if (!raw["proof"].isNull()) {
-        config.proof = cppsml::SearchProofConfig{
-            raw["proof"]["horizon_turns"].as<std::uint32_t>(),
-            raw["proof"]["root_node_budget"].as<std::uint32_t>(),
-            raw["proof"]["entry_node_budget"].as<std::uint32_t>()};
     }
     return config;
 }
@@ -247,7 +209,7 @@ private:
 // Destroy the driver and its tree before closing their allocation account.
 class SearchDriver : private sml_web::SearchHeap, public TurnSearchDriver {
 public:
-    SearchDriver(const std::uint32_t max_game_plies, const val& search, const std::uint32_t leaf_batch,
+    SearchDriver(const std::uint32_t max_game_plies, const std::string& search, const std::uint32_t leaf_batch,
                  const bool state_only_value = true)
         : TurnSearchDriver(kCatalogPath, max_game_plies, puct_config(search), leaf_batch, state_only_value) {}
 
@@ -269,7 +231,7 @@ private:
 
 class EatSearchDriver : public SearchDriver {
 public:
-    EatSearchDriver(const std::uint32_t max_game_plies, const std::string& law, const val& search,
+    EatSearchDriver(const std::uint32_t max_game_plies, const std::string& law, const std::string& search,
                     const std::uint32_t leaf_batch)
         : SearchDriver(max_game_plies, search, leaf_batch, false), law_(cppsml::policy_law_named(law)) {}
 
@@ -442,7 +404,7 @@ EMSCRIPTEN_BINDINGS(sml_engine) {
         .function("seats", &HostMatch::seats);
 
     emscripten::class_<SearchDriver>("SearchDriver")
-        .constructor<std::uint32_t, val, std::uint32_t>()
+        .constructor<std::uint32_t, std::string, std::uint32_t>()
         .function("begin", &begin_search)
         .function("beginPlay", &begin_play, emscripten::allow_raw_pointers())
         .function("playEnd", &SearchDriver::play_end)
@@ -455,7 +417,7 @@ EMSCRIPTEN_BINDINGS(sml_engine) {
         .function("selectedIndex", &SearchDriver::selected_index);
 
     emscripten::class_<EatSearchDriver, emscripten::base<SearchDriver>>("EatSearchDriver")
-        .constructor<std::uint32_t, std::string, val, std::uint32_t>()
+        .constructor<std::uint32_t, std::string, std::string, std::uint32_t>()
         .function("inputs", &EatSearchDriver::inputs)
         .function("supply", &EatSearchDriver::supply);
 

@@ -1,6 +1,7 @@
 """Closed evaluation policies: rule policies, and a model's raw or searched policy over
-any published actor. Resolvers own JSON shapes and scalar types; native validators own
-their semantics."""
+any published actor. This module owns the envelope (contract, model reference, raw
+selection and exploration); native parsers own the searches, proofs and rule policies
+within, and the native player validator their combination."""
 
 from __future__ import annotations
 

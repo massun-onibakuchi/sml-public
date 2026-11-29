@@ -5,12 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from splendor_play import Archive, BoardServer, make_server
+from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings.onnx_runtime import runtime_library
 from ui.models import Actor, BoardSetup
 from ui.search import ActorAgent
 
 STATIC = Path(__file__).with_name("static")
-CATALOG = "cppsml/data/sml-standard-catalog-v1/catalog.json"
 
 
 def make_board_server(
@@ -19,7 +19,7 @@ def make_board_server(
     archive: str | Path,
     host: str,
     port: int,
-    catalog_path: str | Path = CATALOG,
+    catalog_path: str | Path = STANDARD_CATALOG,
 ) -> BoardServer:
     """Bind the LAPIS board on an IPv4 loopback address; port 0 picks a free one."""
     runtime = (
@@ -36,4 +36,4 @@ def make_board_server(
     )
 
 
-__all__ = ["CATALOG", "STATIC", "make_board_server"]
+__all__ = ["STATIC", "make_board_server"]

@@ -1,0 +1,442 @@
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: var(--ink-0); color: var(--text); display: flex; flex-direction: column; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 14px; margin: 0 0 6px; }
+.muted { color: var(--text-muted); font-weight: normal; }
+.error { color: var(--danger); min-height: 1em; }
+button, .button {
+  background: var(--ink-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+  padding: 5px 10px; cursor: pointer; font: inherit; text-decoration: none; display: inline-block;
+}
+button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary { background: var(--lapis-700); border-color: var(--lapis-500); }
+
+.topbar { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.spacer { flex: 1; }
+.pill { padding: 3px 10px; border-radius: 999px; background: var(--ink-2); font-weight: 600; }
+.pill.running { background: var(--ok-ground); }
+.pill.paused { background: var(--caution-ground); }
+.pill.finished { background: var(--done-ground); }
+/* Whose turn: the player's turn is the loudest thing on screen; the AI's turn is calm and shows it working. */
+.turn-banner {
+  display: flex; align-items: center; gap: 10px; padding: 8px 14px; font-weight: 700; font-size: 15px;
+  border-bottom: 1px solid var(--line); background: var(--ink-2); color: var(--text-muted);
+}
+.turn-banner[hidden] { display: none; }
+.turn-banner .ply { margin-left: auto; font-weight: 500; font-size: 12px; opacity: .85; }
+.turn-banner.you { background: var(--lapis-700); border-color: var(--accent); color: var(--text); box-shadow: inset 4px 0 0 var(--pyrite); }
+.turn-banner.ai { background: var(--ink-1); color: var(--text); }
+.turn-banner.paused { background: var(--caution-ground); color: var(--text); }
+.turn-banner.over { background: var(--done-ground); color: var(--text); }
+.clock { font: 600 20px/1 ui-monospace, monospace; min-width: 80px; text-align: right; }
+.clock.low { color: var(--caution); }
+.clock.over { color: var(--danger); }
+.clock.bank { font-size: 16px; white-space: nowrap; color: var(--text-muted); }
+.clock.bank .running { color: var(--text); }
+.clock.bank.low .running { color: var(--caution); }
+.seedbar { padding: 4px 14px; color: var(--text-muted); font-size: 12px; border-bottom: 1px solid var(--line); }
+.seedbar code { color: var(--text); }
+.toast {
+  position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 20;
+  background: var(--danger-ground); border: 1px solid var(--danger); padding: 8px 14px; border-radius: 6px;
+}
+.toast.info { background: var(--info-ground); border-color: var(--accent); }
+
+/* The page is a fixed viewport shell: each column scrolls on its own, so a growing log never stretches the page. */
+.layout { flex: 1; min-height: 0; display: grid; gap: 12px; padding: 12px; }
+.board { display: contents; }
+.side { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; }
+.log-panel { flex: 1; min-height: 160px; display: flex; flex-direction: column; }
+/* Switching renderers replaces the table, not the layout around it. */
+.table-host, body.table-view .flat-table { display: none; }
+body.table-view .table-host { display: block; position: relative; min-height: 360px; }
+@media (min-width: 901px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr) 340px; grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas: "review side" "table side" "table composer";
+  }
+  .review { grid-area: review; }
+  .table-host, .flat-table { grid-area: table; }
+  /* Equal seat zones keep the market centered while hands grow. */
+  .flat-table { grid-template-rows: minmax(5rem, 1fr) auto minmax(5rem, 1fr); }
+  .seats { max-height: 100%; overflow: auto; padding: 3px; }
+  .flat-table > :first-child { align-self: end; }
+  .flat-table > :last-child { align-self: start; }
+  .composer { grid-area: composer; max-height: 40vh; }
+  /* Only the bottom edge of history gives way to the draft. */
+  .side { display: grid; grid-area: side; grid-template-rows: clamp(7rem, calc(66vh - 21rem), 26rem) var(--plot-height, 13rem) minmax(6rem, 1fr); }
+  .side > .panel { min-height: 0; }
+  .side > :is(#ai, #graph) { overflow: auto; }
+}
+@media (min-width: 901px) and (max-height: 800px) {
+  .side { --plot-height: 10.5rem; }
+  .side .graph { height: 5rem; }
+}
+.panel { background: var(--ink-1); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+.exports { display: flex; gap: 4px; }
+.exports button, .exports .button { padding: 2px 7px; font-size: 12px; }
+
+.review { display: flex; align-items: center; gap: 6px; }
+.review span { flex: 1; min-width: 210px; text-align: center; color: var(--text-muted); }
+.review.active span { color: var(--caution); font-weight: 600; }
+
+.nobles { display: flex; gap: 8px; }
+.noble {
+  width: 74px; height: 74px; border-radius: 6px; background: var(--noble-face); color: var(--paper-ink); padding: 4px;
+  display: flex; flex-direction: column; justify-content: space-between; border: 2px solid transparent;
+}
+.noble .pts { font-weight: 700; font-size: 16px; line-height: 1; }
+/* A held noble: up to three requirement pips wrap to two rows, so they shrink to stay inside the tile. */
+.noble.small { width: 56px; height: 62px; font-size: 11px; }
+.noble.small .pts { font-size: 12px; line-height: 1.2; }
+.noble.small .reqs { gap: 1px; }
+.noble.small .reqs .pip { min-width: 15px; height: 15px; font-size: 10px; padding: 0 3px; }
+.noble.pickable { border-color: var(--accent); cursor: pointer; box-shadow: 0 0 0 2px var(--accent); }
+.noble.picked { border-color: var(--ok); box-shadow: 0 0 0 3px var(--ok); }
+.reqs { display: flex; gap: 2px; flex-wrap: wrap; }
+
+.market { display: flex; flex-direction: column; gap: 8px; }
+.tier-row { display: flex; gap: 8px; align-items: stretch; }
+.deck {
+  width: 86px; border-radius: 8px; background: repeating-linear-gradient(45deg, var(--ink-3), var(--ink-3) 6px, var(--ink-2) 6px, var(--ink-2) 12px);
+  border: 1px solid var(--line); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 4px;
+}
+.deck .count { font-size: 22px; font-weight: 700; }
+.deck:disabled { opacity: 1; cursor: default; }
+
+.card {
+  width: max(var(--card-min, 94px), var(--card-w, 94px)); aspect-ratio: 5 / 7; container-type: inline-size; border-radius: 8px; position: relative; padding: 5px;
+  display: flex; flex-direction: column; justify-content: space-between; border: 2px solid transparent;
+  color: var(--paper-ink); background: var(--parchment); user-select: none;
+}
+.card.empty { background: transparent; border: 1px dashed var(--line); }
+.card .head { display: flex; justify-content: space-between; align-items: center; }
+.card .pts { font-weight: 800; font-size: 20px; line-height: 1; }
+.card .gem { width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--edge); }
+.card .cost {
+  position: absolute; inset: 26px auto 3px 4px;
+  display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 1px;
+}
+.card .tierlabel { position: absolute; right: 5px; bottom: 4px; font-size: 10px; opacity: .65; }
+/* A card face: its bonus color's tint, deepening toward the gem; paper ink reads on every tint. */
+.card.bonus-white { background: linear-gradient(var(--gem-white-tint), color-mix(in oklab, var(--gem-white-tint) 70%, var(--gem-white-lo))); }
+.card.bonus-blue { background: linear-gradient(var(--gem-blue-tint), color-mix(in oklab, var(--gem-blue-tint) 70%, var(--gem-blue))); }
+.card.bonus-green { background: linear-gradient(var(--gem-green-tint), color-mix(in oklab, var(--gem-green-tint) 70%, var(--gem-green))); }
+.card.bonus-red { background: linear-gradient(var(--gem-red-tint), color-mix(in oklab, var(--gem-red-tint) 70%, var(--gem-red))); }
+.card.bonus-black { background: linear-gradient(var(--gem-black-tint), color-mix(in oklab, var(--gem-black-tint) 70%, var(--gem-black))); }
+.card.hidden { background: repeating-linear-gradient(45deg, var(--ink-3), var(--ink-3) 6px, var(--ink-2) 6px, var(--ink-2) 12px); color: var(--text); }
+.card.mini { width: 68px; padding: 4px; }
+.card.mini .pts { font-size: 18px; }
+.card.actionable { cursor: pointer; }
+.card.actionable:hover { border-color: var(--accent); }
+.card.selected, .deck.selected { border-color: var(--ok); box-shadow: 0 0 0 3px var(--ok); }
+.card.unavailable { cursor: not-allowed; }
+
+.pip {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 4px;
+  border-radius: 10px; font-size: 12px; font-weight: 700; border: 1px solid var(--edge);
+}
+.cost .pip { min-width: 21px; height: 21px; min-height: 0; padding: 0 3px; font-size: 15px; line-height: 1; }
+.reqs .pip { min-width: 20px; height: 20px; padding: 0 4px; border-radius: 10px; font-size: 12px; }
+.c-white { background: var(--gem-white); color: var(--gem-white-ink); }
+.c-blue { background: var(--gem-blue); color: var(--gem-blue-ink); }
+.c-green { background: var(--gem-green); color: var(--gem-green-ink); }
+.c-red { background: var(--gem-red); color: var(--gem-red-ink); }
+.c-black { background: var(--gem-black); color: var(--gem-black-ink); }
+.card.mini .cost .pip { min-width: 18px; height: 18px; font-size: 13px; }
+.c-gold { background: var(--gem-gold); color: var(--gem-gold-ink); }
+/* Colors inside move text: a coin carries its count, a card mark stands for a card of that bonus color.
+   A coin centers on the text's x-height; lines holding one need a line height that clears its 16px. */
+.pip.coin { min-width: 16px; height: 16px; padding: 0 3px; border-radius: 8px; font-size: 10px; vertical-align: middle; margin: 0 1px; }
+.card-mark-wrap { white-space: nowrap; }
+.card-mark { display: inline-block; width: 9px; height: 12px; border-radius: 2px; border: 1px solid var(--edge); vertical-align: -2px; }
+
+.bank { display: flex; gap: 10px; align-items: center; padding: 8px; background: var(--ink-1); border-radius: 8px; border: 1px solid var(--line); }
+.bank .label { color: var(--text-muted); margin-right: 4px; }
+.token {
+  width: 48px; height: 48px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 17px; border: 3px solid var(--edge); position: relative; user-select: none;
+}
+.token.pickable { cursor: pointer; box-shadow: 0 0 0 2px var(--accent); }
+.token.blocked { opacity: .45; cursor: not-allowed; }
+.token .badge {
+  position: absolute; top: -6px; right: -6px; background: var(--ok); color: var(--ink-0); border-radius: 10px;
+  font-size: 11px; padding: 0 5px; border: 1px solid var(--ink-0);
+}
+.token .badge.ret { background: var(--danger); }
+.token.held { width: 36px; height: 36px; font-size: 14px; }
+.shake { animation: shake .3s; }
+@keyframes shake { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
+
+.composer { overflow-y: auto; background: var(--ink-1); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
+.composer .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.composer .hint { color: var(--text-muted); }
+.composer .hint.bad { color: var(--danger); }
+.composer .hint.good { color: var(--ok); }
+.composer .token-count { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
+.composer .token-count.over { color: var(--caution); font-weight: 700; }
+/* The draft's pips undo one token each: keep the pip's look, show they can be pressed. */
+.composer .draft-pip { min-height: 0; cursor: pointer; }
+.composer .draft-pip:hover { border-color: var(--edge); box-shadow: 0 0 0 2px var(--accent); }
+/* Returning tokens: the player's own coins, beside the move, in the warning color's frame. */
+.composer .return-picker { padding: 3px 8px; border: 1px solid var(--caution); border-radius: 8px; background: var(--caution-ground); }
+.composer .return-head { font-weight: 700; color: var(--caution); }
+.composer .return-picker .token { border-width: 2px; padding: 0; }
+
+.flat-table {
+  min-width: 0; min-height: 0; overflow: auto; container-type: size;
+  display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; gap: 8px; padding: 8px 12px;
+  background: var(--ink-1); border: 1px solid var(--line); border-radius: 10px;
+}
+.supply { display: flex; gap: 12px; align-items: center; }
+/* Three portrait cards use about 60% of the table height, leaving room for
+   both hands. Scroll a short table rather than squashing its cards. */
+.supply .market { --card-min: 0px; --card-w: min(clamp(60px, 14.5cqb, 120px), calc((100cqi - 180px) / 5)); }
+.supply .deck { width: var(--card-w); }
+.supply .nobles, .supply .bank { flex-direction: column; }
+.supply .noble { width: 70px; height: 70px; }
+.supply .noble .pip { min-width: 18px; height: 18px; font-size: 13px; padding: 0 3px; }
+.supply .bank { padding: 5px 6px; gap: 4px; }
+.supply .bank .label { margin: 0; font-size: 11px; }
+.supply .bank .token { width: 40px; height: 40px; font-size: 18px; }
+.supply .bank .blocked { opacity: .7; }
+.seats { width: fit-content; max-width: 100%; }
+.player .holdings { display: grid; gap: 4px; }
+.player .holdings .label { width: 48px; }
+.player .holdings .row > .muted, .player .total { margin-left: 4px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.player .holdings .pip { min-width: 24px; height: 22px; font-size: 14px; }
+.player { background: var(--ink-0); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px;
+  display: flex; align-items: center; justify-content: center; gap: 14px; }
+.seat-summary { display: flex; min-width: 0; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px 14px; }
+.reserve-hand { flex: none; align-self: flex-start; display: flex; align-items: center; gap: 3px; }
+.reserve-hand .cards-row { flex-wrap: nowrap; }
+/* Give the hand a predictable place even when holdings and three reserves
+   won't fit side by side: keep the hand beside the name and totals below. */
+@container (min-width: 22rem) and (max-width: 37rem) {
+  .player:has(.reserve-hand) { display: grid; grid-template-columns: auto auto; }
+  .player:has(.reserve-hand) .seat-summary { display: contents; }
+  .player:has(.reserve-hand) .title { grid-area: 1 / 1; }
+  .reserve-hand { grid-area: 1 / 2; }
+  .player:has(.reserve-hand) .holdings { grid-row: 2; grid-column: 1 / -1; justify-self: center; }
+  .seat-summary > .row { grid-column: 1 / -1; }
+}
+@container (width < 22rem) {
+  .player { flex-direction: column; }
+  .reserve-hand { align-self: center; }
+}
+.player .token.held { width: 30px; height: 30px; font-size: 15px; }
+.player.active { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 33%, transparent); }
+.player .title { display: grid; grid-template-columns: auto auto; align-items: baseline; column-gap: 8px; }
+.player .seat-badges { grid-column: 1 / -1; display: grid; justify-items: start; gap: 2px; white-space: nowrap; }
+/* Keep the badge's space when the turn passes so the hand doesn't rewrap. */
+.player:not(.active) .tag.turn { visibility: hidden; }
+.player .name { font-size: 16px; font-weight: 700; }
+.player .prestige { margin-left: auto; font-size: 26px; font-weight: 800; }
+.player .prestige small { font-size: 12px; color: var(--text-muted); font-weight: 400; }
+.player .row { display: flex; gap: 3px; align-items: center; flex-wrap: wrap; }
+.player .label { color: var(--text-muted); font-size: 12px; }
+.player .total.full { color: var(--danger); font-weight: 700; }
+.cards-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--ink-2); color: var(--text-muted); }
+.tag.turn { background: var(--lapis-700); color: var(--text); }
+
+.ai .thinking { display: flex; align-items: center; gap: 8px; }
+.spinner { width: 14px; height: 14px; border: 2px solid var(--text-muted); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+/* Fixed layout and tabular digits: the panel re-renders every search slice, and nothing may shift when numbers change.
+   The 20px line height holds a coin, so a coin on a clamped choice's second line is not cut off. */
+.ai table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 20px; margin-top: 6px; table-layout: fixed; }
+.ai td, .ai th { text-align: left; padding: 2px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.ai .n { text-align: right; font-variant-numeric: tabular-nums; }
+.ai col.c-visits { width: calc(7ch + 8px); }
+.ai col.c-share { width: calc(5ch + 8px); }
+.ai col.c-win { width: calc(7ch + 8px); }
+/* Every row holds two lines whatever its text, so rows reordering between slices never changes their heights. */
+.ai td.choice > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; height: 2lh; }
+.ai tr.selected td { color: var(--ok); }
+.ai .live-head { margin-top: 6px; font-weight: 600; }
+.ai .live-stats { white-space: nowrap; }
+.num { display: inline-block; text-align: right; font-variant-numeric: tabular-nums; }
+
+.graph { width: 100%; height: auto; display: block; margin-top: 4px; }
+.graph .even { stroke: var(--text-muted); stroke-width: 1.25; stroke-dasharray: 5 4; opacity: .85; }
+.graph .tick { fill: var(--text-muted); font-size: 10px; text-anchor: end; }
+.graph .trend { fill: none; stroke: currentColor; stroke-width: 1.5; }
+.graph .seat-1 .trend { stroke-dasharray: 5 3; }
+.graph circle { fill: currentColor; }
+.graph circle.live { stroke: var(--text); stroke-width: 1.5; }
+.graph .cursor { stroke: var(--text); stroke-width: 1; opacity: .7; }
+.graph circle.reviewed { stroke: var(--text); stroke-width: 1.5; }
+.graph-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.graph-heading .muted { font-size: 12px; }
+.estimate-legend { display: grid; gap: 2px; }
+.series-key { display: grid; grid-template-columns: 18px 1fr auto; align-items: center; gap: 8px; font-size: 12px; }
+.series-key strong { font-variant-numeric: tabular-nums; }
+.series-key .swatch { border-top: 2px solid currentColor; }
+.series-key.seat-1 .swatch { border-top-style: dashed; }
+#graph .seat-0 { color: var(--accent); }
+#graph .seat-1 { color: var(--pyrite); }
+
+.log { flex: 1; min-height: 0; overflow: auto; margin: 6px 0 0; padding-left: 4px; font-size: 12px; list-style: none; }
+.log li { padding: 2px 4px; border-radius: 4px; cursor: pointer; }
+.log li .position { display: inline-block; min-width: 3ch; margin-right: 4px; text-align: right; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.log li:hover { background: var(--ink-2); }
+.log li.current { background: var(--caution-ground); }
+.log li.future { opacity: .35; }
+.log li .who { font-weight: 700; }
+.log li .meta { color: var(--text-muted); }
+.log li.over .meta { color: var(--danger); }
+.log li .reaction { font-weight: 700; }
+.log li .reaction.bad { color: var(--danger); }
+.log li .reaction.good { color: var(--ok); }
+.log li .reaction.even { color: var(--text-muted); }
+
+/* The card menu: a card's complete moves, played when chosen. Buying names each legal payment in coins; reserving shows
+   the gold it earns. It touches the card, so a pointer resting on the card reaches it without leaving both. */
+.menu {
+  position: absolute; z-index: 30; background: var(--ink-2); border: 1px solid var(--accent); border-radius: 8px; padding: 6px;
+  display: flex; flex-direction: column; gap: 4px; min-width: 150px; box-shadow: 0 6px 20px var(--shadow);
+}
+.menu[hidden], .toast[hidden] { display: none; }
+.menu .why { color: var(--text-muted); font-size: 11px; max-width: 220px; }
+.menu .move { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; }
+.menu .move .verb { font-weight: 600; }
+.menu .move .pay { display: inline-flex; gap: 3px; }
+.menu .move .free { color: var(--ok); font-weight: 600; }
+.menu .move:hover:not(:disabled), .menu .move:focus-visible { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+
+dialog { background: var(--ink-1); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(640px, calc(100vw - 16px)); max-height: 90vh; overflow: auto; }
+dialog > section { border-top: 1px solid var(--line); margin-top: 8px; }
+dialog .resume table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+dialog .resume td, dialog .resume th { text-align: left; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+dialog::backdrop { background: var(--scrim); }
+dialog label { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
+dialog label.check { flex-direction: row; align-items: flex-start; }
+dialog input, dialog select { background: var(--ink-0); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px; font: inherit; }
+dialog .row { display: flex; gap: 6px; }
+dialog .row input { flex: 1; }
+dialog fieldset { border: 1px solid var(--line); border-radius: 6px; }
+dialog fieldset label:has(input[type=radio]) { flex-direction: row; margin: 4px 0; }
+dialog label[hidden] { display: none; }
+dialog menu { display: flex; justify-content: flex-end; gap: 8px; padding: 0; }
+dialog details { margin: 10px 0; }
+dialog summary { cursor: pointer; color: var(--text-muted); font-size: 12px; }
+dialog label.check small { display: block; margin-top: 2px; }
+dialog .error:empty { display: none; }
+
+.result { font-weight: 700; font-size: 15px; }
+
+/* Views: the start screen (default), the board and the About page; the body names the shown one. */
+body:not([data-view="start"]) .view-start,
+body:not([data-view="about"]) .view-about,
+body:not([data-view="play"]) :is(.topbar, .turn-banner, .seedbar, .layout) { display: none; }
+.topbar h1 a { color: inherit; text-decoration: none; }
+.nav-link { color: var(--text-muted); text-decoration: none; }
+.nav-link:hover, .topbar h1 a:hover { color: var(--accent); }
+
+.dealing-note { display: none; }
+body.dealing[data-view="play"] .dealing-note { display: flex; justify-content: center; align-items: center; gap: 8px; margin: auto; }
+body.dealing :is(.topbar button, .pill, .clock, .turn-banner, .seedbar, .layout) { display: none; }
+
+.view-start { flex: 1; display: grid; place-items: center; padding: 24px 16px; text-align: center;
+  background: radial-gradient(ellipse at 50% 35%, var(--lapis-900) 0%, var(--ink-0) 65%); }
+.start-card { display: flex; flex-direction: column; align-items: center; gap: 14px; max-width: 520px; }
+.start-title { font-size: clamp(36px, 8vw, 64px); letter-spacing: .02em; line-height: 1.05; }
+.start-name { margin: 0; font-size: clamp(28px, 6vw, 44px); font-weight: 700; letter-spacing: .3em; padding-left: .3em;
+  background: linear-gradient(90deg, var(--lapis-300), var(--lapis-500) 55%, var(--lapis-300)); -webkit-background-clip: text;
+  background-clip: text; -webkit-text-fill-color: transparent; }
+.start-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
+.start-actions button { min-width: 180px; padding: 12px 20px; font-size: 16px; font-weight: 600; border-radius: 8px; }
+.view-start .error:empty { display: none; }
+.start-about { color: var(--accent); }
+
+.view-about { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 48px; }
+.view-about > * { max-width: 920px; margin-left: auto; margin-right: auto; }
+.about-nav { display: flex; justify-content: space-between; align-items: center; }
+.about-nav a:not(.button) { color: var(--text-muted); text-decoration: none; }
+.about-hero { padding: 32px 0 12px; }
+.about-kicker { margin: 0; color: var(--text-muted); text-transform: uppercase; letter-spacing: .15em; font-size: 12px; }
+.about-hero h1 { font-size: 48px; letter-spacing: .25em; }
+.about-lead { font-size: 17px; line-height: 1.5; color: var(--text); max-width: 720px; }
+.about-section { border-top: 1px solid var(--line); padding: 18px 0 6px; line-height: 1.6; font-size: 15px; }
+.about-section h2 { font-size: 22px; margin-bottom: 8px; }
+.about-section h3 { font-size: 16px; margin: 18px 0 4px; color: var(--accent); }
+.about-section p { margin: 4px 0 10px; }
+.about-section code { font-size: 13px; }
+.spec { width: 100%; border-collapse: collapse; }
+.spec th, .spec td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.spec th { width: 190px; color: var(--text-muted); font-weight: 600; }
+.notes { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.about-section a { color: var(--accent); }
+.staged { margin: 12px 0; padding: 12px; background: var(--ink-1); border: 1px solid var(--line); border-radius: 10px; }
+.staged svg { display: block; width: 100%; height: auto; font: 14px system-ui, sans-serif; }
+.staged text { fill: var(--text); text-anchor: middle; }
+.staged .stage-name { font-size: 18px; font-weight: 700; }
+.staged .stage-sub, .staged .caption, .staged .legend { fill: var(--text-muted); font-size: 12px; }
+.staged .decision rect { fill: var(--lapis-900); stroke: var(--accent); stroke-width: 2; }
+.staged .effect rect { fill: var(--ink-2); stroke: var(--line); stroke-width: 2; }
+.staged .chance rect { fill: var(--caution-ground); stroke: var(--pyrite); stroke-width: 2; }
+.staged .end circle { fill: var(--ink-2); stroke: var(--line); stroke-width: 2; }
+.staged .flow line, .staged .flow path { stroke: var(--text-muted); stroke-width: 2; fill: none; }
+.staged .flow .skip { stroke-dasharray: 6 5; }
+.staged .arrow-head { fill: var(--text-muted); }
+
+/* Narrow screens (phones, portrait tablets): one scrolling column in play order — table, composer, model and log. The
+   market sizes its cards from the column width instead of the viewport height, and the composer stays pinned to the
+   bottom of the screen so a decision can be confirmed without scrolling back. */
+@media (max-width: 900px) {
+  html, body { height: auto; }
+  .topbar { flex-wrap: nowrap; gap: 6px; padding: 6px 8px; white-space: nowrap; }
+  .topbar h1 { font-size: 15px; }
+  .topbar .nav-link { display: none; }
+  .view-start { min-height: 100dvh; }
+  .view-about { padding: 12px 12px 32px; }
+  .about-hero h1 { font-size: 36px; }
+  .spec th, .spec td { display: block; width: auto; padding: 6px 0; }
+  .spec th { border-bottom: 0; padding-top: 12px; }
+  /* The turn banner already shows match status. Keep only available actions in the header. */
+  .topbar #status, .topbar #btn-start:disabled, .topbar #btn-pause:disabled { display: none; }
+  .topbar .spacer { min-width: 0; }
+  .turn-banner { position: sticky; top: 0; z-index: 25; padding: 7px 10px; font-size: 14px; }
+  .clock { min-width: 0; font-size: 18px; }
+  .clock.bank { font-size: 13px; }
+  .seedbar { display: none; }
+  .layout { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
+  .side, .flat-table { overflow: visible; }
+  .flat-table { container-type: inline-size; padding: 6px; }
+  .supply { width: 100%; flex-direction: column; gap: 6px; }
+  .supply .nobles, .supply .bank { flex-direction: row; }
+  .review span { min-width: 0; font-size: 12px; }
+  .supply .market { --card-w: min(108px, calc((100cqi - 4 * 6px) / 5)); gap: 6px; }
+  .tier-row { gap: 6px; }
+  .supply .deck { font-size: 11px; padding: 2px; }
+  .deck .count { font-size: 19px; }
+  .card { padding: 3px; border-radius: 6px; }
+  .card .pts { font-size: 18px; }
+  .card .gem { width: 12px; height: 12px; }
+  .card .tierlabel { font-size: 8px; right: 3px; bottom: 2px; }
+  .nobles { gap: 6px; }
+  .bank { gap: 6px; flex-wrap: wrap; justify-content: center; padding: 6px; }
+  .bank .label { display: none; }
+  .token { width: 42px; height: 42px; font-size: 15px; }
+  .supply .bank .token { width: 42px; height: 42px; }
+  .token.held { width: 32px; height: 32px; font-size: 13px; }
+  .player .token.held { width: 32px; height: 32px; }
+  .composer { position: sticky; bottom: 0; z-index: 20; height: auto; max-height: 45vh; box-shadow: 0 -4px 14px var(--shadow); }
+  .player { padding: 8px; gap: 6px; }
+  .log-panel { min-height: 0; }
+  .log { max-height: 50vh; }
+  .exports { flex-wrap: wrap; }
+  /* One column: the view sizes the table's height from its width. */
+  body.table-view .table-host { flex: none; min-height: 0; }
+  button, .button { min-height: 32px; }
+}
+/* On narrow faces the price gets the full left edge. Keep points and the
+   bonus together on the right, outside even a four-colour price stack. */
+@container (max-width: 65px) {
+  .card .head { flex-direction: column-reverse; align-items: flex-end; gap: 2px; }
+  .card .cost { top: 3px; }
+}

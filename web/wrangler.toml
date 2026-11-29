@@ -1,0 +1,10 @@
+# Static-assets-only Worker: `npx wrangler deploy` from web/ (pinned Wrangler).
+# No resources are provisioned here.
+name = "sml-web"
+compatibility_date = "2026-10-01"
+# The account has no Cloudflare zone: production is the free workers.dev hostname.
+workers_dev = true
+preview_urls = false
+
+[assets]
+directory = "dist"

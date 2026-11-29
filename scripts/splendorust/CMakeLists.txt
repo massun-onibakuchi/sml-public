@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(splendorust_match LANGUAGES C CXX)
+
+set(CPPSML_BUILD_TESTS OFF)
+add_subdirectory(../../cppsml cppsml EXCLUDE_FROM_ALL)
+add_executable(match player.cpp)
+target_include_directories(match PRIVATE "${RUST_TARGET}/cxxbridge" "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(match PRIVATE cppsml_actor cppsml_search splendor::play "${RUST_TARGET}/release/libsml_splendorust.a" ${CMAKE_DL_LIBS})
+if(APPLE)
+  target_link_libraries(match PRIVATE "-framework Security" "-framework CoreFoundation")
+endif()

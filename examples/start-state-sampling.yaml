@@ -1,0 +1,54 @@
+contract: sml-start-state-sampling-v1
+max_game_plies: 160
+start_source: {kind: initial_setup}
+sampling_root: 20260927
+trajectory_count: 20000
+# Mix baseline play with opponent-relative denial profiles for reachable archive states.
+# Set max_uniform_mix to zero when measuring each expert's own progress behavior.
+behaviors:
+  - policy:
+      contract: teacher-engine-builder-topk-minimax-v2
+      max_depth_plies: 3
+      root_top_k: 4
+      opponent_top_k: 4
+      self_continuation_top_k: 4
+      depth2_opponent_scale: 1.0
+      depth3_self_weight: 0.5
+      prior_probability_floor: 1.0e-12
+      output_temperature: 1.0
+    weight: 2
+  - policy: {contract: sml-point-rush-policy-v2, output_temperature: 1.0}
+    weight: 1
+  - policy:
+      contract: sml-opponent-denial-policy-v2
+      opponent_profile: engine-builder
+      output_temperature: 1.0
+    weight: 1
+  - policy:
+      contract: sml-opponent-denial-policy-v2
+      opponent_profile: reserve-anchor
+      output_temperature: 1.0
+    weight: 1
+  - policy:
+      contract: sml-opponent-denial-policy-v2
+      opponent_profile: point-rush
+      output_temperature: 1.0
+    weight: 1
+  - policy: {contract: sml-uniform-random-policy-v2}
+    weight: 1
+max_uniform_mix: 0.3
+min_rollout_plies: 1
+max_start_ply: 96
+# Leader-prestige phase x MAIN choice count; equal weights flatten the opening-heavy,
+# narrow-width occupancy of ordinary self-play.
+strata:
+  - {leader_prestige: [0, 4], candidate_count: [1, 31], weight: 1}
+  - {leader_prestige: [0, 4], candidate_count: [32, 99], weight: 1}
+  - {leader_prestige: [0, 4], candidate_count: [100, 65535], weight: 1}
+  - {leader_prestige: [5, 9], candidate_count: [1, 31], weight: 1}
+  - {leader_prestige: [5, 9], candidate_count: [32, 99], weight: 1}
+  - {leader_prestige: [5, 9], candidate_count: [100, 65535], weight: 1}
+  - {leader_prestige: [10, 14], candidate_count: [1, 31], weight: 1}
+  - {leader_prestige: [10, 14], candidate_count: [32, 99], weight: 1}
+  - {leader_prestige: [10, 14], candidate_count: [100, 65535], weight: 1}
+  - {leader_prestige: [15, 22], candidate_count: [1, 65535], weight: 1}

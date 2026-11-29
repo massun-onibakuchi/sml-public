@@ -1,0 +1,44 @@
+/* The color catalog page (colors.html); its colors are the palette's own tokens. */
+body.catalog-page { display: block; height: auto; overflow-y: auto; }
+.catalog { max-width: 1180px; margin: 0 auto; padding: 24px 20px 64px; }
+.catalog > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px 24px; margin-bottom: 8px; }
+.catalog > header h1 { font-size: 28px; letter-spacing: .02em; }
+.catalog > header p { color: var(--text-muted); margin: 0; max-width: 760px; line-height: 1.5; }
+.catalog a { color: var(--accent); }
+.catalog section { border-top: 1px solid var(--line); padding: 18px 0 8px; }
+.catalog h2 { font-size: 20px; margin-bottom: 4px; }
+.catalog .note { color: var(--text-muted); margin: 0 0 12px; max-width: 820px; line-height: 1.5; }
+
+.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.swatch { margin: 0; display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; background: var(--ink-1); border: 1px solid var(--line); }
+.swatch .chip { flex: none; width: 40px; height: 40px; border-radius: 8px; border: 1px solid var(--edge); box-shadow: inset 0 0 0 1px var(--line); }
+.swatch figcaption { display: flex; flex-direction: column; min-width: 0; font-size: 12px; line-height: 1.35; }
+.swatch code { color: var(--text); font-size: 12px; }
+.swatch .value { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.swatch .role { color: var(--text-muted); }
+
+.gem-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.gem { display: grid; grid-template-columns: 1fr 132px; gap: 10px 14px; padding: 12px; border-radius: 12px; background: var(--ink-1); border: 1px solid var(--line); }
+.gem aside { display: flex; flex-direction: column; gap: 8px; }
+.gem header { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
+.gem header h3 { margin: 0; font-size: 18px; text-transform: capitalize; }
+.gem header p { margin: 0; }
+.gem .badge { width: 60px; height: 60px; }
+.gem .tokens { display: flex; flex-direction: column; gap: 6px; }
+.gem .tokens .swatch { padding: 4px 6px; }
+.gem .tokens .chip { width: 28px; height: 28px; }
+.gem .face { width: 132px; height: auto; border-radius: 6px; box-shadow: 0 4px 14px var(--shadow); }
+
+.shelf-host { position: relative; height: 340px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); }
+.shelf-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* Action surfaces: the board's own menu and dock, set in place instead of over a card or the table. */
+.action-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; }
+.action { display: flex; flex-direction: column; gap: 12px; padding: 12px; border-radius: 12px; background: var(--ink-1); border: 1px solid var(--line); }
+.action h3 { margin: 0; font-size: 16px; }
+.action-stage { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; padding: 16px; border-radius: 10px; background: var(--felt); }
+.action-stage .menu { position: static; }
+.action-stage .menu .move.is-hover { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+.action-stage .table-dock { position: static; }
+.action .swatches { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+

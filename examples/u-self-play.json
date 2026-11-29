@@ -1,0 +1,143 @@
+{
+  "contract": "sml-self-play-loop-v10",
+  "generation_bound": 8,
+  "initial_incumbent": {
+    "checkpoint": {
+      "kind": "sml-pv-learner-checkpoint-v5",
+      "payload_sha256": "a568505f3f65490e7956f018faa83a99594f79c86d40515f3f727044f03dc26e"
+    },
+    "actor": {
+      "kind": "sml-eat-onnx-v5",
+      "payload_sha256": "78c1fe16c62d36d4884665b84264dba368485ab40303e4796d5a37176f06fe78"
+    }
+  },
+  "game": {
+    "game_contract": "sml-game-2p-blind-v1",
+    "catalog": {
+      "contract": "sml-standard-catalog-v1",
+      "payload_sha256": "9f3682c637b2d765494140620ca0bfb1ba44440460b054f7b96b9922efc5b078"
+    },
+    "candidate_contract": "sml-staged-action-v3"
+  },
+  "max_game_plies": 160,
+  "loop_seed": "202610140001",
+  "self_play": {
+    "start_source": {
+      "kind": "initial_setup"
+    },
+    "group_budget": 512,
+    "search": {
+      "contract": "sml-puct-v12",
+      "simulation_budget": 128,
+      "c_puct": 0.75,
+      "prior_temperature": 1.0,
+      "fpu_reduction": 0.0,
+      "root_noise": {
+        "alpha": 0.3,
+        "epsilon": 0.25
+      },
+      "move_selection": {
+        "temperature": 0.0,
+        "opening": {
+          "turns": 16,
+          "temperature": 1.0
+        }
+      },
+      "reuse_tree": true,
+      "cleanup": {
+        "minimum_visits": 128,
+        "additional_simulations": 0
+      },
+      "model_simulations": 128,
+      "proof": null
+    },
+    "playout_cap": null
+  },
+  "replay_window_generations": 3,
+  "supervised_anchor": null,
+  "challenger_training": {
+    "preparation": {
+      "feature_contract": "sml-eat-semantic-v5",
+      "policy_target_contract": "sml-candidate-policy-target-v1",
+      "value_target_contract": "sml-terminal-wdl-v1",
+      "split": {
+        "contract": "sml-group-split-v2",
+        "seed": "202610140003",
+        "train_weight": 1,
+        "validation_weight": 0,
+        "test_weight": 0
+      },
+      "sampling": null
+    },
+    "model": {
+      "config_sha256": "bb03bcbfd54753ff26e03a7dc1312865140f70612fbe9adf455e4d5f76c74238",
+      "contract": "sml-eat-policy-value-v6",
+      "resolved_config": {
+        "contract": "sml-eat-policy-value-v6",
+        "width": 128,
+        "state_layers": 3,
+        "attention_heads": 4,
+        "feed_forward_width": 512,
+        "dropout": 0.0
+      }
+    },
+    "objective": {
+      "value_loss_weight": 0.25,
+      "search_value_mix": {
+        "weight": 0.75
+      }
+    },
+    "optimization": {
+      "batch_size": 1024,
+      "adamw": {
+        "learning_rate": 0.0001,
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "eps": 1e-08,
+        "weight_decay": 0.0001
+      },
+      "schedule": null,
+      "precision": "float32",
+      "gradient_accumulation": 1,
+      "gradient_clipping": {
+        "max_norm": 1.0
+      },
+      "stopping": {
+        "max_epochs": 16,
+        "max_optimizer_steps": "512"
+      }
+    }
+  },
+  "arena": {
+    "mode": "monitor",
+    "start_source": {
+      "kind": "initial_setup"
+    },
+    "policy_search": {
+      "contract": "sml-puct-v12",
+      "simulation_budget": 128,
+      "c_puct": 0.75,
+      "prior_temperature": 1.0,
+      "fpu_reduction": 0.0,
+      "root_noise": null,
+      "move_selection": {
+        "temperature": 0.0,
+        "opening": null
+      },
+      "reuse_tree": false,
+      "cleanup": {
+        "minimum_visits": 128,
+        "additional_simulations": 0
+      },
+      "model_simulations": 128,
+      "proof": null
+    },
+    "pair_count": 200,
+    "gate": {
+      "contract": "sml-promotion-gate-v2",
+      "alpha": 0.01
+    }
+  }
+}

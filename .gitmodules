@@ -1,0 +1,3 @@
+[submodule "extern/splendor-game"]
+	path = extern/splendor-game
+	url = https://github.com/massun-onibakuchi/splendor-game.git

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Splendor Domain Knowledge"
+  short_description: "Splendor rules, catalog and proven bounds"
+  default_prompt: "Use $splendor-domain-knowledge to analyze a Splendor game, model evaluation, or domain-specific result."

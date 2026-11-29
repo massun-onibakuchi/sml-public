@@ -1,0 +1,63 @@
+# cppsml lint: run correctness-focused clang-tidy checks without formatting or style enforcement.
+name: cpp-lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpp-lint-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'automatic' }}
+  # PR diffs cover the entire change; a docs-only main push must not cancel
+  # the preceding code push whose checks still need to complete.
+  # Unique push groups also prevent replacement of pending main checks.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+      python: ${{ steps.scope.outputs.python }}
+      lint: ${{ steps.scope.outputs.lint }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test change routing
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Determine required checks
+        id: scope
+        run: python3 .github/scripts/ci_scope.py
+  clang-tidy:
+    needs: changes
+    # A failed router falls back to full validation.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.lint == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository and the game library
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install clang-tidy
+        run: sudo apt-get update && sudo apt-get install -y clang-tidy
+      - name: Configure compilation database
+        run: >-
+          cmake -S cppsml -B build/cppsml-lint
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Verify clang-tidy policy
+        run: clang-tidy --verify-config --config-file=cppsml/.clang-tidy
+      - name: Lint owned production sources
+        run: >-
+          find cppsml/src -type f -name '*.cpp' -print0
+          | xargs -0 -r -n 1 -P 2
+          clang-tidy --config-file=cppsml/.clang-tidy
+          -p build/cppsml-lint --quiet

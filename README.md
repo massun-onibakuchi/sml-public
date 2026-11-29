@@ -7,18 +7,17 @@ build under `web/`. The native engine and model inference run on the player's de
 
 ## Quick start
 
-Install the pinned [Google Colab CLI](https://github.com/googlecolab/google-colab-cli)
-for GPU-backed training and search (requires Python >= 3.12):
+Run the pinned [Google Colab CLI](https://github.com/googlecolab/google-colab-cli):
 
 ```bash
-uv run --locked --group colab colab version
+uv run --isolated --locked --only-group colab --python 3.12 colab version
 ```
 
-The official [Kaggle CLI](https://github.com/Kaggle/kaggle-cli) is pinned in a
-project dependency group (requires Python >= 3.11):
+Run the pinned [Kaggle CLI](https://github.com/Kaggle/kaggle-cli) without syncing or
+replacing the checkout's development environment:
 
 ```bash
-uv run --locked --group kaggle kaggle --version
+uv run --isolated --locked --only-group kaggle --python 3.12 kaggle --version
 ```
 
 ```bash
@@ -34,6 +33,14 @@ ctest --test-dir build/cppsml --output-on-failure
 
 `uv sync` builds with every core when `CMAKE_BUILD_PARALLEL_LEVEL` is unset; a bare
 `cmake --build -j` ignores it and lets make spawn without limit.
+
+To run the CI clang-tidy policy locally on a changed C++ source (on macOS, add
+`--extra-arg=-isysroot --extra-arg="$(xcrun --show-sdk-path)"`):
+
+```bash
+cmake -S cppsml -B build/cppsml-lint -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+uvx --from clang-tidy clang-tidy --config-file=cppsml/.clang-tidy -p build/cppsml-lint --quiet <file>
+```
 
 Native ONNX tools (`cppsml_proof_strength`, `cppsml_inference_benchmark`) load the
 ONNX Runtime library of the synced `onnxruntime` wheel:

@@ -1,0 +1,88 @@
+/* The board's color catalog: every color the 2D board, the 3D table and the catalog page
+   draw is one of these tokens. docs/specs/board-colors.md is the guideline; colors.html
+   renders it with measured contrast. Change a color here, never at a use site. */
+:root {
+  color-scheme: dark;
+
+  /* Room: the space around the table, darkest first. */
+  --ink-0: #0d1016;
+  --ink-1: #151a22;
+  --ink-2: #1f2631;
+  --ink-3: #2a3341;
+  --line: #313b4a;
+  --text: #e8ecf2;
+  --text-muted: #9ba6b6;
+  /* Depth: dark edges on any fill, the backdrop behind dialogs, drop shadows. */
+  --edge: rgb(0 0 0 / 0.4);
+  --scrim: rgb(0 0 0 / 0.65);
+  --shadow: rgb(0 0 0 / 0.55);
+
+  /* Brand: LAPIS ultramarine and pyrite. */
+  --lapis-900: #10204f;
+  --lapis-700: #2350c4;
+  --lapis-500: #3a6ff0;
+  --lapis-300: #8fb4ff;
+  --pyrite: #d8b25c;
+
+  /* Signals: what the player may do, has chosen, must watch, or did wrong. */
+  --accent: #6aa8ff;
+  --ok: #45d08f;
+  --caution: #f2b84b;
+  --danger: #ff6b6b;
+  /* Signal grounds: a signal's tinted background under --text. */
+  --ok-ground: #1b4a34;
+  --caution-ground: #5a4213;
+  --danger-ground: #4a1f24;
+  --info-ground: #1a3350;
+  --done-ground: #44295a;
+
+  /* Table: velvet under a warm key light and a cool lapis fill. */
+  --felt: #17202e;
+  --felt-lit: #26344c;
+  --felt-rim: #0a0d13;
+  --light-key: #fff0d8;
+  --light-fill: #9db8ff;
+
+  /* Paper: card faces, noble tiles and their ink; card backs are --lapis-900 and --pyrite. */
+  --parchment: #f1e8d5;
+  --parchment-shade: #d9ccb0;
+  --noble-face: #ead9b5;
+  --paper-ink: #1c1a17;
+
+  /* Gems, in the game's color order. Each has its chip color, a highlight and a shade for
+     depth, the ink that reads on the chip, and a light tint for card faces. */
+  --gem-white: #eef1f6;
+  --gem-white-hi: #ffffff;
+  --gem-white-lo: #aab4c3;
+  --gem-white-ink: #18202c;
+  --gem-white-tint: #f7f8fb;
+
+  --gem-blue: #2452c8;
+  --gem-blue-hi: #7ea4ff;
+  --gem-blue-lo: #142f78;
+  --gem-blue-ink: #ffffff;
+  --gem-blue-tint: #a9c0f2;
+
+  --gem-green: #2fb27a;
+  --gem-green-hi: #7fe3b4;
+  --gem-green-lo: #146a47;
+  --gem-green-ink: #04261a;
+  --gem-green-tint: #a6e3c6;
+
+  --gem-red: #c92c45;
+  --gem-red-hi: #ff7d90;
+  --gem-red-lo: #7a1426;
+  --gem-red-ink: #ffffff;
+  --gem-red-tint: #f0a9b4;
+
+  --gem-black: #26232b;
+  --gem-black-hi: #6d6578;
+  --gem-black-lo: #0e0c11;
+  --gem-black-ink: #ffffff;
+  --gem-black-tint: #a7a3ad;
+
+  --gem-gold: #e8b93e;
+  --gem-gold-hi: #ffe28c;
+  --gem-gold-lo: #94680f;
+  --gem-gold-ink: #2a1d00;
+}

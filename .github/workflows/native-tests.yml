@@ -1,0 +1,98 @@
+# Native CI: CMake/CTest plus the installed extension and complete Python suite.
+# macOS coverage lives on the darwin development host.
+name: native-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-tests-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'automatic' }}
+  # PR diffs cover the entire change; a docs-only main push must not cancel
+  # the preceding code push whose checks still need to complete.
+  # Unique push groups also prevent replacement of pending main checks.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+      python: ${{ steps.scope.outputs.python }}
+      lint: ${{ steps.scope.outputs.lint }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test change routing
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: Determine required checks
+        id: scope
+        run: python3 .github/scripts/ci_scope.py
+      - name: Check capability dependencies
+        if: steps.scope.outputs.python == 'true'
+        run: python3 .agents/hooks/dependency_lint.py check
+  cmake-ctest:
+    needs: changes
+    # A failed router falls back to full validation.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository and the game library
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: native-tests-cmake-ubuntu
+      - name: Configure CMake
+        run: cmake -S cppsml -B build/cppsml -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build CMake targets
+        # Capped at 2 jobs: unbounded --parallel exhausted runner memory on the heavy
+        # C++20 test TUs and the OOM killer took down the runner agent (exit 143).
+        run: cmake --build build/cppsml --parallel 2
+      - name: Run CTest
+        run: ctest --test-dir build/cppsml --output-on-failure
+
+  installed-extension:
+    needs: changes
+    # A failed router falls back to full validation.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository and the game library
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: native-tests-ext-ubuntu
+      - name: Install native and experiment test dependencies
+        env:
+          CC: ccache cc
+          CXX: ccache c++
+        run: >-
+          uv sync --locked --group dev --group native
+          --extra export --extra onnxruntime
+      - name: Lint Python
+        run: uv run --no-sync ruff check .
+      - name: Verify native extension import
+        run: uv run --no-sync python -c "import splendor_ai.bindings._cppsml"
+      - name: Run complete Python suite
+        run: uv run --no-sync python -m pytest tests .agents/hooks/tests

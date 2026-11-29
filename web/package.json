@@ -1,0 +1,28 @@
+{
+  "name": "sml-web",
+  "private": true,
+  "type": "module",
+  "description": "On-device browser Splendor with a native WebAssembly match host, NNUE integer actors and EAT ONNX actors.",
+  "scripts": {
+    "build:engine": "sh scripts/build-engine.sh",
+    "build": "npm run build:engine && node scripts/build.mjs",
+    "serve": "node scripts/serve.mjs",
+    "typecheck": "tsc --noEmit",
+    "e2e:prepare": "uv run python scripts/stage_models.py && npm run build",
+    "test:e2e": "playwright test",
+    "bench": "node scripts/bench-browser.mjs"
+  },
+  "dependencies": {
+    "onnxruntime-web": "1.30.0",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.64.0",
+    "@types/node": "24.19.2",
+    "@types/three": "0.187.0",
+    "esbuild": "0.28.2",
+    "three-live": "1.4.0",
+    "typescript": "7.0.2",
+    "wrangler": "4.151.0"
+  }
+}

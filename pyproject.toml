@@ -1,0 +1,162 @@
+# repo toolchain: Python package metadata and uv dependency groups.
+# uv.lock is generated from this file and should not be edited manually.
+[build-system]
+requires = ["setuptools>=68", "wheel", "Cython>=3.0", "cmake>=3.20", "numpy>=2.0", "splendor-game==0.1.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splendor-ai"
+version = "0.1.0"
+description = "C++/Python AlphaZero-inspired Splendor AI skeleton"
+requires-python = ">=3.10"
+dependencies = [
+  "splendor-game==0.1.0",
+  "numpy>=1.23",
+  "PyYAML>=6.0",
+  "rfc8785>=0.1.4",
+]
+
+[project.scripts]
+sml = "splendor_ai.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+train = [
+  "scipy>=1.11",
+  "pyarrow>=15",
+  "torch>=2.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "torch>=2.4; sys_platform != 'linux' or platform_machine != 'x86_64'",
+  "lightning>=2.6.5",
+  "tensorboard>=2.21.0",
+]
+export = ["splendor-ai[train]", "onnx>=1.16", "onnxscript>=0.5"]
+onnxruntime = ["onnxruntime>=1.22"]
+onnxruntime-gpu = ["onnxruntime-gpu>=1.22"]
+tune = ["optuna>=4.5,<6", "scipy>=1.11", "pyarrow>=15"]
+# Production TensorRT qualification is Linux/CUDA 12 FP32 with ORT's Python >=3.11 floor.
+tensorrt = [
+  "onnxruntime-gpu==1.26.0; python_version >= '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "tensorrt-cu12==10.9.0.34; python_version >= '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "tensorrt-cu12-libs; python_version >= '3.11' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+# CUDA 12 PyTorch for older-driver GPU hosts such as Kaggle T4 (Linux x86_64 only).
+# PyPI torch 2.12 Linux wheels target CUDA 13 (driver >= 580); the cu126 build needs a
+# CUDA 12 driver (>= 525.60.13) and still ships sm_75. Bump the pin with the cu126 index.
+cuda12 = ["torch==2.12.0; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[dependency-groups]
+dev = [
+    "splendor-ai[train]",
+    "cbor2==6.1.3",
+    "PyYAML>=6.0",
+    "pytest>=7.0",
+    "ruff==0.16.4",
+    "google-cloud-storage>=3.3",
+]
+# Operator tooling for GPU-backed training and search on Colab. Marked for
+# Python >= 3.12 because google-colab-cli declares that floor while this
+# project still supports 3.10/3.11; without the marker uv cannot resolve.
+colab = [
+    "google-colab-cli==0.8.0; python_version >= '3.12'",
+    "google-cloud-storage>=3.3",
+]
+# Kaggle CLI is operator tooling, not a training/runtime dependency.
+# Its Python >= 3.11 floor must not raise the core package's 3.10 floor.
+kaggle = [
+    "kaggle==2.2.4; python_version >= '3.11'",
+]
+native = [
+    "pyarrow>=15",
+    "numpy",
+    "cython>=3.0",
+    "cmake>=3.20",
+    "setuptools>=68",
+    "wheel",
+]
+# Browser E2E of the `ui/` board; Chromium comes from `playwright install chromium`.
+ui = [
+    "playwright>=1.48",
+]
+
+[tool.uv]
+# CPU and GPU ORT distributions own the same Python module and cannot coexist.
+# CUDA 12 PyTorch supports either inference distribution, including TensorRT.
+conflicts = [
+  [{ extra = "onnxruntime" }, { extra = "onnxruntime-gpu" }],
+  [{ extra = "onnxruntime" }, { extra = "tensorrt" }],
+]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "cppsml/CMakeLists.txt" },
+    { file = "cppsml/src/**/*.cpp" },
+    { file = "cppsml/src/**/*.hpp" },
+    { file = "cppsml/include/**/*.hpp" },
+    { file = "cppsml/third_party/**/*.h" },
+    { file = "cppsml/third_party/**/*.hpp" },
+    { file = "cppsml/third_party/**/*.c" },
+    { file = "splendor_ai/bindings/_cppsml.pyx" },
+    { file = "splendor_ai/bindings/*.pxi" },
+    # The extension compiles against the game's headers and Cython declarations.
+    { file = "extern/splendor-game/include/**/*.hpp" },
+    { file = "extern/splendor-game/python/splendor_game/*.pxd" },
+]
+# Published 10.9.0.34 metadata: its sdist refuses metadata builds on macOS.
+# https://pypi.org/pypi/tensorrt-cu12/10.9.0.34/json
+dependency-metadata = [
+  { name = "tensorrt-cu12", version = "10.9.0.34", requires-python = ">=3.6", requires-dist = ["tensorrt-cu12-libs==10.9.0.34", "tensorrt-cu12-bindings==10.9.0.34", "numpy; extra == 'numpy'"] },
+  { name = "tensorrt-cu12-libs", version = "10.9.0.34", requires-dist = ["nvidia-cuda-runtime-cu12"] },
+]
+
+# Every seed this repository published derives under its own tag (cppsml/common/contracts.hpp).
+[tool.uv.extra-build-variables]
+splendor-game = { SPLENDOR_GAME_SEED_NAMESPACE = "sml-native-seed-derivation-v1" }
+
+[tool.uv.sources]
+# Not editable: an editable install imports the extension built in place in the submodule's
+# source tree, which its own environment overwrites under the default seed namespace.
+splendor-game = { path = "extern/splendor-game" }
+tensorrt-cu12-libs = { index = "nvidia" }
+# Only the `cuda12` extra on Linux x86_64 reads this index; every other install
+# keeps PyPI torch. `explicit` stops other packages resolving from it.
+# The platform-split torch requirement in [project] keeps this deterministic.
+torch = [
+  { index = "pytorch-cu126", extra = "cuda12", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
+
+[tool.pytest.ini_options]
+# Repo root on sys.path: tests import the flat-layout splendor_ai package
+# without installing the project. The checkout package
+# is complete because setup.py builds _cppsml in-place, so shadowing an installed
+# copy is intended. `.agents/hooks` carries the hook adapters their tests import.
+pythonpath = [".", ".agents/hooks"]
+# Components and operator tooling keep tests beside owners; `tests/` is the product suite.
+testpaths = [
+  "tests",
+  "ui/tests",
+  "scripts/colab/tests",
+  "scripts/kaggle/tests",
+  "scripts/tests",
+  ".agents/hooks/tests",
+]
+
+[tool.ruff]
+extend-exclude = ["artifacts", "scripts/colab"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "RUF100"]
+ignore = ["TRY004"]
+
+[tool.ruff.lint.per-file-ignores]
+"splendor_ai/preparation/split.py" = ["RUF100"]
+"tests/test_onnx_export.py" = ["RUF100"]

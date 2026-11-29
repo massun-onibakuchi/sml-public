@@ -1,0 +1,36 @@
+{
+  "game_contract": "sml-game-2p-blind-v1",
+  "candidate_contract": "sml-staged-action-v3",
+  "max_game_plies": 160,
+  "search": {
+    "contract": "sml-puct-v12",
+    "simulation_budget": 128,
+    "model_simulations": 128,
+    "proof": {"horizon_turns": 4, "root_node_budget": 100000, "entry_node_budget": 0},
+    "c_puct": 0.75,
+    "prior_temperature": 1.0,
+    "fpu_reduction": 0.0,
+    "root_noise": null,
+    "move_selection": {"temperature": 0.0, "opening": null},
+    "reuse_tree": true,
+    "cleanup": {"minimum_visits": 128, "additional_simulations": 0}
+  },
+  "leaf_batch": 1,
+  "models": [
+    {
+      "label": "AI (RKL-u1@256)",
+      "path": "actors/rkl-u1-256",
+      "payload_sha256": "ed63119cfcd7051c8e2e2e22d5dcff335de6fceb26ba6dcbddcdda16627b2ae1"
+    },
+    {
+      "label": "Tonkotsu",
+      "path": "actors/nnue-30m",
+      "payload_sha256": "c29726b96c84791293dec157a909395cba9b4e5ed012be2e85f36e52c1a4edab"
+    },
+    {
+      "label": "Lapis",
+      "path": "actors/hybrid-128x3",
+      "payload_sha256": "b7da9356a352d41687ce3af97bfd0bfd60687bc832e2831213bafd85ca11881b"
+    }
+  ]
+}

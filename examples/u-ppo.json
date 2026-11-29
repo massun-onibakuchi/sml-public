@@ -1,0 +1,69 @@
+{
+  "contract": "sml-ppo-run-v8",
+  "initialization": {
+    "kind": "checkpoint",
+    "checkpoint": {
+      "kind": "sml-eat-checkpoint-v5",
+      "payload_sha256": "76d8a9f1206e0436cbf15e33025d05b1fea2f0b4aca77bbc148019328acb2225"
+    }
+  },
+  "game": {
+    "game_contract": "sml-game-2p-blind-v1",
+    "catalog": {
+      "contract": "sml-standard-catalog-v1",
+      "payload_sha256": "9f3682c637b2d765494140620ca0bfb1ba44440460b054f7b96b9922efc5b078"
+    },
+    "candidate_contract": "sml-staged-action-v3"
+  },
+  "max_game_plies": 160,
+  "run_seed": 2026110310,
+  "iteration_bound": 512,
+  "rollout": {
+    "pairs": 2048,
+    "history": {"share": 0.2, "size": 8, "snapshot_every": 4},
+    "cap_halt_share": 0.01
+  },
+  "advantage": {"lambda": {"opening": 0.95, "end": 0.95}, "normalize": true},
+  "critic": {"lambda": {"opening": 1.0, "end": 1.0}, "loss_weight": 0.25},
+  "policy": {
+    "law": "leaf",
+    "clip": 0.2,
+    "regularizer": {"kind": "entropy", "coefficient": 0.02},
+    "reference_kl": {"alpha": 0.1, "refresh_every": 32}
+  },
+  "update": {
+    "value_warmup_iterations": 0,
+    "value_warmup_epochs": 1,
+    "epochs": 2,
+    "minibatch": 2048,
+    "target_kl": 0.015,
+    "gradient_clip": 0.5,
+    "adamw": {"learning_rate": 1e-05, "betas": [0.9, 0.999], "eps": 1e-08, "weight_decay": 0.0},
+    "average": null
+  },
+  "parity_max_abs_gap": 0.0005,
+  "probe": {
+    "every": 64,
+    "opponent": {
+      "kind": "sml-eat-onnx-v5",
+      "payload_sha256": "8f1e05ad3e5d22755dd65384cc5d709a748dc23b035b172fd4f96927f69d4d53"
+    },
+    "greedy_pairs": 512,
+    "searched": {
+      "pairs": 512,
+      "search": {
+        "contract": "sml-puct-v12",
+        "simulation_budget": 128,
+        "c_puct": 0.75,
+        "prior_temperature": 1.0,
+        "fpu_reduction": 0.0,
+        "root_noise": null,
+        "move_selection": {"temperature": 0.0, "opening": null},
+        "reuse_tree": false,
+        "cleanup": {"minimum_visits": 128, "additional_simulations": 0},
+        "model_simulations": 128,
+        "proof": null
+      }
+    }
+  }
+}

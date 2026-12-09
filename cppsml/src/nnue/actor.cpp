@@ -29,8 +29,7 @@ std::vector<SearchEvaluation> NnueActorEvaluator::evaluate(const std::span<const
                 out[index].utility[seat] = (seats * shares[seat] - 1.0F) / (seats - 1.0F);
             }
         }
-        // A utility-only input defers its logits: they cost several times the utilities,
-        // and search never reads the priors of most decisions it expands.
+        // Logits cost several times the utilities and most expanded priors are never read.
         if (input.need != EvaluationNeed::Utility) {
             policy_.logits(view, input.choices, frames.frames[0], out[index].policy_logits);
         }

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Pinned CLI works outside the checkout and before submodule initialization. api.kaggle.com returns
+# an empty 404 for OpenSSL 3.5+ hybrid key exchange, misreported as “Authentication required”
+# despite a valid token. Offer classic groups only.
+here=$(cd "$(dirname "$0")" && pwd)
+export OPENSSL_CONF="$here/openssl.cnf"
+if [ "$1" = kernels ] && [ "$2" = cancel ]; then
+  shift 2
+  set -- python "$here/cancel.py" "$@"
+else
+  set -- kaggle "$@"
+fi
+exec uv run --isolated --frozen --project "$here/../.." --only-group kaggle --python 3.12 "$@"

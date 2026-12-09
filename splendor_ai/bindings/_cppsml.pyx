@@ -1,7 +1,11 @@
 # distutils: language = c++
 """One native module; capability includes share typed Cython helpers, not Python adapters."""
 
+import json as _json
+import os as _os
+from collections.abc import Mapping as _Mapping
 
+import numpy as np
 cimport cython
 cimport numpy as cnp
 from libc.stddef cimport size_t
@@ -15,40 +19,59 @@ from splendor_game.engine cimport ValidationResult
 cnp.import_array()
 
 
+cdef extern from "<string_view>" namespace "std":
+    cppclass string_view:
+        const char* data() noexcept
+        size_t size() noexcept
+
+
+cdef inline str _ascii(string_view view):
+    return view.data()[:view.size()].decode("ascii")
+
+
 cdef extern from "cppsml/common/contracts.hpp" namespace "cppsml":
     const uint16_t kTargetPrestige
+    const string_view kGameContract
+    const string_view kCatalogContract
+    const string_view kCatalogPayloadSha256
+    const string_view kEatFeatureContract
+    const string_view kStagedActionContract
+    const string_view kEatModelContract
+    const string_view kEatOnnxInterfaceContract
+    const string_view kSeedContract
+    const string_view kPuctContract
+    const string_view kGumbelContract
+    const string_view kRawPolicyContract
+    const string_view kSearchPolicyContract
+    const string_view kRandomPolicyContract
+    const string_view kTeacherPolicyContract
+    const string_view kPointRushPolicyContract
+    const string_view kReserveAnchorPolicyContract
+    const string_view kOpponentDenialPolicyContract
 
 
 cdef extern from "cppsml/common/game.hpp" namespace "cppsml":
     const uint8_t kPlayerCount
 
 
-cdef extern from "cppsml/bindings/core.hpp" namespace "cppsml::bindings":
-    uint64_t derive_seed(
-        uint64_t root,
-        const string& domain,
-        const vector[uint64_t]& coordinates,
-    ) except +
-    string native_game_contract "cppsml::bindings::game_contract" () except +
-    string native_catalog_contract "cppsml::bindings::catalog_contract" () except +
-    string native_eat_feature_contract "cppsml::bindings::eat_feature_contract" () except +
-    string native_staged_action_contract "cppsml::bindings::staged_action_contract" () except +
-    string native_eat_model_contract "cppsml::bindings::eat_model_contract" () except +
-    string native_eat_onnx_interface_contract "cppsml::bindings::eat_onnx_interface_contract" () except +
-    string native_seed_contract "cppsml::bindings::seed_contract" () except +
-    string native_puct_contract "cppsml::bindings::puct_contract" () except +
-    string native_gumbel_contract "cppsml::bindings::gumbel_contract" () except +
-    string native_raw_policy_contract "cppsml::bindings::raw_policy_contract" () except +
-    string native_search_policy_contract "cppsml::bindings::search_policy_contract" () except +
-    string native_random_policy_contract "cppsml::bindings::random_policy_contract" () except +
-    string native_teacher_policy_contract "cppsml::bindings::teacher_policy_contract" () except +
-    string native_point_rush_policy_contract "cppsml::bindings::point_rush_policy_contract" () except +
-    string native_reserve_anchor_policy_contract "cppsml::bindings::reserve_anchor_policy_contract" () except +
-    string native_opponent_denial_policy_contract "cppsml::bindings::opponent_denial_policy_contract" () except +
-    string native_catalog_sha256 "cppsml::bindings::catalog_sha256" () except +
+cdef extern from *:
+    """
+    #include "splendor/seed.hpp"
+    static std::uint64_t sml_derive64(
+        std::uint64_t root, const char* domain, std::size_t domain_len,
+        const std::uint64_t* coordinates, std::size_t count) {
+        return splendor::derive64(
+            root,
+            std::string_view(domain, domain_len),
+            std::span<const std::uint64_t>(coordinates, count));
+    }
+    """
+    uint64_t sml_derive64(
+        uint64_t, const char*, size_t, const uint64_t*, size_t,
+    ) except + nogil
 
 
-cdef extern from "cppsml/episode/start.hpp" namespace "cppsml":
+cdef extern from "cppsml/common/start.hpp" namespace "cppsml":
     void write_start_coordinates(
         uint64_t root,
         const string& domain,
@@ -59,35 +82,31 @@ cdef extern from "cppsml/episode/start.hpp" namespace "cppsml":
     ) except + nogil
 
 
-GAME_CONTRACT = native_game_contract().decode("ascii")
-CATALOG_CONTRACT = native_catalog_contract().decode("ascii")
-EAT_FEATURE_CONTRACT = native_eat_feature_contract().decode("ascii")
-STAGED_ACTION_CONTRACT = native_staged_action_contract().decode("ascii")
-EAT_MODEL_CONTRACT = native_eat_model_contract().decode("ascii")
-EAT_ONNX_INTERFACE_CONTRACT = native_eat_onnx_interface_contract().decode("ascii")
-SEED_CONTRACT = native_seed_contract().decode("ascii")
-PUCT_CONTRACT = native_puct_contract().decode("ascii")
-GUMBEL_CONTRACT = native_gumbel_contract().decode("ascii")
+GAME_CONTRACT = _ascii(kGameContract)
+CATALOG_CONTRACT = _ascii(kCatalogContract)
+EAT_FEATURE_CONTRACT = _ascii(kEatFeatureContract)
+STAGED_ACTION_CONTRACT = _ascii(kStagedActionContract)
+EAT_MODEL_CONTRACT = _ascii(kEatModelContract)
+EAT_ONNX_INTERFACE_CONTRACT = _ascii(kEatOnnxInterfaceContract)
+SEED_CONTRACT = _ascii(kSeedContract)
+PUCT_CONTRACT = _ascii(kPuctContract)
+GUMBEL_CONTRACT = _ascii(kGumbelContract)
 TARGET_PRESTIGE = kTargetPrestige
-# The seats of every native game: an arena matchup seats one entrant per seat.
+# Seats per game; one arena entrant each.
 PLAYER_COUNT = kPlayerCount
-CATALOG_SHA256 = native_catalog_sha256().decode("ascii")
-RAW_POLICY_CONTRACT = native_raw_policy_contract().decode("ascii")
-SEARCH_POLICY_CONTRACT = native_search_policy_contract().decode("ascii")
-RANDOM_POLICY_CONTRACT = native_random_policy_contract().decode("ascii")
-TEACHER_POLICY_CONTRACT = native_teacher_policy_contract().decode("ascii")
-POINT_RUSH_POLICY_CONTRACT = native_point_rush_policy_contract().decode("ascii")
-RESERVE_ANCHOR_POLICY_CONTRACT = native_reserve_anchor_policy_contract().decode("ascii")
-OPPONENT_DENIAL_POLICY_CONTRACT = native_opponent_denial_policy_contract().decode("ascii")
+CATALOG_SHA256 = _ascii(kCatalogPayloadSha256)
+RAW_POLICY_CONTRACT = _ascii(kRawPolicyContract)
+SEARCH_POLICY_CONTRACT = _ascii(kSearchPolicyContract)
+RANDOM_POLICY_CONTRACT = _ascii(kRandomPolicyContract)
+TEACHER_POLICY_CONTRACT = _ascii(kTeacherPolicyContract)
+POINT_RUSH_POLICY_CONTRACT = _ascii(kPointRushPolicyContract)
+RESERVE_ANCHOR_POLICY_CONTRACT = _ascii(kReserveAnchorPolicyContract)
+OPPONENT_DENIAL_POLICY_CONTRACT = _ascii(kOpponentDenialPolicyContract)
 
 
 cdef void _require_valid(ValidationResult result) except *:
     if not result.valid:
         raise ValueError(result.message.decode("utf-8"))
-
-
-import json as _json
-from collections.abc import Mapping as _Mapping
 
 
 def _json_value(value):
@@ -97,9 +116,7 @@ def _json_value(value):
 
 
 cdef string _json_text(object value) except *:
-    """`value` as the JSON text native parsers read: configurations cross the boundary in
-    their resolved JSON form, never field by field. Any mapping is an object; a value JSON
-    cannot hold is a contract violation (`ValueError`), as a native parse error is."""
+    """Configurations cross as resolved JSON text; non-JSON values raise `ValueError`."""
     try:
         text = _json.dumps(value, allow_nan=False, separators=(",", ":"), default=_json_value)
     except (TypeError, ValueError) as error:
@@ -116,8 +133,7 @@ cdef _names(const vector[string]& names):
 
 
 cdef object _row_array(const void* data, size_t count, object dtype, tuple shape=None):
-    """A writable NumPy copy of one native vector; never a Python scalar sequence."""
-    import numpy as np
+    """A writable NumPy copy."""
     cdef cnp.ndarray array = np.empty((count,) if shape is None else shape, dtype=dtype)
     if <size_t>cnp.PyArray_SIZE(array) != count:
         raise ValueError("native feature vector does not match its row shape")
@@ -131,22 +147,31 @@ cdef inline void* _data(cnp.ndarray array) noexcept:
 
 
 def derive64(root, str domain, coordinates=()):
-    cdef vector[uint64_t] native_coordinates
+    cdef uint64_t stack_coords[8]
+    cdef vector[uint64_t] heap_coords
     cdef object coordinate
     cdef bytes domain_bytes = domain.encode("utf-8")
-    cdef string native_domain = domain_bytes
+    cdef const char* domain_ptr = domain_bytes
+    cdef size_t domain_len = len(domain_bytes)
+    cdef size_t count = 0
     if not 0 <= root <= 0xffffffffffffffff:
         raise ValueError("root must be a uint64")
     for coordinate in coordinates:
         if not 0 <= coordinate <= 0xffffffffffffffff:
             raise ValueError("coordinates must contain uint64 values")
-        native_coordinates.push_back(<uint64_t>coordinate)
-    return derive_seed(<uint64_t>root, native_domain, native_coordinates)
+        if count < 8:
+            stack_coords[count] = <uint64_t>coordinate
+        else:
+            if count == 8:
+                heap_coords.assign(stack_coords, stack_coords + 8)
+            heap_coords.push_back(<uint64_t>coordinate)
+        count += 1
+    cdef const uint64_t* coord_ptr = &stack_coords[0] if count <= 8 else heap_coords.data()
+    return sml_derive64(<uint64_t>root, domain_ptr, domain_len, coord_ptr, count)
 
 
 def _start_coordinates(root, str domain, uint64_t begin, count, state_count=None):
-    """Ordered initial-setup or supplied-state addresses as an owned uint64 array."""
-    import numpy as np
+    """Ordered start addresses as an owned uint64 array."""
     cdef string native_domain = domain.encode("utf-8")
     cdef optional[uint64_t] population
     if not 0 <= root <= 0xffffffffffffffff:
@@ -175,6 +200,7 @@ include "search.pxi"
 include "clock.pxi"
 include "policy.pxi"
 include "states.pxi"
+include "trajectory_targets.pxi"
 include "episodes.pxi"
 include "arena.pxi"
 include "training.pxi"

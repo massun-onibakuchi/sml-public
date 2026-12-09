@@ -1,4 +1,4 @@
-"""Masked policy math, the joint policy and terminal-WDL objective, and its metrics."""
+"""Masked policy math and the joint policy/WDL objective with its metrics."""
 
 from __future__ import annotations
 
@@ -8,13 +8,7 @@ from torch.nn import functional as F
 
 
 def expand_policy_targets(batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Place packed policy targets on the padded candidate grid the losses use.
-
-    Candidates themselves stay packed: the models score packed rows and return
-    padded `[batch, width]` logits, so this is the only expansion the training
-    path needs.  `candidate_pad_index` comes from the loader, keeping the hot
-    path free of the `nonzero` a boolean-mask scatter would run.
-    """
+    """`candidate_pad_index` from the loader avoids a `nonzero`."""
     pad_index = batch["candidate_pad_index"]
     batch_size, width = batch["action_masks"].shape
     packed_targets = batch["policy_targets"]
@@ -28,8 +22,7 @@ def expand_policy_targets(batch: dict[str, torch.Tensor]) -> dict[str, torch.Ten
             "packed batch violates the packing contract: "
             "candidate_action_tokens and candidate_pad_index must have equal row counts"
         )
-    # Indexed assignment, not `index_copy_`: the latter costs 0.58 ms against
-    # 0.01 ms here on Metal for the same shapes, and targets need no gradient.
+    # Not `index_copy_`: 0.58 vs 0.01 ms on Metal.
     padded = packed_targets.new_zeros((batch_size * width,))
     padded[pad_index] = packed_targets
     batch["policy_targets"] = padded.view(batch_size, width)
@@ -37,13 +30,10 @@ def expand_policy_targets(batch: dict[str, torch.Tensor]) -> dict[str, torch.Ten
 
 
 def masked_log_softmax(policy_logits: Tensor, action_masks: Tensor) -> Tensor:
-    """The legal log-policy: `-inf` on masked candidates, in the logits' precision."""
     return F.log_softmax(policy_logits.masked_fill(~action_masks, float("-inf")), dim=-1)
 
 
 def masked_entropy(logp: Tensor, action_masks: Tensor) -> Tensor:
-    """Per row, the entropy in nats of a `masked_log_softmax` policy over its legal
-    candidates."""
     probs = logp.exp().masked_fill(~action_masks, 0.0)
     return -(probs * logp.masked_fill(~action_masks, 0.0)).sum(-1)
 
@@ -51,8 +41,7 @@ def masked_entropy(logp: Tensor, action_masks: Tensor) -> Tensor:
 def policy_cross_entropy_rows(
     policy_logits: Tensor, masked_targets: Tensor, action_masks: Tensor
 ) -> Tensor:
-    """Per-row masked policy cross entropy. `-1e9`, not `-inf`: the row value must stay
-    finite where every candidate is masked."""
+    """`-1e9`, not `-inf`: stays finite where every candidate is masked."""
     finite_logits = torch.where(action_masks, policy_logits.float(), -1e9)
     return -(masked_targets * F.log_softmax(finite_logits, dim=-1)).sum(dim=-1)
 
@@ -82,8 +71,7 @@ def joint_loss(
     targets = torch.where(action_masks, policy_targets.float(), 0.0)
     policy_rows = policy_cross_entropy_rows(policy_logits, targets, action_masks)
     if wdl_target.ndim == 2:
-        # An evidence source has already constructed the whole target distribution
-        # (e.g. an ensemble teacher); never apply a second search mix.
+        # A complete teacher distribution: no search mix.
         if search_value_mix_weight is not None:
             raise ValueError("a WDL distribution cannot also request searched-value mixing")
         value_rows = -(wdl_target.float() * F.log_softmax(wdl_logits.float(), -1)).sum(-1)
@@ -127,9 +115,7 @@ def policy_metrics(
     *,
     policy_cross_entropy: Tensor | None = None,
 ) -> dict[str, Tensor]:
-    """Un-reduced per-decision-row policy metrics of padded `[rows, width]` logits and
-    targets, whichever family scored them. `policy_cross_entropy` accepts the identical
-    rows the objective already computed."""
+    """Un-reduced rows; may reuse the objective's cross-entropy rows."""
     masked_logits = torch.where(action_masks, policy_logits.float(), -torch.inf)
     targets = torch.where(action_masks, policy_targets.float(), 0.0)
     masked_targets = torch.where(action_masks, targets, -torch.inf)
@@ -142,7 +128,7 @@ def policy_metrics(
     return {
         "policy_target_entropy": policy_target_entropy,
         "policy_cross_entropy": policy_cross_entropy,
-        # A uniform policy's cross entropy, log K: the bar a learned prior must beat.
+        # log K: the bar a learned prior must beat.
         "policy_uniform_cross_entropy": torch.log(action_masks.sum(dim=-1).float()),
         "policy_kl": policy_cross_entropy - policy_target_entropy,
         "policy_accuracy": (predicted == target_best).float(),
@@ -161,15 +147,7 @@ def evaluation_metrics(
     policy_cross_entropy: Tensor | None = None,
     wdl_logloss: Tensor | None = None,
 ) -> dict[str, Tensor]:
-    """Un-reduced per-decision-row evaluation metrics of a WDL head.
-
-    Rows, not aggregates: the learner reduces per split and per source, and the
-    offline checkpoint row dump writes them out one row at a time. Reducing here
-    would destroy the row identity the group-level analysis depends on.
-
-    ``policy_cross_entropy``/``wdl_logloss`` accept the identical rows an unmixed
-    ``joint_loss`` already computed for the same batch.
-    """
+    """Un-reduced rows, keeping row identity."""
     policy = policy_metrics(
         policy_logits, policy_targets, action_masks, selected_action_index,
         policy_cross_entropy=policy_cross_entropy,

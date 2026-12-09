@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Reject references to individual friction records in changed files."""
-
 from __future__ import annotations
 
 import re
@@ -9,7 +7,7 @@ from pathlib import Path
 
 from research_report_link_lint import _added_lines, _base_ref, _changed, _git
 
-# Construct the directory name separately so this checker does not match itself.
+# Split the path to avoid self-matching.
 FRICTION_DIR = ".agents/" + "friction-log/"
 REFERENCE = re.compile(re.escape(FRICTION_DIR) + r"[^/\s`'\"<>]+/friction\.md\b")
 

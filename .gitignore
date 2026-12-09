@@ -70,9 +70,11 @@ artifacts/**
 !artifacts/**/*.md
 !artifacts/experiments/**/scripts/**/*.py
 !artifacts/experiments/**/scripts/**/*.sh
+!artifacts/experiments/**/scripts/**/*.jq
 !artifacts/experiments/**/scripts/**/*.mjs
 !artifacts/experiments/**/scripts/**/*.cpp
 !artifacts/experiments/**/scripts/**/*.hpp
+!artifacts/experiments/**/scripts/**/*.rs
 !artifacts/experiments/**/scripts/**/*.pyx
 !artifacts/experiments/**/scripts/**/CMakeLists.txt
 !artifacts/experiments/**/scripts/**/*.patch

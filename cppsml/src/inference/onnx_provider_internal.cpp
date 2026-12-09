@@ -96,10 +96,8 @@ bool is_sha256_hex(const std::string_view text) {
     });
 }
 
-// Full content digest of a runtime binary, memoized under its inode metadata. Any
-// replacement or rewrite changes the inode, size, mtime or (user-unsettable) ctime, so a
-// memo can only answer for the exact bytes it hashed. Hashing ~700 MB of TensorRT
-// otherwise costs seconds in every process.
+// Digest memoized under inode/size/mtime/ctime; avoids rehashing ~700 MB of TensorRT per
+// process.
 std::string hash_stack_file(const std::filesystem::path& path) {
     const std::filesystem::path canonical = std::filesystem::canonical(path);
     const std::string signature = file_signature(canonical);
@@ -110,8 +108,7 @@ std::string hash_stack_file(const std::filesystem::path& path) {
         if (std::getline(input, digest) && is_sha256_hex(digest)) return digest;
     }
     const std::string digest = hash_file(canonical);
-    if (file_signature(canonical) != signature) return digest;  // changed while hashing
-    // A memo is never required for correctness: failing to store one only costs a rehash.
+    if (file_signature(canonical) != signature) return digest;
     std::error_code error;
     std::filesystem::create_directories(memo.parent_path(), error);
     std::string temporary = memo.string() + ".XXXXXX";
@@ -129,7 +126,7 @@ std::string hash_stack_file(const std::filesystem::path& path) {
 std::string stack_identity(
     const std::string& runtime_library_path,
     const std::string& runtime_version) {
-    // The ORT core and its EP plugin can be replaced independently under the same version.
+    // Core and plugin may change independently.
     const std::filesystem::path plugin =
         std::filesystem::path(runtime_library_path).parent_path()
         / "libonnxruntime_providers_tensorrt.so";
@@ -169,8 +166,8 @@ std::string stack_identity(
         + hash_stack_file(tensorrt_info.dli_fname)
         + ";driver=" + driver.data()
         + ";gpu=" + [&uuid] {
-              // The v4 cache key spells each UUID `char` as `%02x` of its `unsigned int`
-              // conversion, sign-extended where `char` is signed; existing caches key on it.
+              // v4 key: UUID `char` as `%02x` of its sign-extended `unsigned int`; existing
+              // caches depend on it.
               std::string out;
               char digits[9];
               for (const char byte : uuid.bytes) {
@@ -212,8 +209,7 @@ std::filesystem::path cache_directory_for_graph_hash(
     return cache_root() / sha256_hex(identity);
 }
 
-// Timing records describe layer/tactic measurements, not weights, so every graph built
-// by one stack and provider configuration shares them. Engines remain per graph.
+// Shared per stack+configuration; engines stay per graph.
 std::filesystem::path timing_directory(
     const std::string& stack, const std::string& configuration) {
     const std::string identity = "sml-trt-timing-v1;" + stack + ";" + configuration;
@@ -274,7 +270,6 @@ std::vector<CacheEntry> cache_inventory(const std::filesystem::path& directory) 
 
 constexpr std::string_view kSealVersion = "sml-trt-cache-v3";
 
-// A whole-graph build leaves one engine/profile pair and its embedded EPContext model.
 bool complete_inventory(const std::vector<CacheEntry>& entries) {
     const auto count = [&](bool (*kind)(const std::filesystem::path&)) {
         return std::count_if(entries.begin(), entries.end(), [&](const CacheEntry& item) {
@@ -350,11 +345,7 @@ void clear_incomplete_cache(const std::filesystem::path& directory) {
     }
 }
 
-// Shared timing records only accelerate builds, so their I/O failures are cache misses or
-// skipped publications; per-key engine sealing stays strict.
-//
-// Seeds an incomplete key with the shared records. ORT rewrites its timing file in place
-// when a build ends, so it only ever writes this private copy.
+// Timing I/O failures are misses. ORT rewrites the file in place, so it gets a private copy.
 void import_timing(const std::filesystem::path& shared, const std::filesystem::path& directory) {
     std::error_code error;
     for (std::filesystem::directory_iterator entry(shared, error), end;
@@ -372,8 +363,7 @@ void import_timing(const std::filesystem::path& shared, const std::filesystem::p
     }
 }
 
-// Readers only ever see whole files: each one is renamed into place from a unique
-// temporary. Concurrent builds may drop each other's new records, never corrupt them.
+// Atomic rename; concurrent builds may lose records, never corrupt them.
 void publish_timing(const std::filesystem::path& directory, const std::filesystem::path& shared) {
     std::error_code error;
     std::filesystem::create_directories(shared, error);
@@ -446,8 +436,7 @@ OnnxExecution resolve_onnx_execution(const OrtApi* api) {
         : OnnxProvider::Cpu;
     const std::string resolved = provider == OnnxProvider::TensorRt ? "TensorrtExecutionProvider"
         : provider == OnnxProvider::Cuda ? "CUDAExecutionProvider" : "CPUExecutionProvider";
-    // Derive this substantive identity from the same settings passed to ORT. Paths
-    // and the path-derived cache prefix are intentionally not execution identity.
+    // Paths intentionally excluded.
     std::string configuration = "ort.graph_optimization=all;ort.intra_op_threads=1;provider=" + resolved;
     if (provider == OnnxProvider::TensorRt) {
         configuration += ";session.disable_cpu_ep_fallback=1"
@@ -483,8 +472,6 @@ std::size_t tensorrt_profile_width(const std::size_t candidate_width) {
 }
 
 std::size_t tensorrt_profile_rows(const std::size_t profile_width) {
-    // Wider-than-game interface inputs keep roughly the same maximum profile cells.
-    // A single exceptionally wide row remains possible, subject to actual GPU resources.
     return std::min<std::size_t>(
         kTensorRtRowCap,
         std::max<std::size_t>(
@@ -543,14 +530,12 @@ ProviderOptions tensorrt_build_options(
     const std::filesystem::path& context_model) {
     ProviderOptions options = tensorrt_provider_options(cache_directory, profile_width);
     for (auto& [key, value] : options) {
-        // With a context model, ORT resolves the engine cache path relative to the
-        // model's directory (the key directory) and rejects absolute paths.
+        // Context models need a path relative to the key directory.
         if (key == "trt_engine_cache_path") value = ".";
     }
     options.insert(options.end(), {
         {"trt_dump_ep_context_model", "1"},
         {"trt_ep_context_file_path", context_model.string()},
-        // Embedded, so the sealed model depends on no other file.
         {"trt_ep_context_embed_mode", "1"},
     });
     return options;

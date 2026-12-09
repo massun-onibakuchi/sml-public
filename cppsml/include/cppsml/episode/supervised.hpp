@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "splendor/turn.hpp"
 #include "cppsml/rule/rule_policy.hpp"
 #include "cppsml/common/game.hpp"
@@ -12,24 +12,19 @@
 
 namespace cppsml {
 
-// One player of a supervised matchup: its teacher and the teacher's index in the
-// source's teacher list.
 struct SupervisedTeacher {
     TeacherConfig config;
     std::uint16_t index{};
 };
 
-// `group_count` groups of `teachers`, one per seat: each group plays its start in every
-// seat rotation, its orientations, teacher `p` at seat `(p + orientation) % N`.
+// Teacher `p` at seat `(p + orientation) % N`.
 struct SupervisedMatchup {
     std::vector<SupervisedTeacher> teachers;
     std::uint64_t group_count{};
 };
 
-// One staged decision with a policy target over its legal choices in key order: a
-// turn-start MAIN or the same actor's CLEANUP. `observation` is the decision's state as
-// its acting seat sees it (`observe_actor`): a record never carries knowledge the seat
-// that chose lacked.
+// Policy target over legal choices in key order. `observation` is the acting seat's view: no
+// knowledge the chooser lacked.
 template <typename Probability>
 struct PolicyDecisionRecord {
     std::uint64_t group_id{};

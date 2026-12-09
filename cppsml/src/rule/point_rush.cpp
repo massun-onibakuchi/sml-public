@@ -19,28 +19,27 @@ using internal::first_claimable_noble_prestige;
 using internal::is_buy;
 using internal::known_market_and_player_reserve_cards;
 
-// Every constant below is part of the sampled distribution: changing one changes the policy
-// and requires a new contract identifier.
-constexpr double kValueDiscount = 0.85;  // value retained per own turn of waiting
+// Every constant is part of the contract's distribution.
+constexpr double kValueDiscount = 0.85;  // per own turn of waiting
 constexpr std::array<double, 3> kTargetWeights{1.0, 0.4, 0.15};
-constexpr double kSnipeRisk = 0.5;  // value retained while the opponent can buy it first
+constexpr double kSnipeRisk = 0.5;  // Fraction of contested card value retained.
 constexpr double kNominalValue = 1.0;
 constexpr double kTokenGapWeight = 0.02;
-constexpr double kBuyTempo = 0.05;  // keeps any purchase above a zero-progress token action
+constexpr double kBuyTempo = 0.05;  // keeps any buy above zero-progress token actions
 constexpr double kReserveOccupancy = 0.1;
 constexpr double kBlockValue = 800.0;
 constexpr double kDecisiveValue = 1000.0;
 constexpr double kEndgameValue = 30.0;
 constexpr double kRejected = -100.0;
-constexpr std::uint16_t kMaxTurnPrestige = 8;  // a five-prestige card plus a three-prestige noble
+constexpr std::uint16_t kMaxTurnPrestige = 8;  // five-prestige card + three-prestige noble
 constexpr std::size_t kConversionTokenCount = 8;
-constexpr double kLogitScale = 10.0;  // one prestige point is ten logits
+constexpr double kLogitScale = 10.0;
 
 struct Target {
     std::uint16_t card_id{};
-    double value{};  // prestige plus one immediately claimable noble
-    double risk{};   // value retained while the opponent can buy it first
-    bool nominal{};  // stands in for the ability to buy at all, not for prestige
+    double value{};  // prestige + one claimable noble
+    double risk{};
+    bool nominal{};  // stands for the ability to buy, not prestige
 };
 
 bool reserved_by(const PlayerState& player, const std::uint16_t card_id) {
@@ -49,8 +48,7 @@ bool reserved_by(const PlayerState& player, const std::uint16_t card_id) {
         [&](const auto& slot) { return slot && slot->card_id == card_id; });
 }
 
-// Prefer reachable scoring cards; if none are reachable, use the cheapest reachable card
-// as a nominal target rather than valuing bonus-only cards as an engine-building policy.
+// Reachable scoring cards, else the cheapest reachable card as a nominal target.
 std::vector<Target> select_targets(const State& state, const Catalog& catalog) {
     const std::uint8_t seat = state.current_player;
     const PlayerState& actor = state.players[seat];
@@ -82,8 +80,7 @@ std::vector<Target> select_targets(const State& state, const Catalog& catalog) {
         for (auto& row : ranked) result.push_back(row.first);
         return result;
     }
-    // Nothing scoring is reachable: fall back to the cheapest reachable card, whose bonus is
-    // what brings scoring cards into reach. Without it every token action would score zero.
+    // Without this fallback every token action would score zero.
     std::optional<Target> cheapest;
     double fewest_turns = 0.0;
     for (const std::uint16_t card_id : known_market_and_player_reserve_cards(state, seat)) {
@@ -124,8 +121,7 @@ Projection project(
     return result;
 }
 
-// The bonus for reaching the target with `realized` prestige this turn: decisive when no
-// reply of the opponent can catch up.
+// Decisive when no opponent reply can catch up.
 double endgame_value(const State& state, const double realized) {
     const int score = static_cast<int>(state.players[state.current_player].prestige)
         + static_cast<int>(realized);
@@ -134,7 +130,6 @@ double endgame_value(const State& state, const double realized) {
     return score >= opponent + kMaxTurnPrestige ? kDecisiveValue : kEndgameValue;
 }
 
-// A MAIN choice's utility with its turn claiming `noble_slot`.
 double main_utility(
     const State& state,
     const Catalog& catalog,
@@ -147,14 +142,13 @@ double main_utility(
         return kRejected;
     }
     const bool buy = is_buy(primary);
-    // Bounds the consecutive own turns without a purchase while any purchase is legal.
+    // Bounds own turns without a purchase while any purchase is legal.
     if (!buy && convert_tokens) return kRejected;
     const PlayerState& actor = state.players[state.current_player];
     const internal::Outlook after = internal::main_outlook(state, catalog, primary, noble_slot);
     const Projection future = project(
         after.bank, after.player, catalog, targets, after.bought, after.secured);
-    // A nominal target's value stands for the purchase itself, so buying it must realize
-    // that value instead of losing it from the projection.
+    // Buying a nominal target must realize its value, not lose it.
     double realized = after.realized;
     for (const Target& target : targets) {
         if (target.nominal && after.bought && *after.bought == target.card_id) {
@@ -174,8 +168,7 @@ double main_utility(
     return result;
 }
 
-// A CLEANUP choice's utility: the noble it claims and the targets' projection after its
-// return, from the market the draw left.
+// Uses the market the draw left.
 double cleanup_utility(
     const State& state,
     const Catalog& catalog,
@@ -188,15 +181,14 @@ double cleanup_utility(
         + endgame_value(state, after.realized);
 }
 
-// The closing turn is scored by its exact outcome. Before the endgame triggers, a MAIN
-// choice can close the game only by a purchase.
+// Closing turns score by exact outcome; pre-trigger only a MAIN purchase can close.
 std::optional<double> decisive_utility(
     const Decision& decision,
     const std::uint32_t max_game_plies,
     const Catalog& catalog,
     const TurnChoice& choice) {
     if (decision.phase == DecisionPhase::Main && !decision.state.endgame_triggered
-        && !is_buy(choice.primary)) {
+        && !is_buy(choice)) {
         return std::nullopt;
     }
     const std::optional<int> outcome =
@@ -230,7 +222,7 @@ std::vector<float> internal::point_rush_law(
         state.bank_tokens, actor, catalog, targets, std::nullopt, std::nullopt);
     const bool convert_tokens = token_count(actor) >= kConversionTokenCount
         && std::any_of(choices.begin(), choices.end(), [](const TurnChoice& choice) {
-               return is_buy(choice.primary);
+               return is_buy(choice);
            });
     for (std::size_t index = 0; index < choices.size(); ++index) {
         const TurnChoice& choice = choices[index];
@@ -240,12 +232,13 @@ std::vector<float> internal::point_rush_law(
             logits[index] = kLogitScale * *decisive;
             continue;
         }
+        const Primary primary = choice.primary();
         double best = std::numeric_limits<double>::lowest();
         for (const std::optional<std::uint8_t> noble : internal::NobleOptions(choice)) {
             best = std::max(
                 best,
                 main_utility(
-                    state, catalog, targets, baseline, choice.primary, noble, convert_tokens));
+                    state, catalog, targets, baseline, primary, noble, convert_tokens));
         }
         logits[index] = kLogitScale * best;
     }

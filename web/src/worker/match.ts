@@ -1,23 +1,16 @@
-// One live match in the browser: the native match host (`splendor::play::Match`, the one the
-// localhost server drives) and the asynchronous jobs of its agent seats. The native host
-// owns the game, clocks, turn order, the agents' schedule, analysis visibility, the log and
-// its replay; this driver supplies time, runs each scheduled job on its seat's agent and
-// hands every changed log to the archive. The worker's event loop stands in for the
-// server's threads and lock.
+// One live browser match: the native host owns game, clocks, schedule and log; this driver
+// supplies time, runs agent jobs and archives changed logs.
 
 import { engineError, type Engine, type HostMatch, type NativeJob } from "./engine.js";
 
-// The name browser logs are archived and restored under: the localhost board's
-// (`ui/models.py`), for the native `splendor-match-log-v1` schema.
+// Shared with `ui/models.py`; names the native `splendor-match-log-v1` schema.
 export const LOG_CONTRACT = "sml-match-log-v1";
 
-// The agent protocol of `splendor_play` (`agents.py`).
 export interface Job extends NativeJob {
   ended: boolean;
-  expired: boolean;
+  readonly deadline: number | null;
 }
 
-// `choice` indexes the legal choices of the job's decision.
 export interface Move {
   choice: number;
   report: string | null;
@@ -25,7 +18,7 @@ export interface Move {
 
 export type Publish = (move: Move, work: number) => void;
 
-// `dispose` releases what `start` took, however the run ended.
+// `dispose` runs however the run ended.
 export interface Thought {
   run(publish: Publish): Promise<Move | null>;
   dispose(): void;
@@ -42,8 +35,7 @@ export class Match {
   private latest: Move | null = null;
   private lastRun: Promise<void> = Promise.resolve();
 
-  // `agents` holds each agent seat's own agent; `persist` receives the full, unredacted log
-  // after every change of a started match.
+  // `persist` receives the full, unredacted log after every change.
   constructor(
     private readonly engine: Engine,
     private readonly native: HostMatch,
@@ -78,7 +70,6 @@ export class Match {
     this.sync();
   }
 
-  // Analyze one reviewed position of a finished game; `null` stops the analysis.
   analyze(position: unknown): void {
     if (position !== null && (typeof position !== "number" || !Number.isInteger(position) || position < 0)) {
       throw new Error("no such position");
@@ -87,8 +78,7 @@ export class Match {
     this.sync();
   }
 
-  // The board's state JSON for `seat` (the match's default when null); an unchanged
-  // version yields only the moving parts. Reading it adjudicates an expired turn.
+  // Reading state adjudicates an expired turn.
   state(seat: number | null, since: number | null): string {
     const state = this.native.state(seat ?? this.native.defaultPerspective(), since ?? -1, performance.now());
     this.sync();
@@ -103,17 +93,19 @@ export class Match {
     return this.native.exportText(seat ?? this.native.defaultPerspective(), performance.now());
   }
 
-  // Stop any job and wait for it, so no evaluation outlives the match; then release the
-  // native match and the agents' state, which wasm memory does not collect.
-  async close(): Promise<void> {
+  // The board stays resumable until its replacement loads; a resumed searcher opens a fresh
+  // tree.
+  async stop(): Promise<void> {
     this.native.close(performance.now());
     this.sync();
     await this.lastRun;
-    this.native.delete();
     for (const agent of this.agents.values()) agent.close();
   }
 
-  // Align the running job with the native schedule; archive a changed log.
+  dispose(): void {
+    this.native.delete();
+  }
+
   private sync(): void {
     const due = this.native.job();
     const running = this.job;
@@ -124,20 +116,19 @@ export class Match {
       this.job = null;
     }
     if (due !== null && this.job === null) {
-      const job: Job = { ...due, ended: false, expired: false };
-      const thought = (this.agents.get(due.seat) as Agent).start(job, this.native, performance.now());
+      const now = performance.now();
+      const cutoff = due.kind === "move" ? this.native.moveDeadline(now) : -1;
+      const job: Job = { ...due, ended: false, deadline: cutoff === -1 ? null : cutoff };
+      const thought = (this.agents.get(due.seat) as Agent).start(job, this.native, now);
       this.job = job;
-      if (job.kind === "move") {
-        const deadline = this.native.moveDeadline(performance.now());
-        if (deadline !== -1) this.armCutoff(job, deadline);
-      }
+      if (job.deadline !== null) this.armCutoff(job, job.deadline);
       this.lastRun = this.lastRun.then(() => this.run(job, thought));
     }
     if (this.native.takeUnsaved()) this.persist(this.native.gameId(), this.native.archiveLog(performance.now()));
   }
 
-  // Do not hold the board's turn open for an outstanding inference. Jobs still drain in
-  // order, but only a completed slice of this decision can select its move.
+  // Never hold the turn open for outstanding inference; only a completed slice selects the
+  // move.
   private armCutoff(job: Job, deadline: number): void {
     const left = deadline - performance.now();
     this.cutoff = setTimeout(() => {
@@ -146,12 +137,15 @@ export class Match {
         this.armCutoff(job, deadline);
         return;
       }
-      job.expired = true;
-      const report = this.latest?.report;
-      this.native.playAgent(job.id, this.latest?.choice ?? 0,
-        report ? JSON.stringify({ ...JSON.parse(report), search_end: "clock" }) : null, performance.now());
-      this.sync();
+      this.playAtCutoff(job, performance.now());
     }, Math.min(2 ** 31 - 1, Math.ceil(Math.max(0, left))));
+  }
+
+  private playAtCutoff(job: Job, now: number): void {
+    const report = this.latest?.report;
+    this.native.playAgent(job.id, this.latest?.choice ?? 0,
+      report ? JSON.stringify({ ...JSON.parse(report), search_end: "clock" }) : null, now);
+    this.sync();
   }
 
   private async run(job: Job, thought: Thought): Promise<void> {
@@ -159,20 +153,27 @@ export class Match {
       if (job.ended) return;
       const move = await thought.run((selection, work) => {
         if (this.job !== job || selection.report === null) return;
+        // GPU promises or synchronous WASM can resume before the cutoff timer fires.
+        if (job.deadline !== null && performance.now() >= job.deadline) return;
         this.latest = selection;
         this.native.publish(job.id, selection.report, work);
       });
       if (this.job !== job) return;
+      const now = performance.now();
+      if (job.deadline !== null && now >= job.deadline) {
+        this.playAtCutoff(job, now);
+        return;
+      }
       if (job.kind !== "move") {
-        this.native.finish(job.id, performance.now());
+        this.native.finish(job.id, now);
       } else if (move === null) {
         throw new Error("a move job ended without a selection");
       } else {
-        this.native.playAgent(job.id, move.choice, move.report, performance.now());
+        this.native.playAgent(job.id, move.choice, move.report, now);
       }
       this.sync();
     } catch (error) {
-      // Any failure surfaces on the board; the match pauses at its current decision.
+      // The match pauses at its current decision.
       this.native.fail(job.id, engineError(this.engine, error).message, performance.now());
       this.sync();
     } finally {

@@ -1,6 +1,4 @@
-"""The LAPIS board composes the play host with ONNX search: an agent seat moves by its own
-search and reports it for display, two agents play each other, and a restart resolves a
-logged actor by its payload."""
+"""The LAPIS board: agents search, report, play each other, and restart by payload."""
 
 from __future__ import annotations
 

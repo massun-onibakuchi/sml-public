@@ -3,7 +3,7 @@
 #include "cppsml/arrow/states.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/policy/action_law.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 #include <algorithm>
 #include <optional>
@@ -40,8 +40,9 @@ ArenaEntrant make_model_raw_arena_entrant(
     return ArenaEntrant{std::move(player)};
 }
 
-ArenaEntrant make_model_search_arena_entrant(const ActorSource& actor, const SearchConfig& search) {
-    return ArenaEntrant{ModelSearchArenaPlayer{actor, search}};
+ArenaEntrant make_model_search_arena_entrant(
+    const ActorSource& actor, const SearchConfig& search, const std::optional<SearchBeliefConfig>& belief) {
+    return ArenaEntrant{ModelSearchArenaPlayer{actor, search, belief}};
 }
 
 ValidationResult validate_entrant(const ArenaEntrant& entrant) {
@@ -75,8 +76,8 @@ std::vector<std::vector<ArenaStartResult>> run_arenas(
                           request.state_count))
                 : internal::initial_setup_starts(
                       catalog, max_game_plies, request.arena_root, 0, request.start_count),
-            request.privileged,
             request.clock,
+            request.record_choices,
         });
     }
     return run_arenas_from_starts(
@@ -88,7 +89,8 @@ std::vector<std::string> arena_work_fields() {
     return {
         "turns", "main_decisions", "cleanup_decisions", "simulations", "evaluations",
         "evaluator_calls", "blind_reservations", "null_takes", "clock_ms", "settled_stops",
-        "resolved_stops", "limit_stops", "extensions"};
+        "resolved_stops", "limit_stops", "extensions", "belief_updates", "belief_evaluations",
+        "belief_calls"};
 }
 
 ArenaGameCounts count_arena_games(const std::vector<ArenaStartResult>& starts) {
@@ -107,8 +109,10 @@ void write_arena_games(
     ArenaGameColumns out = columns;
     std::int64_t choices = 0;
     std::int64_t key_bytes = 0;
-    *out.choice_offsets++ = 0;
-    *out.key_offsets++ = 0;
+    if (out.choice_offsets) {
+        *out.choice_offsets++ = 0;
+        *out.key_offsets++ = 0;
+    }
     for (const ArenaStartResult& start : starts) {
         *out.start_coordinate++ = start.start_coordinate;
         for (const ArenaGameResult& game : start.games) {
@@ -135,19 +139,24 @@ void write_arena_games(
                 *out.work++ = work.resolved_stops;
                 *out.work++ = work.limit_stops;
                 *out.work++ = work.extensions;
+                *out.work++ = work.belief_updates;
+                *out.work++ = work.belief_evaluations;
+                *out.work++ = work.belief_calls;
             }
-            for (std::size_t index = 0; index < game.choices.size(); ++index) {
-                const std::string& key = game.choices[index];
-                out.keys = std::copy(key.begin(), key.end(), out.keys);
-                key_bytes += static_cast<std::int64_t>(key.size());
-                *out.key_offsets++ = key_bytes;
-                const std::optional<double>& log_probability =
-                    game.choice_log_probabilities[index];
-                *out.log_probability++ = log_probability.value_or(0.0);
-                *out.has_log_probability++ = log_probability.has_value() ? 1 : 0;
+            if (out.choice_offsets) {
+                for (std::size_t index = 0; index < game.choices.size(); ++index) {
+                    const std::string& key = game.choices[index];
+                    out.keys = std::copy(key.begin(), key.end(), out.keys);
+                    key_bytes += static_cast<std::int64_t>(key.size());
+                    *out.key_offsets++ = key_bytes;
+                    const std::optional<double>& log_probability =
+                        game.choice_log_probabilities[index];
+                    *out.log_probability++ = log_probability.value_or(0.0);
+                    *out.has_log_probability++ = log_probability.has_value() ? 1 : 0;
+                }
+                choices += static_cast<std::int64_t>(game.choices.size());
+                *out.choice_offsets++ = choices;
             }
-            choices += static_cast<std::int64_t>(game.choices.size());
-            *out.choice_offsets++ = choices;
         }
     }
 }
@@ -187,10 +196,6 @@ void write_arena_rows(
             for (ArenaGameResult& played : start.games) {
                 for (ArenaTrajectory& rows : played.trajectories) {
                     const std::size_t decisions = rows.phase.size();
-                    if (out.privileged_entity_tokens
-                        && rows.privileged_entity_masks.size() != rows.entity_masks.size()) {
-                        throw std::invalid_argument("the arena recorded no privileged view");
-                    }
                     out.game = std::fill_n(out.game, decisions, game);
                     out.seat = std::fill_n(out.seat, decisions, rows.seat);
                     out.reward = std::fill_n(out.reward, decisions, rows.reward);
@@ -205,14 +210,6 @@ void write_arena_rows(
                     out.decision_context = append(rows.decision_context, out.decision_context);
                     out.leader_prestige = append(rows.leader_prestige, out.leader_prestige);
                     out.bonuses = append(rows.bonuses, out.bonuses);
-                    if (out.privileged_entity_tokens) {
-                        out.privileged_entity_tokens =
-                            append(rows.privileged_entity_tokens, out.privileged_entity_tokens);
-                        out.privileged_entity_masks =
-                            append(rows.privileged_entity_masks, out.privileged_entity_masks);
-                        out.privileged_unknown_cards =
-                            append(rows.privileged_unknown_cards, out.privileged_unknown_cards);
-                    }
                     for (const std::uint32_t count : rows.candidate_count) {
                         candidates += count;
                         *out.candidate_offsets++ = candidates;
@@ -262,7 +259,7 @@ void write_stage_reference(
                 null_take[candidate] != 0});
         }
         masses.resize(nodes.size());
-        stage_reference(nodes, reference, masses);
+        write_stage_reference_masses(nodes, reference, masses);
         for (const StageLogMass& mass : masses) {
             *log_masses++ = static_cast<float>(mass.family);
             *log_masses++ = static_cast<float>(mass.intent);

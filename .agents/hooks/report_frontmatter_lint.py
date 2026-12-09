@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Lint changed report frontmatter against the report metadata contract."""
+"""Validate changed report frontmatter."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from report_metadata import CatalogError, changed_report_paths, validate_reports
 
@@ -23,6 +24,12 @@ def main() -> int:
         choices=("check", "hook"),
         help="use hook mode for Codex Stop-hook JSON output",
     )
+    parser.add_argument(
+        "--path",
+        action="append",
+        type=Path,
+        help="lint these reports instead of every report changed from main",
+    )
     args = parser.parse_args()
 
     if args.mode == "hook":
@@ -34,7 +41,7 @@ def main() -> int:
             return 0
 
     try:
-        validate_reports(changed_report_paths())
+        validate_reports(args.path or changed_report_paths())
     except CatalogError as exc:
         message = _message(exc)
         if args.mode == "hook":

@@ -6,7 +6,7 @@
 
 namespace cppsml::internal {
 namespace {
-// Lexicographic terminal order: prestige, then FEWER purchased cards.
+// Prestige, then FEWER purchased cards.
 using Score = std::pair<int, int>;
 constexpr Score kAbsent{-1, 0};
 
@@ -15,9 +15,9 @@ bool sole(Score player, Score other) {
 }
 }  // namespace
 
-// At most one primary remains before the only closing in the window. Its largest
-// score is the maximum of a fixed opportunity set and at most ONE new market card.
-// min_x max(B, f(x)) = max(B, min_x f(x)): no refill subtree need be built.
+// At most one primary before the window's only closing; its best score is the max of a fixed
+// set and at most ONE new market card. min_x max(B, f(x)) = max(B, min_x f(x)): no refill
+// subtree.
 ProofVerdict ProofBounds::closing_race(const ProofNode& node, std::uint32_t window) const {
     const auto& s = node.decision.state;
     if (s.player_count != 2 || window > 2 || (window == 2 && node.kind == ProofNodeKind::Main)) {
@@ -55,7 +55,6 @@ ProofVerdict ProofBounds::closing_race(const ProofNode& node, std::uint32_t wind
     }
     if (!ours && threshold.first < kTargetPrestige) return ProofVerdict::ProverCannotWin;
     Score hi{final.prestige + now, -final.purchased_cards};
-    // The phantom no-buy pair only bounds from above unless a take is legal.
     Score lo = !primary || std::any_of(s.bank_tokens.begin(), s.bank_tokens.begin() + kGemColorCount,
                                        [](auto n) { return n != 0; }) ? hi : kAbsent;
     if (primary) {
@@ -100,9 +99,8 @@ ProofVerdict ProofBounds::closing_race(const ProofNode& node, std::uint32_t wind
     return ProofVerdict::Open;
 }
 
-// A local witness, even off the original path: independently check that the
-// selected legal action, with its best cleanup, wins at THIS closing. The same
-// rule selects that cleanup when the observation arrives after an owed draw.
+// Local witness, even off the original path: independently checks the selected action with its
+// best cleanup wins at THIS closing; the same rule picks the cleanup after an owed draw.
 std::optional<TurnChoice> ProofGame::closing_choice(const ProofNode& node) {
     const auto& s = node.decision.state;
     if (!prover_chooses(node) || !closes_round(s)) return {};
@@ -112,16 +110,17 @@ std::optional<TurnChoice> ProofGame::closing_choice(const ProofNode& node) {
     for (const auto& choice : legal) {
         Score score{p.prestige, -p.purchased_cards};
         int noble = 0;
-        if (choice.phase == DecisionPhase::Cleanup) {
-            if (choice.noble_slot) noble = catalog_->noble(*s.noble_ids[*choice.noble_slot]).prestige;
+        if (choice.is_cleanup()) {
+            if (const auto slot = choice.noble_slot()) noble = catalog_->noble(*s.noble_ids[*slot]).prestige;
         } else {
-            const auto& primary = choice.primary;
-            if (primary.family == PrimaryFamily::BuyReserved || primary.family == PrimaryFamily::BuyVisible) {
-                score.first += catalog_->card(*primary.target_card_id).prestige;
+            const PrimaryFamily family = choice.family();
+            if (family == PrimaryFamily::BuyReserved || family == PrimaryFamily::BuyVisible) {
+                score.first += catalog_->card(*choice.target_card_id()).prestige;
                 --score.second;
             }
+            const std::uint8_t eligible = choice.eligible_nobles();
             for (std::size_t i = 0; i < s.noble_ids.size(); ++i) {
-                if (choice.eligible_nobles & (1U << i)) noble = std::max<int>(noble, catalog_->noble(*s.noble_ids[i]).prestige);
+                if (eligible & (1U << i)) noble = std::max<int>(noble, catalog_->noble(*s.noble_ids[i]).prestige);
             }
         }
         score.first += noble;

@@ -1,4 +1,4 @@
-"""Time candidate checkpoints on the 15 MAIN roots of the original L4 moves grid."""
+"""Time checkpoints on the original L4 moves grid’s 15 MAIN roots."""
 
 from __future__ import annotations
 
@@ -61,8 +61,7 @@ def measure(binary, mode, env, log):
 
 
 def arm(binary, graph, runtime, name, layout, summary, out):
-    env = dict(os.environ, CPPSML_ONNX_MODEL=str(graph), CPPSML_ORT_LIB=str(runtime),
-               SML_ONNX_PROVIDER="cuda")
+    env = dict(os.environ, CPPSML_ONNX_MODEL=str(graph), CPPSML_ORT_LIB=str(runtime))
     prefix = f"{name}-{layout}"
     moves = measure(binary, "moves-512", env, out / f"{prefix}-moves.txt")
     records = summary["moves"]
@@ -98,6 +97,18 @@ def arm(binary, graph, runtime, name, layout, summary, out):
         )
 
 
+def require_strict_cuda(info):
+    if (
+        os.environ.get("SML_ONNX_PROVIDER") != "cuda"
+        or os.environ.get("NVIDIA_TF32_OVERRIDE") != "0"
+        or info["resolved_provider"] != "CUDAExecutionProvider"
+        or not info["provider_chain"]
+        or info["provider_chain"][0][0] != "CUDAExecutionProvider"
+        or info["provider_chain"][0][1].get("use_tf32") != "0"
+    ):
+        raise RuntimeError(f"latency requires strict FP32 CUDA for both qualification and timing: {info}")
+
+
 def run(work, scratch, out):
     import torch
     import onnxruntime as ort
@@ -109,11 +120,7 @@ def run(work, scratch, out):
     torch.set_num_threads(1)
     gpu = torch.cuda.get_device_name()
     info = execution_info()
-    # Ratios to SW on the same GPU are the price; the GPU itself is recorded, not required.
-    # Actors are qualified on CPU (the matched CUDA-session check is flaky at 1e-5) and timed
-    # by the native benchmark on strict FP32 CUDA.
-    if os.environ["NVIDIA_TF32_OVERRIDE"] != "0":
-        raise RuntimeError(f"expected TF32 disabled: {gpu}, {info}")
+    require_strict_cuda(info)
     runtime = runtime_library()
     binary = benchmark_binary(scratch)
     summary = dict(
@@ -135,12 +142,15 @@ def run(work, scratch, out):
         )
         for layout in ("packed", "dense"):
             with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-                actor = publish_onnx_actor(
-                    model,
-                    {"kind": EAT_CHECKPOINT_CONTRACT, "payload_sha256": digest},
-                    Path(tmp) / "actor",
-                    row_layout=layout,
-                )
+                try:
+                    actor = publish_onnx_actor(
+                        model,
+                        {"kind": EAT_CHECKPOINT_CONTRACT, "payload_sha256": digest},
+                        Path(tmp) / "actor",
+                        row_layout=layout,
+                    )
+                except (AssertionError, RuntimeError) as error:
+                    raise RuntimeError(f"{name}-{layout}: CUDA actor qualification failed") from error
                 arm(
                     binary,
                     actor.root / "model.onnx",
@@ -174,7 +184,7 @@ def main():
         log = out / "command.log"
         code = child(
             ["worker", work, scratch, out],
-            {**environment(scratch), "SML_ONNX_PROVIDER": "cpu"},
+            environment(scratch),
             log,
             start + 24 * 60 - time.monotonic(),
             script=Path(__file__).resolve(),

@@ -1,12 +1,11 @@
-// Printed faces, drawn on canvases from the palette: card fronts and backs, noble tiles and
-// the felt. Every gem appears with its glyph as well as its hue, matching its 3D cut, so a
-// color never carries meaning alone.
+// Printed faces drawn from the palette. Every gem shows its glyph as well as its hue, so color
+// never carries meaning alone.
 
 import { CanvasTexture, LinearMipmapLinearFilter, SRGBColorSpace, type Texture } from "three";
 import { BONUS_COLORS, type Card, type Color, type Noble } from "./model.ts";
 import type { Palette } from "./palette.ts";
 
-// Card faces at 1 : 1.4, drawn large enough for a close card on a high-density screen.
+// 1 : 1.4, sharp for a close card on high-density screens.
 export const CARD_PX = { width: 360, height: 504 };
 const NOBLE_PX = 360;
 const SERIF = "Georgia, 'Times New Roman', serif";
@@ -14,8 +13,7 @@ const SANS = "system-ui, -apple-system, 'Segoe UI', sans-serif";
 
 type Context = CanvasRenderingContext2D;
 
-// A gem's glyph in a unit box centred on the origin, as a path to fill or stroke: the outline
-// of its cut (round brilliant, pear, emerald, trillion, hexagon, star).
+// A gem's cut outline in a unit box centred on the origin.
 export function glyphPath(ctx: Context | Path2D, color: Color, size: number): void {
   const r = size / 2;
   const polygon = (corners: [number, number][]) => {
@@ -50,7 +48,6 @@ export function glyphPath(ctx: Context | Path2D, color: Color, size: number): vo
         const [bx, by] = corners[(k + 1) % 3];
         const mx = (ax + bx) / 2;
         const my = (ay + by) / 2;
-        // Bow each side outward, as the 3D trillion does.
         ctx.quadraticCurveTo(mx + (mx - 0) * 0.35, my + (my - r * 0.14) * 0.35, bx, by);
       }
       ctx.closePath();
@@ -72,8 +69,6 @@ export function glyphPath(ctx: Context | Path2D, color: Color, size: number): vo
   }
 }
 
-// A gem badge: its glyph filled with the gem's color, edged in its shade, with an optional
-// number in the gem's ink.
 export function drawGem(ctx: Context, palette: Palette, color: Color, x: number, y: number, size: number, label?: string): void {
   const gem = palette.gem[color];
   ctx.save();
@@ -94,7 +89,7 @@ export function drawGem(ctx: Context, palette: Palette, color: Color, x: number,
     ctx.font = `700 ${Math.round(size * 0.56)}px ${SANS}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    // Pointed glyphs hold their number lower, in their widest part.
+    // Pointed glyphs set their number lower.
     const drop = color === "blue" || color === "red" ? size * 0.12 : color === "gold" ? size * 0.06 : 0;
     ctx.fillText(label, 0, drop + size * 0.03);
   }
@@ -130,7 +125,6 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
   const gem = palette.gem[card.bonus];
   const radius = w * 0.06;
   ctx.clearRect(0, 0, w, h);
-  // Paper.
   roundedRect(ctx, 0, 0, w, h, radius);
   const paper = ctx.createLinearGradient(0, 0, 0, h);
   paper.addColorStop(0, palette.css("parchment"));
@@ -139,8 +133,7 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
   ctx.fill();
   ctx.save();
   ctx.clip();
-  // The bonus band: the part a cascade leaves visible, so it carries points and bonus.
-  // The band fits the strip a cascade leaves showing (layout CASCADE_STEP of the card).
+  // The part a cascade leaves visible carries points and bonus.
   const band = h * 0.2;
   const bandFill = ctx.createLinearGradient(0, 0, w, band);
   bandFill.addColorStop(0, gem.css.hi);
@@ -148,7 +141,6 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
   bandFill.addColorStop(1, gem.css.lo);
   ctx.fillStyle = bandFill;
   ctx.fillRect(0, 0, w, band);
-  // Facet glints across the band.
   ctx.globalAlpha = 0.16;
   ctx.strokeStyle = gem.css.hi;
   ctx.lineWidth = 3;
@@ -161,7 +153,6 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
   ctx.globalAlpha = 1;
   ctx.fillStyle = palette.css("edge");
   ctx.fillRect(0, band - 3, w, 3);
-  // A jeweller's hallmark in the paper, away from the price at the lower left.
   ctx.globalAlpha = 0.12;
   ctx.translate(w * 0.72, h * 0.43);
   ctx.beginPath();
@@ -169,7 +160,6 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
   ctx.fillStyle = gem.css.lo;
   ctx.fill();
   ctx.restore();
-  // Points, in the band's own ink.
   if (card.prestige > 0) {
     ctx.font = `700 ${Math.round(band * 0.9)}px ${SERIF}`;
     ctx.textAlign = "left";
@@ -181,8 +171,7 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
     ctx.fillText(String(card.prestige), w * 0.07, band * 0.54);
   }
   drawGem(ctx, palette, card.bonus, w * 0.83, band * 0.5, band * 0.68);
-  // Set the price like stones in the lower corner. At most two rows keep even
-  // a four-color price large, without borrowing the whole face for a grid.
+  // At most two rows keep even a four-color price large.
   const costs = BONUS_COLORS.map((color, index) => [color, card.cost[index]] as const).filter(([, n]) => n > 0);
   const columns = Math.ceil(costs.length / 2);
   const rows = Math.ceil(costs.length / columns);
@@ -193,7 +182,6 @@ export function drawCardFront(ctx: Context, palette: Palette, card: Card): void 
     const y = h * 0.87 - size / 2 - (rows - 1 - Math.floor(index / columns)) * pitch;
     drawGem(ctx, palette, color, x, y, size, String(count));
   });
-  // Tier and catalog number, as the log names cards.
   ctx.fillStyle = palette.css("paper-ink");
   ctx.globalAlpha = 0.6;
   ctx.textAlign = "right";
@@ -212,7 +200,6 @@ export function drawCardBack(ctx: Context, palette: Palette, tier: number): void
   ctx.fill();
   ctx.save();
   ctx.clip();
-  // A lattice of facets.
   ctx.strokeStyle = palette.css("lapis-700");
   ctx.globalAlpha = 0.5;
   ctx.lineWidth = 2;
@@ -233,7 +220,6 @@ export function drawCardBack(ctx: Context, palette: Palette, tier: number): void
   ctx.lineWidth = 2;
   roundedRect(ctx, w * 0.09, w * 0.09, w * 0.82, h - w * 0.18, radius * 0.5);
   ctx.stroke();
-  // The tier as gold gems across the middle.
   for (let k = 0; k < tier; k += 1) {
     drawGem(ctx, palette, "gold", w / 2 + (k - (tier - 1) / 2) * w * 0.2, h / 2, w * 0.16);
   }
@@ -253,7 +239,6 @@ export function drawNoble(ctx: Context, palette: Palette, noble: Noble): void {
   face.addColorStop(1, palette.css("noble-face"));
   ctx.fillStyle = face;
   ctx.fill();
-  // A crown.
   ctx.save();
   ctx.translate(s * 0.62, s * 0.3);
   ctx.beginPath();
@@ -277,7 +262,6 @@ export function drawNoble(ctx: Context, palette: Palette, noble: Noble): void {
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillText(String(noble.prestige), s * 0.1, s * 0.22);
-  // Requirements: a little card of each color with its count.
   const needs = BONUS_COLORS.map((color, index) => [color, noble.requirements[index]] as const).filter(([, n]) => n > 0);
   const cw = s * 0.22;
   const ch = cw * 1.3;
@@ -306,7 +290,6 @@ export function drawNoble(ctx: Context, palette: Palette, noble: Noble): void {
   });
 }
 
-// The felt under a warm pool of light, with a fine grain.
 export function drawFelt(ctx: Context, palette: Palette, size: number): void {
   const pool = ctx.createRadialGradient(size / 2, size * 0.47, size * 0.04, size / 2, size / 2, size * 0.5);
   pool.addColorStop(0, palette.css("felt-lit"));
@@ -316,7 +299,7 @@ export function drawFelt(ctx: Context, palette: Palette, size: number): void {
   ctx.fillRect(0, 0, size, size);
   const image = ctx.getImageData(0, 0, size, size);
   const data = image.data;
-  // A fixed generator keeps the grain identical across loads.
+  // Fixed seed: identical grain across loads.
   let seed = 0x2f6b3c1d;
   for (let i = 0; i < data.length; i += 4) {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -328,7 +311,6 @@ export function drawFelt(ctx: Context, palette: Palette, size: number): void {
   ctx.putImageData(image, 0, 0);
 }
 
-// Textures by identity, drawn once: a game shows at most every card once.
 export class Faces {
   private readonly cards = new Map<number, Texture>();
   private readonly backs = new Map<number, Texture>();

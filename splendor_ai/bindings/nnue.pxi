@@ -1,6 +1,4 @@
 cdef extern from "cppsml/arrow/nnue.hpp" namespace "cppsml::arrow":
-    string native_nnue_row_contract "cppsml::arrow::nnue_row_contract" () except +
-    string native_nnue_value_contract "cppsml::arrow::nnue_value_contract" () except +
     void* nnue_row_table_arrow(uint8_t seat_offsets, const string& catalog_path) except +
     void* extract_nnue_rows_arrow(
         void* decision_stream,
@@ -14,7 +12,6 @@ cdef extern from "cppsml/arrow/nnue.hpp" namespace "cppsml::arrow":
         uint32_t max_game_plies,
         const string& weights_path,
     ) except + nogil
-    string native_nnue_choice_row_contract "cppsml::arrow::nnue_choice_row_contract" () except +
     void* nnue_choice_row_table_arrow(uint8_t seat_offsets) except +
     void* extract_nnue_choice_rows_arrow(
         void* decision_stream,
@@ -22,7 +19,6 @@ cdef extern from "cppsml/arrow/nnue.hpp" namespace "cppsml::arrow":
         uint32_t max_game_plies,
         uint8_t seat_offsets,
     ) except + nogil
-    string native_nnue_policy_contract "cppsml::arrow::nnue_policy_contract" () except +
     void* evaluate_nnue_policy_arrow(
         void* decision_stream,
         const string& catalog_path,
@@ -36,7 +32,16 @@ cdef extern from "splendor/contracts.hpp" namespace "splendor":
     const uint8_t kMaxPlayers
 
 
+cdef extern from "cppsml/nnue/rows.hpp" namespace "cppsml":
+    const string_view kNnueRowContract
+
+
+cdef extern from "cppsml/nnue/choice_rows.hpp" namespace "cppsml":
+    const string_view kNnueChoiceRowContract
+
+
 cdef extern from "cppsml/nnue/network.hpp" namespace "cppsml":
+    const string_view kNnueValueContract
     const uint32_t kNnueMaxWidth
     const uint32_t kNnueMaxHidden
 
@@ -48,6 +53,7 @@ cdef extern from "cppsml/nnue/network.hpp" namespace "cppsml":
 
 
 cdef extern from "cppsml/nnue/policy.hpp" namespace "cppsml":
+    const string_view kNnuePolicyContract
     cppclass NnuePolicyQuantization:
         uint8_t fraction_bits
         uint8_t choice_shift
@@ -58,7 +64,7 @@ cdef extern from "cppsml/nnue/policy.hpp" namespace "cppsml":
 cdef extern from *:
     """
     #include "cppsml/nnue/network.hpp"
-    // The float network of one export as borrowed spans over the caller's buffers.
+    // Borrows the caller's buffers.
     static cppsml::NnueQuantization sml_write_nnue_weights(
         const std::string& catalog_path, const std::string& output_path,
         std::uint8_t seat_offsets, std::uint32_t width, std::uint32_t hidden1,
@@ -96,7 +102,6 @@ cdef extern from *:
 cdef extern from *:
     """
     #include "cppsml/nnue/policy.hpp"
-    // The float policy of one export as borrowed spans over the caller's buffers.
     static cppsml::NnuePolicyQuantization sml_write_nnue_policy_weights(
         const std::string& catalog_path, const std::string& output_path,
         std::uint8_t seat_offsets, std::uint32_t width,
@@ -119,19 +124,18 @@ cdef extern from *:
     ) except + nogil
 
 
-NNUE_ROW_CONTRACT = native_nnue_row_contract().decode("ascii")
-NNUE_VALUE_CONTRACT = native_nnue_value_contract().decode("ascii")
-NNUE_CHOICE_ROW_CONTRACT = native_nnue_choice_row_contract().decode("ascii")
-NNUE_POLICY_CONTRACT = native_nnue_policy_contract().decode("ascii")
-# Integer-network shape limits, and the seat offsets a row layout may hold
-# (`NnueRowLayout`): every seat count the engine supports.
+NNUE_ROW_CONTRACT = _ascii(kNnueRowContract)
+NNUE_VALUE_CONTRACT = _ascii(kNnueValueContract)
+NNUE_CHOICE_ROW_CONTRACT = _ascii(kNnueChoiceRowContract)
+NNUE_POLICY_CONTRACT = _ascii(kNnuePolicyContract)
+# Integer-network limits and supported seat counts (`NnueRowLayout`).
 NNUE_MAX_WIDTH = kNnueMaxWidth
 NNUE_MAX_HIDDEN = kNnueMaxHidden
 NNUE_SEAT_OFFSETS = range(kMinPlayers, kMaxPlayers + 1)
 
 
 def _nnue_row_table(str catalog_path, uint8_t seat_offsets):
-    """One record per NNUE table row, in row order: what each row means."""
+    """What each NNUE table row means, in row order."""
     cdef string native_path = catalog_path.encode("utf-8")
     return _export_stream(nnue_row_table_arrow(seat_offsets, native_path)).read_all()
 
@@ -148,7 +152,7 @@ def _extract_nnue_rows_arrow(
     return _export_stream(output)
 
 def _nnue_choice_row_table(uint8_t seat_offsets):
-    """One record per NNUE choice identity row, in row order from the identity base."""
+    """Choice identity rows from the identity base."""
     return _export_stream(nnue_choice_row_table_arrow(seat_offsets)).read_all()
 
 

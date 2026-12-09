@@ -29,10 +29,6 @@ PolicyLaw actor_policy_law(const ActorSource& actor) {
     return PolicyLaw::Leaf;
 }
 
-bool actor_uses_onnx_runtime(const ActorSource& actor) {
-    return std::holds_alternative<EatOnnxActorFiles>(actor.files);
-}
-
 OpenedActor open_actor(const ActorSource& actor, const Catalog& catalog, const ActorRuntime& runtime) {
     return std::visit(
         [&](const auto& files) -> OpenedActor {
@@ -40,7 +36,7 @@ OpenedActor open_actor(const ActorSource& actor, const Catalog& catalog, const A
             if constexpr (std::is_same_v<Files, EatOnnxActorFiles>) {
                 auto evaluator = std::make_shared<EatOnnxSearchEvaluator>(
                     files.graph_path, runtime.onnx_runtime_library, actor.identity, files.law,
-                    catalog, runtime.cuda_feature_threads);
+                    catalog, runtime.cuda_feature_threads, runtime.cpu_inference_threads);
                 const bool exclusive = evaluator->uses_cuda();
                 return {std::move(evaluator), exclusive};
             } else {

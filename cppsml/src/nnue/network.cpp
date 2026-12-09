@@ -33,13 +33,12 @@ void clipped_layer(const std::int8_t* weights, const std::int32_t* bias, std::ui
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-// maddubs saturates adjacent products to int16, but 2 * 127 * [-128, 127]
-// fits exactly. The validated absolute layer bound covers the int32 reductions.
+// maddubs saturates pairs to int16, but 2 * 127 * [-128, 127] fits exactly; the layer bound
+// covers int32 reductions.
 __attribute__((target("avx2")))
 void clipped_layer_avx2(const std::int8_t* weights, const std::int32_t* bias, std::uint32_t units,
                         std::uint32_t inputs, int shift, const std::int8_t* input, std::int8_t* out) {
-    // Reuse each activation vector across four outputs. Horizontal adds reduce the
-    // four dot products together rather than reducing a register per output.
+    // Each activation vector feeds four outputs; horizontal adds reduce them together.
     std::uint32_t unit = 0;
     for (; unit + 4 <= units; unit += 4, weights += 4 * inputs) {
         __m256i sums[4]{};
@@ -128,13 +127,41 @@ NnueWeights quantize_nnue(const NnueFloatWeights& weights) {
     return out;
 }
 
+namespace nnue_internal {
+
 std::int64_t nnue_accumulator_bound(const NnueWeights& weights) {
     return integer_accumulator_bound(NnueRowLayout(weights.seat_offsets), weights.width,
                                      weights.table, weights.bias);
 }
 
-void save_nnue(const NnueWeights& weights, const Catalog& catalog, const std::filesystem::path& path) {
-    NnueNetwork{weights, catalog};  // a file holds only weights a network accepts
+}  // namespace nnue_internal
+
+namespace {
+
+std::int64_t validate_nnue_weights(const NnueWeights& weights) {
+    const Shape shape =
+        shape_of(weights.seat_offsets, weights.width, weights.hidden1, weights.hidden2);
+    require_shape(weights.table.size() == shape.table && weights.bias.size() == shape.bias
+                  && weights.weights1.size() == shape.weights1
+                  && weights.bias1.size() == shape.bias1
+                  && weights.weights2.size() == shape.weights2
+                  && weights.bias2.size() == shape.bias2
+                  && weights.weights3.size() == shape.weights3);
+    if (weights.fraction_bits > kMaxFractionBits
+        || std::any_of(weights.shifts.begin(), weights.shifts.end(),
+                       [](const std::uint8_t shift) { return shift > kMaxShift; })) {
+        throw std::invalid_argument("NNUE weights carry a scale outside the supported range");
+    }
+    const std::int64_t bound = nnue_internal::nnue_accumulator_bound(weights);
+    if (bound > kLaneLimit) {
+        throw std::invalid_argument("the NNUE table can overflow an int16 accumulator");
+    }
+    require_tail_fits(weights);
+    return bound;
+}
+
+void write_nnue_file(
+    const NnueWeights& weights, const Catalog& catalog, const std::filesystem::path& path) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot write " + path.string());
     out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
@@ -157,25 +184,11 @@ void save_nnue(const NnueWeights& weights, const Catalog& catalog, const std::fi
     if (!out) throw std::runtime_error("cannot write " + path.string());
 }
 
+}  // namespace
+
 NnueNetwork::NnueNetwork(NnueWeights weights, Catalog catalog)
     : weights_(std::move(weights)), layout_(weights_.seat_offsets), catalog_(std::move(catalog)) {
-    const Shape shape =
-        shape_of(weights_.seat_offsets, weights_.width, weights_.hidden1, weights_.hidden2);
-    require_shape(weights_.table.size() == shape.table && weights_.bias.size() == shape.bias
-                  && weights_.weights1.size() == shape.weights1
-                  && weights_.bias1.size() == shape.bias1
-                  && weights_.weights2.size() == shape.weights2
-                  && weights_.bias2.size() == shape.bias2
-                  && weights_.weights3.size() == shape.weights3);
-    if (weights_.fraction_bits > kMaxFractionBits
-        || std::any_of(weights_.shifts.begin(), weights_.shifts.end(),
-                       [](const std::uint8_t shift) { return shift > kMaxShift; })) {
-        throw std::invalid_argument("NNUE weights carry a scale outside the supported range");
-    }
-    if (nnue_accumulator_bound(weights_) > kLaneLimit) {
-        throw std::invalid_argument("the NNUE table can overflow an int16 accumulator");
-    }
-    require_tail_fits(weights_);
+    static_cast<void>(validate_nnue_weights(weights_));
 }
 
 NnueNetwork NnueNetwork::load(const std::filesystem::path& path, const Catalog& catalog) {
@@ -219,17 +232,10 @@ NnueNetwork NnueNetwork::load(const std::filesystem::path& path, const Catalog& 
     return NnueNetwork(std::move(weights), catalog);
 }
 
-std::array<std::int32_t, kMaxPlayers> NnueNetwork::scores(const PlayerView& view) const {
-    NnueFrames frames;
-    extract_nnue_rows(view, catalog_, layout_, frames);
-    return scores(frames);
-}
-
 std::array<std::int32_t, kMaxPlayers> NnueNetwork::scores(const NnueFrames& frames) const {
     const std::uint32_t seats = frames.count;
     const std::uint32_t width = weights_.width;
 
-    // Two-seat scoring reads the other frame directly; only larger games need pooled lanes.
     thread_local std::vector<std::int16_t> scratch;
     const std::size_t frame_lanes = static_cast<std::size_t>(seats) * width;
     const std::size_t needed = seats > 2 ? 2 * frame_lanes : frame_lanes;
@@ -242,7 +248,7 @@ std::array<std::int32_t, kMaxPlayers> NnueNetwork::scores(const NnueFrames& fram
                    weights_.fraction_bits, active + static_cast<std::size_t>(frame) * width);
     }
 
-    // The other frames' lanes, pooled: with two seats the other frame itself.
+    // With two seats, the other frame itself.
     if (seats > 2) {
         const std::int32_t others = static_cast<std::int32_t>(seats) - 1;
         for (std::uint32_t lane = 0; lane < width; ++lane) {
@@ -264,8 +270,7 @@ std::array<std::int32_t, kMaxPlayers> NnueNetwork::scores(const NnueFrames& fram
         const std::int16_t* const other = seats == 2
             ? active + static_cast<std::size_t>(1 - frame) * width
             : pooled + static_cast<std::size_t>(frame) * width;
-        // Clipped accumulator lanes lie in [0, 127]. Pack both perspectives once,
-        // then score every unit directly against its contiguous int8 weight row.
+        // Lanes in [0, 127]: pack both perspectives once.
         std::array<std::int8_t, 2 * kNnueMaxWidth> input;
         std::copy_n(own, width, input.begin());
         std::copy_n(other, width, input.begin() + width);
@@ -316,9 +321,9 @@ NnueQuantization write_nnue_weights(
     const std::string& output_path) {
     const Catalog catalog = Catalog::load(catalog_path);
     const NnueWeights integers = quantize_nnue(weights);
-    save_nnue(integers, catalog, output_path);
-    return {integers.fraction_bits, integers.shifts, nnue_accumulator_bound(integers),
-            catalog.payload_sha256()};
+    const std::int64_t bound = validate_nnue_weights(integers);
+    write_nnue_file(integers, catalog, output_path);
+    return {integers.fraction_bits, integers.shifts, bound, catalog.payload_sha256()};
 }
 
 }  // namespace cppsml

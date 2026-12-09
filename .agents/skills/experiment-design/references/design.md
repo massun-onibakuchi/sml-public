@@ -2,6 +2,15 @@
 
 Follow standard scientific practice when designing experiments.
 
+## Prior findings
+
+Before fixing hypotheses, arms or gates, consult `docs/findings/` (see its `AGENTS.md`). Do not
+rerun an ineffective finding without new discriminating evidence or a `Revisit when` trigger
+that holds in full, and name which. When prior evidence makes the requested study a likely dead
+end, say so before designing it. List in the report's `reviewed_findings` only the notes that
+changed a decision, and state how the design treats each (avoids, adopts or re-tests) rather
+than restating it.
+
 For each experiment stage that proceeds, choose a sample size sufficient to resolve its
 intended decision under expected variance.
 

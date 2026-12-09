@@ -1,4 +1,5 @@
 #include "cppsml/eat/features.hpp"
+#include "eat/features_internal.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/common/game.hpp"
 
@@ -19,7 +20,7 @@
 
 namespace {
 
-// Independent restatement of the two-seat entity layout the extractor must produce.
+// Independent restatement of the two-seat layout.
 constexpr std::size_t kSeatColumnBase = 5;
 constexpr std::size_t kZoneColumnBase = 7;
 constexpr std::size_t kTokenColumnBase = 10;
@@ -81,7 +82,6 @@ cppsml::EatFeatureRow extract_generated(
         catalog);
 }
 
-// Each of the first `turns` turns reserves a visible card, its draw made by the episode law.
 splendor::State reserve_for_each_player(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies,
@@ -96,7 +96,7 @@ splendor::State reserve_for_each_player(
         auto chosen = choices.begin();
         if (decision.phase == splendor::DecisionPhase::Main) {
             chosen = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
-                return choice.primary.family == splendor::PrimaryFamily::ReserveVisible;
+                return choice.family() == splendor::PrimaryFamily::ReserveVisible;
             });
             EXPECT_NE(chosen, choices.end());
         }
@@ -106,7 +106,6 @@ splendor::State reserve_for_each_player(
     return decision.state;
 }
 
-// One batch covering market targets, actor-reserve targets and noble choices.
 splendor::State purchasing_actor_state(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies) {
@@ -125,8 +124,7 @@ struct EngineeredPurchase {
     std::array<std::uint8_t, splendor::kTokenColorCount> payment{};
 };
 
-// Gives the actor every bonus of the chosen market card but one per colour and
-// exactly the tokens that close the gap, so its purchase has a known payment.
+// Actor lacks one bonus per colour of the card and holds exactly the gap, so payment is known.
 EngineeredPurchase engineered_purchase(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies) {
@@ -159,8 +157,7 @@ using CandidateEntry = std::tuple<
     std::array<std::int64_t, cppsml::kEatReferenceWidth>,
     std::array<bool, cppsml::kVisibleNobleCount>>;
 
-// Collection order can change candidate order, but not the multiset of rows
-// paired with their targets and eligible nobles.
+// Order-insensitive: collection order may permute candidates.
 std::vector<CandidateEntry> sorted_candidates(const cppsml::EatFeatureRow& features) {
     std::vector<CandidateEntry> entries;
     entries.reserve(features.candidate_action_tokens.size());
@@ -183,8 +180,6 @@ struct ReferenceCoverage {
     std::size_t null_nobles{};
 };
 
-// MAIN rows name their target card and never a selected noble; the eligible set names
-// the canonical noble rows of every noble the primary leaves eligible.
 ReferenceCoverage check_references(
     const splendor::State& state,
     const splendor::Catalog& catalog,
@@ -198,7 +193,7 @@ ReferenceCoverage check_references(
     EXPECT_EQ(features.decision_context, (std::array<float, kEatDecisionContextWidth>{1.0F, 0.0F}));
     const PlayerState& actor = state.players[state.current_player];
     for (std::size_t index = 0; index < choices.size(); ++index) {
-        const Primary& candidate = choices[index].primary;
+        const Primary candidate = choices[index].primary();
         const auto& reference = features.entity_reference_indices[index];
 
         const bool blind = candidate.family == PrimaryFamily::ReserveBlind;
@@ -206,7 +201,6 @@ ReferenceCoverage check_references(
             reference[0] != kEatNullReference, candidate.target_card_id.has_value() || blind)
             << "target reference presence for candidate " << index;
         if (blind) {
-            // The tier summary the draw comes from, and nothing else about the deck.
             const auto row_index = static_cast<std::size_t>(reference[0]);
             EXPECT_EQ(row_index, kTierRowBase + *candidate.source_tier - 1);
             EXPECT_FLOAT_EQ(
@@ -245,7 +239,6 @@ ReferenceCoverage check_references(
                 const CardZone zone = in_market ? CardZone::Market : CardZone::Reserve;
                 EXPECT_FLOAT_EQ(
                     row[kEatZoneColumnBase + static_cast<std::size_t>(zone)], 1.0F);
-                // A reserved card carries its owner's relative seat: the actor's own.
                 EXPECT_FLOAT_EQ(row[kSeatColumnBase], in_reserve ? 1.0F : 0.0F);
                 EXPECT_FLOAT_EQ(row[kSeatColumnBase + 1], 0.0F);
                 for (std::size_t tier = 0; tier < kTierCount; ++tier) {
@@ -270,12 +263,11 @@ ReferenceCoverage check_references(
         const auto& eligible = features.eligible_nobles[index];
         const std::size_t count = static_cast<std::size_t>(
             std::count(eligible.begin(), eligible.end(), true));
-        EXPECT_EQ(count, static_cast<std::size_t>(std::popcount(choices[index].eligible_nobles)));
+        EXPECT_EQ(count, static_cast<std::size_t>(std::popcount(choices[index].eligible_nobles())));
         if (count == 0) ++coverage.null_nobles;
         for (std::uint8_t slot = 0; slot < kVisibleNobleCount; ++slot) {
-            if (!contains(choices[index].eligible_nobles, slot)) continue;
+            if (!contains(choices[index].eligible_nobles(), slot)) continue;
             const Noble& noble = catalog.noble(*state.noble_ids[slot]);
-            // Exactly one eligible canonical row carries this noble's requirements.
             std::size_t matches = 0;
             for (std::size_t row = 0; row < kVisibleNobleCount; ++row) {
                 if (!eligible[row]) continue;
@@ -344,8 +336,7 @@ TEST(EatFeaturesTest, EncodesInitialStateEntityLayout) {
             0);
     }
 
-    // Bank, two players, twelve market cards, three nobles and three tier summaries;
-    // the 78 unknown cards are pool members, not rows.
+    // 78 unknown cards are pool members, not rows.
     EXPECT_EQ(
         std::count(features.entity_masks.begin(), features.entity_masks.end(), true),
         21);
@@ -413,12 +404,12 @@ TEST(EatFeaturesTest, EncodesNetTokenDeltaOnRawEngineValues) {
     const State& state = engineered.state;
     const std::vector<TurnChoice> choices = main_choices(state, max_game_plies, catalog);
     const auto found = std::find_if(choices.begin(), choices.end(), [&](const auto& choice) {
-        return choice.primary.family == PrimaryFamily::BuyVisible
-            && choice.primary.target_card_id == engineered.card_id;
+        return choice.family() == PrimaryFamily::BuyVisible
+            && choice.target_card_id() == engineered.card_id;
     });
     ASSERT_NE(found, choices.end());
-    const Primary* purchase = &found->primary;
-    EXPECT_EQ(purchase->payment, engineered.payment);
+    const Primary purchase = found->primary();
+    EXPECT_EQ(purchase.payment, engineered.payment);
     EXPECT_NE(
         std::count(engineered.payment.begin(), engineered.payment.end(), 0),
         static_cast<std::ptrdiff_t>(kTokenColorCount));
@@ -440,19 +431,18 @@ TEST(EatFeaturesTest, EncodesNetTokenDeltaOnRawEngineValues) {
         0.0F);
     for (std::size_t color = 0; color < kTokenColorCount; ++color) {
         const float net = static_cast<float>(
-            static_cast<int>(purchase->token_delta[color])
-            - static_cast<int>(purchase->payment[color]));
+            static_cast<int>(purchase.token_delta[color])
+            - static_cast<int>(purchase.payment[color]));
         EXPECT_FLOAT_EQ(row[kEatNetTokenColumnBase + color], net / 7.0F)
             << "purchase net token delta for color " << color;
     }
 
-    // A take never carries payment, so its gained tokens pin the shared token
-    // scale that makes the raw-unit subtraction meaningful.
+    // Takes carry no payment, pinning the shared token scale.
     const auto take_choice = std::find_if(choices.begin(), choices.end(), [](const auto& choice) {
-        return choice.primary.family == PrimaryFamily::Take;
+        return choice.family() == PrimaryFamily::Take;
     });
     ASSERT_NE(take_choice, choices.end());
-    const Primary* take = &take_choice->primary;
+    const Primary take = take_choice->primary();
     const auto& take_row = features.candidate_action_tokens[
         static_cast<std::size_t>(std::distance(choices.begin(), take_choice))];
     EXPECT_FLOAT_EQ(
@@ -461,8 +451,8 @@ TEST(EatFeaturesTest, EncodesNetTokenDeltaOnRawEngineValues) {
         1.0F);
     std::size_t gained = 0;
     for (std::size_t color = 0; color < kTokenColorCount; ++color) {
-        const int net = static_cast<int>(take->token_delta[color])
-            - static_cast<int>(take->payment[color]);
+        const int net = static_cast<int>(take.token_delta[color])
+            - static_cast<int>(take.payment[color]);
         EXPECT_FLOAT_EQ(
             take_row[kEatNetTokenColumnBase + color], static_cast<float>(net) / 7.0F)
             << "take net token delta for color " << color;
@@ -486,7 +476,7 @@ TEST(EatFeaturesTest, MapsCandidateFamiliesToEffectTypes) {
     std::size_t blinds = 0;
     std::size_t resource_only = 0;
     for (std::size_t index = 0; index < choices.size(); ++index) {
-        const PrimaryFamily family = choices[index].primary.family;
+        const PrimaryFamily family = choices[index].family();
         const auto& row = features.candidate_action_tokens[index];
         const bool buy = family == PrimaryFamily::BuyVisible
             || family == PrimaryFamily::BuyReserved;
@@ -503,12 +493,11 @@ TEST(EatFeaturesTest, MapsCandidateFamiliesToEffectTypes) {
             row[kEatEffectColumnBase
                 + static_cast<std::size_t>(CandidateEffect::ResourceOnly)],
             buy || reserve ? 0.0F : 1.0F) << "candidate " << index;
-        // A blind reservation is a reservation whose target is its tier's summary row.
         const auto& references = features.entity_reference_indices[index];
         if (blind) {
             EXPECT_EQ(
                 references[kEatTargetReference],
-                static_cast<std::int64_t>(kTierRowBase + *choices[index].primary.source_tier - 1))
+                static_cast<std::int64_t>(kTierRowBase + *choices[index].source_tier() - 1))
                 << "candidate " << index;
         }
         if (family == PrimaryFamily::BuyVisible) ++buy_visible;
@@ -599,6 +588,42 @@ TEST(EatFeaturesTest, RemapsReferencesUnderCollectionOrderAndSeatSwap) {
     EXPECT_EQ(sorted_candidates(relative), sorted_candidates(original));
 }
 
+TEST(EatFeaturesTest, TrajectoryIdsNameTheActualFeatureRowsIncludingOtherVisibleReserves) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr std::uint32_t plies = 60;
+    State state = reserve_for_each_player(catalog, plies, 2 * cppsml::kPlayerCount);
+    const auto other = next_seat(state, state.current_player);
+    // Public and private reserve in one opponent block, slots out of order.
+    state.players[other].reserves[0]->concealed = true;
+    std::swap(state.players[other].reserves.front(), state.players[other].reserves.back());
+    const auto decision = main_decision(state);
+    const auto view = observe_actor(decision);
+    const auto ids = eat_target_ids(view, catalog);
+    const auto features = extract_generated(state, plies, catalog);
+    const auto& cards = eat_pool_card_tokens(catalog);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto entity = i + kEatMarketRowBase;
+        const auto& row = features.entity_tokens[entity];
+        const bool hidden =
+            entity >= internal::eat_reserve_row_base(1) && row[kEatConcealedColumn] != 0;
+        if (!features.entity_masks[entity] || hidden) {
+            EXPECT_EQ(ids[i], -1) << entity;
+        } else if (entity >= kEatNobleRowBase && entity < kEatReserveRowBase) {
+            ASSERT_GE(ids[i], 0);
+            const auto& req = catalog.noble(ids[i]).requirements;
+            for (std::size_t c = 0; c < req.size(); ++c) EXPECT_FLOAT_EQ(row[kEatRequirementColumnBase + c], req[c] / 7.0F);
+        } else {
+            ASSERT_GE(ids[i], 0);
+            // Compare against the id-indexed pool table, independent of ranking.
+            const auto& card = cards.at(ids[i]);
+            EXPECT_EQ(row[kEatPrestigeColumn], card[kEatPrestigeColumn]);
+            EXPECT_TRUE(std::equal(row.begin() + kEatTierColumnBase, row.begin() + kEatRequirementColumnBase,
+                                   card.begin() + kEatTierColumnBase)) << entity;
+        }
+    }
+}
+
 TEST(EatFeaturesTest, DistinguishesEqualSizeDeckCompositions) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -667,9 +692,6 @@ TEST(EatFeaturesTest, OrdersEntityBlocksCanonicallyAndMasksOnlyOccupiedRows) {
     EXPECT_EQ(reordered.entity_masks, features.entity_masks);
 }
 
-// A CLEANUP decision encodes the actual post-refill state, its phase, and one
-// `resource_only` row per joint cleanup: the negative return and the chosen noble's
-// canonical row, never an eligible set.
 TEST(EatFeaturesTest, EncodesCleanupRowsWithTheirChosenNoble) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -678,7 +700,7 @@ TEST(EatFeaturesTest, EncodesCleanupRowsWithTheirChosenNoble) {
     const Decision root = main_decision(state);
     const std::vector<TurnChoice> mains = main_choices(state, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const auto& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_NE(reserve, mains.end());
     const MainOutcome outcome = apply_main(root, *reserve, max_game_plies, catalog);
@@ -701,19 +723,17 @@ TEST(EatFeaturesTest, EncodesCleanupRowsWithTheirChosenNoble) {
         for (std::size_t color = 0; color < kTokenColorCount; ++color) {
             EXPECT_FLOAT_EQ(
                 row[kEatNetTokenColumnBase + color],
-                -static_cast<float>(cleanups[index].returned[color]) / 7.0F);
+                -static_cast<float>(cleanups[index].returned(color)) / 7.0F);
         }
         EXPECT_EQ(features.entity_reference_indices[index][0], kEatNullReference);
         EXPECT_EQ(
             features.eligible_nobles[index], (std::array<bool, kVisibleNobleCount>{}));
-        ASSERT_TRUE(cleanups[index].noble_slot.has_value());
+        ASSERT_TRUE(cleanups[index].noble_slot().has_value());
         const std::int64_t noble = features.entity_reference_indices[index][1];
         ASSERT_GE(noble, static_cast<std::int64_t>(kEatNobleRowBase));
         nobles.insert(noble);
     }
     EXPECT_EQ(nobles.size(), cleanups.size());
-    // The reserved card is a new reserve row; the refilled card is on the market and has
-    // left the unknown pool.
     const EatFeatureRow before = extract_generated(state, max_game_plies, catalog);
     EXPECT_EQ(
         std::count(features.entity_masks.begin(), features.entity_masks.end(), true),
@@ -723,9 +743,7 @@ TEST(EatFeaturesTest, EncodesCleanupRowsWithTheirChosenNoble) {
         std::count(before.unknown_cards.begin(), before.unknown_cards.end(), true));
 }
 
-// A row reused across extractions, as the search evaluator reuses its buffer, holds
-// exactly what a fresh extraction writes: nothing of a wider MAIN, a CLEANUP of the
-// other phase, or poisoned storage survives.
+// Reused rows must equal fresh extraction (no residue from wider MAIN, CLEANUP or poison).
 TEST(EatFeaturesTest, ReusedRowMatchesFreshExtraction) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -734,7 +752,7 @@ TEST(EatFeaturesTest, ReusedRowMatchesFreshExtraction) {
     const Decision root = main_decision(state);
     const std::vector<TurnChoice> mains = main_choices(state, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const auto& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_NE(reserve, mains.end());
     const MainOutcome outcome = apply_main(root, *reserve, max_game_plies, catalog);

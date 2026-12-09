@@ -47,7 +47,6 @@ def lightning_precision(resolved_run: Mapping[str, Any], device_type: str) -> st
 
 @contextmanager
 def deterministic_evaluation(device_type: str):
-    """Temporarily apply the flags used by ``Trainer(deterministic=True)``."""
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
     previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     previous_benchmark = torch.backends.cudnn.benchmark
@@ -70,18 +69,12 @@ def deterministic_evaluation(device_type: str):
 
 
 def evaluation_autocast(resolved_run: Mapping[str, Any], device_type: str):
-    """The forward context a Trainer at the run's precision would apply.
-
-    An evaluation path that skips it reports a checkpoint's metrics from a
-    different numeric execution than the run declares, so its aggregate and
-    per-row readouts of the same weights disagree.
-    """
+    """The run's Trainer autocast, so aggregate and per-row metrics agree."""
     dtype = _AUTOCAST_DTYPES.get(lightning_precision(resolved_run, device_type))
     if dtype is None or device_type not in {"cpu", "cuda"}:
         return nullcontext()
     if device_type == "cpu":
-        # Lightning transparently converts CPU fp16-mixed to bf16-mixed because
-        # CPU AMP has no fp16 support.
+        # Lightning maps CPU fp16-mixed to bf16.
         dtype = torch.bfloat16
     return torch.autocast(device_type=device_type, dtype=dtype, cache_enabled=False)
 

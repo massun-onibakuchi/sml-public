@@ -5,15 +5,25 @@ import { createRepoHooks, type StopContext } from "../../.agents/hooks/agent-hoo
 export default function repoHooks(omp: ExtensionAPI): void {
   const hooks = createRepoHooks((...args) => omp.exec(...args));
 
+  omp.on("session_start", async (_event, ctx) => {
+    await hooks.startSession(ctx.cwd);
+  });
+
+  // Only submitted prompts fire input; stop-hook continuations bypass it.
+  omp.on("input", async (_event, ctx) => {
+    await hooks.startTurn(ctx.cwd, ctx.sessionManager?.getSessionId?.() ?? "");
+  });
+
   omp.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash") return;
-    const reason = await hooks.beforeBash(ctx.cwd, event.toolCallId, event.input, ctx.sessionManager?.getSessionId?.());
+    const reason = await hooks.beforeBash(ctx.cwd, event.input);
     if (reason) return { block: true, reason };
   });
 
-  omp.on("tool_result", async event => {
-    const prompt = await hooks.afterBash(event.toolCallId, event.isError);
-    if (prompt) omp.sendUserMessage(prompt, { deliverAs: "followUp" });
+  omp.on("tool_result", async (event, ctx) => {
+    if (event.isError) return;
+    const advice = await hooks.afterEdit(ctx.cwd, event.toolName, event.input);
+    if (advice) return { additionalContext: advice };
   });
 
   const stops = new WeakMap<object, { context: StopContext; messages: string[]; blocked: boolean }>();
@@ -36,8 +46,8 @@ export default function repoHooks(omp: ExtensionAPI): void {
       stop.blocked ||= finding.kind === "block";
     });
   }
-  // Keep checks in separate handlers (OMP times them individually), but return
-  // one result so a blocker cannot swallow a resource monitor's advisory.
+  // Separate handlers preserve per-check timing; a combined result keeps blockers from masking
+  // monitor advisories.
   omp.on("session_stop", event => {
     const stop = stops.get(event);
     if (!stop?.messages.length) return;

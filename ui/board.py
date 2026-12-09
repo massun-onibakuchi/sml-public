@@ -1,4 +1,4 @@
-"""The LAPIS board: the `splendor_play` host with this setup's actor agents and board."""
+"""The LAPIS board: the `splendor_play` host with this setup's actor agents."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def make_board_server(
     port: int,
     catalog_path: str | Path = STANDARD_CATALOG,
 ) -> BoardServer:
-    """Bind the LAPIS board on an IPv4 loopback address; port 0 picks a free one."""
+    """Bind on IPv4 loopback; port 0 picks a free one."""
     runtime = (
         str(runtime_library())
         if any(actor.artifact.uses_onnx_runtime for actor in setup.actors) else ""

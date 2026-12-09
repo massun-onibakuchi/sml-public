@@ -1,0 +1,13 @@
+contract: sml-start-state-sampling-v1
+start_source: {kind: initial_setup}
+sampling_root: 20261129
+trajectory_count: 32
+max_game_plies: 160
+min_rollout_plies: 4
+max_start_ply: 32
+behaviors:
+  - policy: {contract: sml-point-rush-policy-v2, output_temperature: 1.0}
+    weight: 1
+max_uniform_mix: 0.0
+strata:
+  - {leader_prestige: [0, 22], candidate_count: [1, 65535], weight: 1}

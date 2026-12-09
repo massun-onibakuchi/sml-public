@@ -22,15 +22,11 @@ namespace {
 
 using arrow_internal::allocate;
 using arrow_internal::ArrayGuard;
-using arrow_internal::BatchList;
 using arrow_internal::check;
 using arrow_internal::DecisionBatches;
-using arrow_internal::SchemaGuard;
 
 constexpr std::size_t kMinRowsPerThread = 256;
-// Rows are claimed in chunks so faster cores take more of them. A chunk starts at a
-// multiple of 8 rows, so the per-row entity-mask and pool bits of concurrent chunks never
-// share a bitmap byte.
+// Chunked for load balance; multiple of 8 so concurrent chunks never share a bitmap byte.
 constexpr std::size_t kChunkRows = 64;
 static_assert(kChunkRows % 8 == 0);
 constexpr std::size_t kEntityValueCount = kEatEntityCount * kEatEntityWidth;
@@ -39,7 +35,6 @@ using DecisionContext = decltype(EatFeatureRow::decision_context);
 static_assert(sizeof(EntityTokens) == kEntityValueCount * sizeof(float));
 static_assert(sizeof(DecisionContext) == kEatDecisionContextWidth * sizeof(float));
 
-// Field order of `configure_eat_feature_schema`.
 enum Field : std::size_t {
     kEntityTokens,
     kEntityMasks,
@@ -51,10 +46,11 @@ enum Field : std::size_t {
     kUnknownCards,
 };
 
-std::size_t select_worker_count(const std::size_t batch_rows) {
-    const unsigned hardware = std::thread::hardware_concurrency();
-    const std::size_t max_workers = hardware > 0 ? static_cast<std::size_t>(hardware) : 1;
-    return std::max<std::size_t>(1, std::min(max_workers, batch_rows / kMinRowsPerThread));
+std::size_t select_helper_count(const std::size_t batch_rows, const std::size_t chunks) {
+    if (chunks <= 1 || batch_rows < 2 * kMinRowsPerThread) return 0;
+    const std::size_t workers = std::min(
+        internal::threads_per_worker(1), std::min(chunks, batch_rows / kMinRowsPerThread));
+    return workers > 1 ? workers - 1 : 0;
 }
 
 std::int32_t offset_of(const std::size_t value) {
@@ -78,7 +74,6 @@ void finish_fixed_list(ArrowArray* list, const std::size_t rows, const std::size
     list->children[0]->length = static_cast<std::int64_t>(rows * width);
 }
 
-// One chunk's candidates in row order; the merge places them after earlier chunks'.
 struct ChunkCandidates {
     std::vector<std::array<float, kEatCandidateWidth>> tokens;
     std::vector<std::array<std::int64_t, kEatReferenceWidth>> references;
@@ -91,7 +86,8 @@ ArrowArray extract_batch(
     const ArrowSchema& schema,
     const DecisionBatches& decisions,
     const Catalog& catalog,
-    const std::uint32_t max_game_plies) {
+    const std::uint32_t max_game_plies,
+    std::unique_ptr<TaskPool>& pool) {
     const std::size_t rows = decisions.rows();
     ArrayGuard array;
     ArrowError error{};
@@ -113,12 +109,22 @@ ArrowArray extract_batch(
     finish_fixed_list(fields[kDecisionContext], rows, kEatDecisionContextWidth);
 
     const std::size_t chunks = (rows + kChunkRows - 1) / kChunkRows;
-    TaskPool pool(std::min(select_worker_count(rows), chunks) - 1);
+    const std::size_t helpers = select_helper_count(rows, chunks);
+    if (helpers > 0 && !pool) {
+        pool = std::make_unique<TaskPool>(internal::threads_per_worker(1) - 1);
+    }
+    const auto run_chunks = [&](auto&& body) {
+        if (helpers > 0) {
+            pool->for_each(chunks, std::forward<decltype(body)>(body));
+        } else {
+            for (std::size_t chunk = 0; chunk < chunks; ++chunk) body(chunk);
+        }
+    };
     std::vector<ChunkCandidates> chunk_candidates(chunks);
     std::vector<std::size_t> row_candidates(rows);
-    pool.for_each(chunks, [&](const std::size_t chunk) {
+    run_chunks([&](const std::size_t chunk) {
         ChunkCandidates& out = chunk_candidates[chunk];
-        // Recycled across chunks: a refill overwrites choices in place without allocating.
+        // Reused across chunks to avoid allocation.
         thread_local std::vector<TurnChoice> choices;
         const std::size_t row_end = std::min((chunk + 1) * kChunkRows, rows);
         for (std::size_t row = chunk * kChunkRows; row < row_end; ++row) {
@@ -181,7 +187,7 @@ ArrowArray extract_batch(
     keys->length = static_cast<std::int64_t>(candidates);
     key_offsets[0] = 0;
 
-    pool.for_each(chunks, [&](const std::size_t chunk) {
+    run_chunks([&](const std::size_t chunk) {
         const ChunkCandidates& in = chunk_candidates[chunk];
         const std::size_t first = candidate_base[chunk];
         if (in.tokens.empty()) return;
@@ -197,7 +203,7 @@ ArrowArray extract_batch(
                 static_cast<std::int32_t>(key_base[chunk] + in.key_ends[index]);
         }
     });
-    // Eligible-noble rows are 3 bits wide, so chunks' ranges share bytes: pack serially.
+    // 3-bit rows straddle bytes across chunks: pack serially.
     std::size_t bit = 0;
     for (const ChunkCandidates& in : chunk_candidates) {
         for (const auto& eligible : in.eligible) {
@@ -208,7 +214,7 @@ ArrowArray extract_batch(
         }
     }
 
-    check(ArrowArrayFinishBuilding(&array.value, NANOARROW_VALIDATION_LEVEL_FULL, &error),
+    check(ArrowArrayFinishBuildingDefault(&array.value, &error),
           "finish EAT feature array");
     ArrowArray finished{};
     ArrowArrayMove(&array.value, &finished);
@@ -225,16 +231,13 @@ void* extract_eat_feature_arrow(
     if (max_game_plies == 0) {
         throw std::invalid_argument("max_game_plies must be positive");
     }
-    DecisionBatches decisions(decision_stream);
-    SchemaGuard feature_schema;
-    arrow_internal::configure_eat_feature_schema(&feature_schema.value);
-    BatchList batches;
-    while (decisions.next()) {
-        batches.arrays.push_back(ArrowArray{});
-        batches.arrays.back() =
-            extract_batch(feature_schema.value, decisions, catalog, max_game_plies);
-    }
-    return arrow_internal::release_batches(feature_schema.value, batches, "EAT feature");
+    std::unique_ptr<TaskPool> pool;
+    return arrow_internal::map_decision_batches(
+        decision_stream, arrow_internal::configure_eat_feature_schema,
+        [&](const ArrowSchema& schema, const DecisionBatches& decisions) {
+            return extract_batch(schema, decisions, catalog, max_game_plies, pool);
+        },
+        "EAT feature");
 }
 
 }  // namespace cppsml::arrow

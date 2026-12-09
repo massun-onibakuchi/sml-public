@@ -1,31 +1,6 @@
-"""Kaggle saved-run entry that runs one Python command of the first staged tree.
-
-Stage it with `prepare.py --entry scripts/kaggle/python_entry.py`; each `--entry-arg` is one
-argument of the command, after placeholder substitution: `{input:NAME}` is a bundled
-or attached input, `{output}` the saved output directory and `{tree}` the first tree.
-An input named `restore` is copied into the output first. Use `--input restore=LOCAL_DIR`
-or `--kernel-output restore=OWNER/SLUG:sml-run` to resume from a saved output. For example,
-PPO from the incumbent:
-
-    uv run python scripts/kaggle/prepare.py --owner O --slug sml-ppo-p0-1 --tree sml=WORKTREE \\
-        --input run=examples/u-ppo.json --input checkpoint=CHECKPOINT_DIR --input onnx=ONNX_DIR \\
-        [--input restore=EARLIER_OUTPUT] --entry scripts/kaggle/python_entry.py \\
-        --entry-arg=-m --entry-arg=splendor_ai --entry-arg=ppo --entry-arg=--request --entry-arg={input:run} \\
-        --entry-arg=--run-root --entry-arg={output}/runs \\
-        --entry-arg=--locate --entry-arg=CHECKPOINT_SHA256={input:checkpoint} \\
-        --entry-arg=--locate --entry-arg=ONNX_SHA256={input:onnx} \\
-        --entry-arg=--catalog --entry-arg={tree}/cppsml/data/sml-standard-catalog-v1/catalog.json \\
-        --entry-arg=--device-type --entry-arg=cuda --entry-arg=--stop-after --entry-arg=25 \\
-        --device tensorrt --output STAGING
-
-Trees hold only the package sources, so a study's scripts (`artifacts/experiments/<study>/
-scripts`) ride as an input directory and run through this entry:
-`--input scripts=artifacts/experiments/<study>/scripts --entry-arg={input:scripts}/run.py`.
-Use this wrapper for study scripts that need sibling files via `__file__`. It also works
-as `--native-entry` for study scripts that do not need the built Python package.
-
-Kaggle's 12-hour limit bounds one run; size `--stop-after` blocks for it.
-"""
+"""Run one Python command in the first staged tree. Each --entry-arg supplies one argument;
+{input:NAME}, {output}, and {tree} resolve on the host. Use restore=LOCAL_DIR or
+restore=OWNER/SLUG:sml-run to resume from saved output."""
 from __future__ import annotations
 
 import json
@@ -37,7 +12,6 @@ import sys
 from pathlib import Path
 
 _PLACEHOLDER = re.compile(r"\{(input:[a-z][a-z0-9_-]*|output|tree)\}")
-# Files `workload.py` writes into the output before the entry runs.
 _WORKLOAD_EVIDENCE = {"runtime-probe.json"}
 
 
@@ -62,7 +36,7 @@ def main() -> None:
     output = Path(os.environ["SML_OUTPUT"])
     tree = Path(next(iter(trees.values())))
     if "restore" in inputs:
-        # The workload's own evidence (this host's runtime probe) is not run state.
+        # Keep this host's runtime probe when restoring run state.
         restore = Path(inputs["restore"])
         shutil.copytree(
             restore, output, dirs_exist_ok=True,

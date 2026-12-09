@@ -1,7 +1,5 @@
-// Compile the 3D table's pieces (pieces/pieces.mjs) with three-live's authoring runtime and
-// CAD plugin into one GLB of named meshes; three-live validates the scene's quotas on export.
-// `node scripts/build-pieces.mjs [OUT]` writes build/pieces/pieces.glb by default; build.mjs
-// calls `compilePieces` itself.
+// Compiles pieces/pieces.mjs into one GLB: `node scripts/build-pieces.mjs [OUT]` (default
+// build/pieces/pieces.glb).
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -10,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { buildPieces, PIECE_NAMES } from "../pieces/pieces.mjs";
 
 const web = join(dirname(fileURLToPath(import.meta.url)), "..");
-// The CommonJS builds: the package's ES builds lack a module type, which Node warns about.
+// CommonJS builds: the ES builds lack a module type, which Node warns about.
 const require = createRequire(import.meta.url);
 const { THREE } = require("three-live/author");
 const { installCadExtension } = require("three-live/cad");

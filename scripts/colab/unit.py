@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
-"""Run one campaign unit's command on a bootstrapped host and publish its durable outputs.
-
-    python unit.py --base BASE --unit-id ID --seconds S [--provider cuda|cuda-fp16|tensorrt|cpu]
-        [--partial-ok] -- PROGRAM ARGS...
-
-``BASE`` holds ``repo/`` (``host.py``), ``work/`` and ``units/<unit>/work`` snapshots of
-already published units. The command runs from ``repo/`` with ``{python}``, ``{repo}`` and
-``{work}`` in its arguments replaced by the venv interpreter, the source tree and the work
-tree; every published unit is merged into ``work/`` first. On success the unit's snapshot
-``units/<ID>/work`` receives the files the command added or changed (``scripts/
-experiment_snapshots.py``), which the runner archives and publishes. A command killed at its
-deadline fails the unit, unless ``--partial-ok`` declares that whatever it committed is
-recoverable progress (a resumable run committing atomically): the unit then publishes that
-as ``partial``. A failed attempt keeps its outputs as attempt evidence, never as work.
-Controlled-timeout publication does not survive sudden loss of the host; resumable commands
-bound that loss to the work since their last commit of an earlier published unit.
-"""
+"""Restore published work, run PROGRAM in the repo, and snapshot changed files. {python}, {repo},
+and {work} expand on the host. With --partial-ok, recoverable timeouts may publish partial
+progress."""
 from __future__ import annotations
 
 import argparse
@@ -30,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from experiment_snapshots import durable_files, merge_units, snapshot_delta  # noqa: E402
+from experiment_snapshots import durable_files, merge_units, snapshot_delta
 
 
 def _save(path: Path, value) -> None:
@@ -52,8 +38,8 @@ def _stop(process: subprocess.Popen) -> None:
 
 
 def run_unit(base: Path, unit_id: str, seconds: float, command: list[str], *,
-             provider: str, partial_ok: bool, python: str) -> str:
-    """Run the unit and publish its snapshot; returns the unit status."""
+             provider: str, partial_ok: bool, python: str,
+             input_keys: tuple[str, ...] = ()) -> str:
     repo, work, published = base / "repo", base / "work", base / "units"
     snapshot = published / unit_id
     attempt = snapshot / "receipts" / str(time.time_ns())
@@ -64,8 +50,8 @@ def run_unit(base: Path, unit_id: str, seconds: float, command: list[str], *,
         for placeholder, value in places.items():
             part = part.replace(placeholder, value)
         argv.append(part)
-    record = {"unit_id": unit_id, "argv": argv, "provider": provider, "status": "running",
-              "returncode": None, "wall_seconds": None}
+    record = {"unit_id": unit_id, "argv": argv, "provider": provider, "input_keys": list(input_keys),
+              "status": "running", "returncode": None, "wall_seconds": None}
     _save(receipt, record)
     started = time.monotonic()
     deadline = started + seconds  # restoration time counts against the unit's allowance
@@ -74,8 +60,7 @@ def run_unit(base: Path, unit_id: str, seconds: float, command: list[str], *,
     try:
         work.mkdir(parents=True, exist_ok=True)
         before = merge_units(published, work)
-        # The first unit has no published snapshot, but the host may already have
-        # unpacked several GB of staged inputs. They are not new unit outputs.
+        # Pre-staged inputs are baseline files even without a published snapshot.
         before.update({Path('inputs') / rel: digest
                        for rel, digest in durable_files(work / 'inputs').items()})
         if shutil.which("nvidia-smi"):
@@ -125,13 +110,16 @@ def main() -> None:
     parser.add_argument("--seconds", type=float, required=True)
     parser.add_argument("--provider", choices=("cuda", "cuda-fp16", "tensorrt", "cpu"), default="tensorrt")
     parser.add_argument("--partial-ok", action="store_true")
+    parser.add_argument("--input-key", action="append", default=[],
+                        help="staged or restored GCS object key recorded in execution.json")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("a command follows --")
     status = run_unit(args.base.resolve(), args.unit_id, args.seconds, command,
-                      provider=args.provider, partial_ok=args.partial_ok, python=sys.executable)
+                      provider=args.provider, partial_ok=args.partial_ok, python=sys.executable,
+                      input_keys=tuple(args.input_key))
     if status not in ("succeeded", "partial"):
         raise SystemExit(1)
 

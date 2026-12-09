@@ -1,10 +1,7 @@
-"""Deterministic, nested row subsampling of a prepared cache (sml-cache-sampling-v1).
+"""Deterministic, nested row subsampling (sml-cache-sampling-v1).
 
-Each split may declare an independent ``group_quota`` and/or ``row_budget``. The
-top-level seed is the default; a split may override it when a common holdout must
-remain fixed while training sampling varies by replicate. Hash addresses never
-include quota or budget, so nesting is preserved whenever the effective seed is
-the same.
+A split's seed overrides the top-level one (fixed holdout across replicates). Hashes exclude
+``group_quota``/``row_budget``, so equal seeds nest.
 """
 
 from __future__ import annotations
@@ -67,13 +64,7 @@ def select_retained_rows(
     orientation: np.ndarray,
     decision_ordinal: np.ndarray,
 ) -> np.ndarray:
-    """Return the sml-cache-sampling-v1 retain mask for one split's admissible rows.
-
-    ``sampling`` is the resolved output of :func:`resolve_sampling`.
-    ``start_coordinate``/``orientation``/``decision_ordinal`` are the identity
-    arrays of every row already routed to ``split_name`` (across every source,
-    pooled), in matching row order.
-    """
+    """Retain mask over one split's admissible rows, pooled across sources in matching order."""
     if split_name not in SPLIT_NAMES:
         raise ValueError(f"unknown split: {split_name}")
     row_count = len(start_coordinate)

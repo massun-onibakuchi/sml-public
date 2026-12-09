@@ -8,12 +8,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace cppsml::internal {
 
-// Lossless within one worker's catalog, for validated actor views. Equality compares
-// the words, not a fingerprint. The key owns no dynamic memory or cached hash.
+// Single-allocation shared immutable logit vector (control block + floats in one block).
+struct SharedLogits {
+    std::shared_ptr<const float[]> data;
+    std::uint32_t size{};
+
+    explicit operator bool() const noexcept { return static_cast<bool>(data); }
+    std::span<const float> span() const noexcept { return {data.get(), size}; }
+    float operator[](const std::size_t index) const noexcept { return data[index]; }
+    void reset() noexcept {
+        data.reset();
+        size = 0;
+    }
+};
+
+// Lossless for validated actor views in one catalog; equality compares words, not a
+// fingerprint.
 class ViewKey {
 public:
     explicit ViewKey(const Decision& view);
@@ -30,17 +45,16 @@ private:
 };
 
 struct MemoizedEvaluation {
-    std::shared_ptr<const std::vector<float>> logits;
+    SharedLogits logits;
     std::array<float, kPlayerCount> utility{};
 };
 
-// First evaluator output for each exact view, in insertion order. A new root drops
-// unreachable progress; at the bound the older half goes. Neither operation touches
-// tree statistics or invalidates an entry's policy.
+// First evaluator output per exact view, insertion order. New roots drop unreachable records;
+// at the bound the older half goes. Never touches tree statistics or entry policies.
 class EvaluationMemo {
 public:
     const MemoizedEvaluation* find(const ViewKey& key) const;
-    void insert(const ViewKey& key, const std::shared_ptr<const std::vector<float>>& logits,
+    void insert(const ViewKey& key, const SharedLogits& logits,
                 const SeatUtilities& utility);
     void discard_before(std::uint64_t floor);
 
@@ -53,7 +67,7 @@ private:
     void rebuild_index();
 
     std::vector<Record> records_;
-    // Low half: record position + 1, zero for empty. High half: collision filter only.
+    // Low: record position + 1 (0 empty). High: collision filter.
     std::vector<std::uint32_t> index_;
     std::uint64_t floor_{};
 };

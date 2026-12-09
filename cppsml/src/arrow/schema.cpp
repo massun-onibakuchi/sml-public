@@ -37,8 +37,8 @@ void set_list(
     set_field(schema->children[0], "item", element_type, element_nullable);
 }
 
-// One reserve slot: vacant (null), or a card by tier whose identity is null exactly when
-// the observer cannot see it. `concealed` marks a blind reservation not yet public.
+// Vacant: null; identity null exactly when unseen; `concealed`: blind reservation not yet
+// public.
 void configure_reserve_schema(ArrowSchema* schema) {
     check(ArrowSchemaSetTypeStruct(schema, 3), "ArrowSchemaSetTypeStruct");
     check(ArrowSchemaSetName(schema, "item"), "ArrowSchemaSetName");
@@ -58,8 +58,8 @@ void configure_player_schema(ArrowSchema* schema) {
     configure_reserve_schema(schema->children[5]->children[0]);
 }
 
-// `sml-decision-state-2p-v2`: a state with the knowledge it carries. A decision row stores the
-// acting seat's observation; a start state stores the complete world.
+// `sml-decision-state-2p-v2`: decision rows store the actor's observation, start states the
+// complete world.
 void configure_state_schema(ArrowSchema* schema, const char* name) {
     set_struct(schema, name, 10);
     set_field(schema->children[0], "current_player", NANOARROW_TYPE_UINT8);
@@ -124,8 +124,7 @@ void configure_common_episode_schema(
     set_list(schema->children[8], "purchased_cards", NANOARROW_TYPE_UINT8);
 }
 
-// One staged decision: the acting seat's observation of its state, its target over its
-// legal choices in key order, and its phase, `0` MAIN, `1` CLEANUP.
+// Phase `0` MAIN, `1` CLEANUP; target over legal choices in key order.
 void configure_decision_prefix(
     ArrowSchema* schema,
     const std::int64_t child_count,
@@ -178,8 +177,7 @@ void configure_self_play_decision_fields(
     set_field(schema->children[12], "root_value", NANOARROW_TYPE_FLOAT);
     set_field(schema->children[13], "completed_simulations", NANOARROW_TYPE_UINT32);
     set_list(schema->children[14], "candidate_keys", NANOARROW_TYPE_STRING);
-    // The evaluator's choice-aligned root priors before noise, and the model simulations
-    // the invocation ran: the blind-reserve diagnostics stored targets cannot recover.
+    // Root priors before noise; blind-reserve diagnostics.
     set_list(schema->children[15], "root_priors", NANOARROW_TYPE_FLOAT);
     set_field(schema->children[16], "model_simulations", NANOARROW_TYPE_UINT32);
 }
@@ -188,13 +186,10 @@ void configure_self_play_decision_fields(
 void configure_self_play_decision_schema(ArrowSchema* schema) {
     configure_self_play_decision_fields(schema, 22);
     set_field(schema->children[17], "turn_ordinal", NANOARROW_TYPE_UINT32);
-    // The turn's scheduled playout-cap class, the root's exact resolution, and the
-    // evaluator's root value, which a trajectory consumer reads beside the search value.
     set_field(schema->children[18], "full_search", NANOARROW_TYPE_BOOL);
     set_field(schema->children[19], "root_resolved", NANOARROW_TYPE_BOOL);
     set_field(schema->children[20], "root_evaluator_value", NANOARROW_TYPE_FLOAT);
-    // Each choice's mean backed-up value, null where unvisited: with the visits, the
-    // statistics improvement targets are computed from.
+    // Null where unvisited.
     set_list(schema->children[21], "mean_action_values", NANOARROW_TYPE_DOUBLE, true);
 }
 
@@ -202,16 +197,27 @@ void configure_fixed_state_search_schema(ArrowSchema* schema) {
     configure_self_play_decision_fields(schema, 22, NANOARROW_TYPE_DOUBLE);
     set_list(schema->children[17], "mean_action_values", NANOARROW_TYPE_DOUBLE, true);
     set_field(schema->children[18], "root_evaluator_value", NANOARROW_TYPE_FLOAT);
-    // Each candidate's place in the root decision's action tree (`action_tree`).
     set_list(schema->children[19], "tree_family", NANOARROW_TYPE_UINT8);
     set_list(schema->children[20], "tree_intent", NANOARROW_TYPE_UINT16);
     set_list(schema->children[21], "null_take", NANOARROW_TYPE_BOOL);
 }
 
 void configure_start_state_schema(ArrowSchema* schema) {
-    set_struct(schema, "", 2);
+    set_struct(schema, "", 3);
     set_field(schema->children[0], "start_coordinate", NANOARROW_TYPE_UINT64);
     configure_state_schema(schema->children[1], "state");
+    set_field(schema->children[2], "first_choice", NANOARROW_TYPE_STRING, true);
+}
+
+void configure_fork_source_schema(ArrowSchema* schema) {
+    set_struct(schema, "", 7);
+    set_field(schema->children[0], "episode", NANOARROW_TYPE_UINT64);
+    set_field(schema->children[1], "start_coordinate", NANOARROW_TYPE_UINT64);
+    set_field(schema->children[2], "episode_seed", NANOARROW_TYPE_UINT64);
+    configure_state_schema(schema->children[3], "observation");
+    set_field(schema->children[4], "selected_action_key", NANOARROW_TYPE_STRING);
+    set_field(schema->children[5], "fork", NANOARROW_TYPE_BOOL);
+    set_field(schema->children[6], "first_choice", NANOARROW_TYPE_STRING, true);
 }
 
 void configure_sampled_provenance_schema(ArrowSchema* schema) {

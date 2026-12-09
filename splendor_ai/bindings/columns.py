@@ -1,20 +1,61 @@
-"""Native row gathers over a window of contiguous arrays, without concatenating their storage."""
+"""Row and span gathers over contiguous or segmented native columns."""
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cached_property
 
 import numpy as np
 
 from splendor_ai.bindings._cppsml import _segmented_offsets, _segmented_spans, _segmented_take
 
 
-class SegmentedArray:
-    """One segment array per source as a single row-indexed array, without concatenating.
+class Segments:
+    """Ragged nonempty segments `[offsets[i]:offsets[i + 1])`."""
 
-    Indexing with an integer array gathers each position from its own segment, in the
-    given order, in one native pass; `reshape` folds the trailing axes of every segment
-    alike; `spans` copies whole spans of items, none crossing a segment.
-    """
+    def __init__(self, offsets: np.ndarray) -> None:
+        self.offsets = np.asarray(offsets, np.int64)
+        self.counts = np.diff(self.offsets)
+
+    @cached_property
+    def owner(self) -> np.ndarray:
+        return np.repeat(np.arange(len(self.counts), dtype=np.int64), self.counts)
+
+    def sum(self, values: np.ndarray) -> np.ndarray:
+        return np.add.reduceat(values, self.offsets[:-1]) if len(values) else np.zeros(0)
+
+    def max(self, values: np.ndarray) -> np.ndarray:
+        return np.maximum.reduceat(values, self.offsets[:-1])
+
+    def any(self, values: np.ndarray) -> np.ndarray:
+        return np.logical_or.reduceat(values, self.offsets[:-1]) if len(values) else np.zeros(0, bool)
+
+    def normalise(self, values: np.ndarray) -> np.ndarray:
+        return values / np.maximum(self.sum(values)[self.owner], 1e-300)
+
+    def first_max(self, values: np.ndarray) -> np.ndarray:
+        peak = self.max(values)
+        at = np.where(values >= peak[self.owner], np.arange(len(values)), len(values))
+        return np.minimum.reduceat(at, self.offsets[:-1])
+
+    def log_softmax(self, logits: np.ndarray) -> np.ndarray:
+        shifted = logits - self.max(logits)[self.owner]
+        return shifted - np.log(self.sum(np.exp(shifted)))[self.owner]
+
+
+def span_indices(starts: np.ndarray, lengths: np.ndarray) -> np.ndarray:
+    """Indices of each `start:start + length`, in order."""
+    ends = np.cumsum(lengths)
+    return np.repeat(starts - (ends - lengths), lengths) + np.arange(int(ends[-1]) if ends.size else 0)
+
+
+def bag_offsets(lengths: np.ndarray) -> np.ndarray:
+    """Embedding-bag offsets, without the terminal count."""
+    return np.concatenate([[0], np.cumsum(lengths)[:-1]]).astype(np.int64)
+
+
+class SegmentedArray:
+    """Segments as one row-indexed array, never concatenated; gathers natively; spans
+    never cross segments."""
 
     def __init__(self, parts: Sequence[np.ndarray]) -> None:
         self._parts = tuple(np.ascontiguousarray(part) for part in parts)
@@ -38,7 +79,7 @@ class SegmentedArray:
         return output
 
     def spans(self, starts: np.ndarray, lengths: np.ndarray) -> np.ndarray:
-        """Items `starts[i]:starts[i] + lengths[i]`, span after span, one `memcpy` each."""
+        """Concatenated items `starts[i]:starts[i] + lengths[i]`, one `memcpy` each."""
         starts = np.ascontiguousarray(starts, dtype=np.int64)
         lengths = np.ascontiguousarray(lengths, dtype=np.int64)
         output = np.empty((int(lengths.sum()), *self.shape[1:]), dtype=self.dtype)
@@ -47,8 +88,7 @@ class SegmentedArray:
 
 
 class SegmentedOffsets:
-    """Every segment's offsets array as one offset array over the segments in order, as if
-    the arrays they index were concatenated."""
+    """Segment offsets as one array over the concatenated items."""
 
     def __init__(self, parts: Sequence[np.ndarray]) -> None:
         self._parts = tuple(np.ascontiguousarray(part, dtype=np.uint64) for part in parts)

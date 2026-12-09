@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,7 +24,7 @@ struct PuctRootNoise {
     bool operator==(const PuctRootNoise&) const = default;
 };
 
-// The first `turns` turns of an episode, counted from its start, select at `temperature`.
+// First `turns` episode turns select at `temperature`.
 struct PuctOpeningMoveSelection {
     std::uint32_t turns{};
     double temperature{};
@@ -36,23 +37,17 @@ struct PuctMoveSelection {
     bool operator==(const PuctMoveSelection&) const = default;
 };
 
-// A CLEANUP root searched under this allocation ignores the evaluator's priors: each of
-// its K choices first receives `minimum_visits` forced simulations, then
-// `additional_simulations` follow PUCT under uniform priors. The invocation spends
-// `minimum_visits * K + additional_simulations` in place of `simulation_budget`.
+// CLEANUP root ignores priors: `minimum_visits` forced per choice, then
+// `additional_simulations` under uniform priors; replaces `simulation_budget`.
 struct PuctCleanupAllocation {
     std::uint32_t minimum_visits{};
     std::uint32_t additional_simulations{};
     bool operator==(const PuctCleanupAllocation&) const = default;
 };
 
-// Endgame sure-win proofs (docs/specs/search.md#endgame-proofs), independent of PUCT and
-// Gumbel statistics, within `horizon_turns` completed turns. Each newly expanded non-root
-// entry proves its actor's win, and each root choice that another seat can force a win
-// after it, with `entry_node_budget` generated proof nodes, none when zero. The root seat
-// proves its own win within `root_node_budget`, at least `entry_node_budget` so a root
-// proves whatever its entry proved, and verifies the choice it is about to play within
-// another `root_node_budget`. Only proven outcomes enter the tree.
+// Endgame sure-win proofs (docs/specs/search.md#endgame-proofs) within `horizon_turns`. Entries
+// and root choices get `entry_node_budget` nodes (zero: none); root win proof and played-choice
+// check each get `root_node_budget` >= entry budget.
 struct SearchProofConfig {
     std::uint32_t horizon_turns{};
     std::uint32_t root_node_budget{};
@@ -60,22 +55,65 @@ struct SearchProofConfig {
     bool operator==(const SearchProofConfig&) const = default;
 };
 
-// Null is valid; otherwise the horizon is the solver's, the root budget positive and the
-// entry budget at most the root budget.
+// Null valid; else solver horizon, root budget > 0, entry <= root.
 ValidationResult validate_proof_config(const std::optional<SearchProofConfig>& proof);
 
-// Absolute completed game turns, not the invocation's episode-relative ordinal.
+// Certified own win, else `select(scored)` after excluding choices proven losing within `proof`.
+std::size_t select_proven_choice(
+    const SearchProofConfig& proof,
+    const Catalog& catalog,
+    std::uint32_t max_game_plies,
+    const PlayerView& view,
+    std::span<const TurnChoice> choices,
+    std::span<const float> logits,
+    const std::function<std::size_t(std::span<const float>)>& select);
+
+// Absolute game turns, not episode-relative.
 struct PuctPriorOpening {
     std::uint32_t before_game_ply{};
     double temperature{};
     bool operator==(const PuctPriorOpening&) const = default;
 };
 
-// While the root seat conceals a card, a fixed-budget invocation also runs
-// `model_simulations` model simulations, interleaved with its root simulations (an
-// open-ended one paces them per `simulation_budget` root simulations): they build the
-// other seats' statistics from worlds the public could hold. Zero leaves those seats to
-// their actor-view priors wherever the root seat's card is hidden from them.
+// Root seat's belief over another seat's concealed reserve
+// (docs/specs/search.md#hidden-worlds): nonnegative weight per card id; all-zero or absent
+// draws uniformly. Must depend only on root seat's knowledge and public history.
+struct ConcealedBelief {
+    std::uint8_t seat{};
+    std::uint8_t slot{};
+    std::array<float, kCardCount> weight{};
+    bool operator==(const ConcealedBelief&) const = default;
+};
+
+// Concealed-reserve belief (docs/specs/search.md#belief-tracking): `BeliefTracker` posterior
+// under own policy at `temperature`, mixed with `floor` uniform; `max_concealed` caps the
+// acting seat's concealed count updated by factored posterior conditioning (1..3).
+struct SearchBeliefConfig {
+    double temperature{};
+    double floor{};
+    std::uint8_t max_concealed{1};
+    bool operator==(const SearchBeliefConfig&) const = default;
+};
+
+// Temperature finite >= 0; floor in [0, 1]; max_concealed in [1, kReserveSlotsPerPlayer].
+ValidationResult validate_search_belief(const SearchBeliefConfig& belief);
+
+// World-valued leaves (docs/specs/search.md#world-valued-leaves): `Own` values other seats'
+// leaves from the root's world while it conceals a card; `OwnKnown` does the same while clearing
+// the concealed flag on other seats' revealed reserves (in-distribution for actor-trained nets);
+// `All` also values root-seat leaves. Evaluator must support `reveal`.
+enum class WorldLeaves : std::uint8_t { None, Own, OwnKnown, All };
+
+struct WorldLeafCalibration {
+    double scale{1.0};
+    double bias{};
+    double two_plus_bias{};
+    double progress_bias{};
+    bool operator==(const WorldLeafCalibration&) const = default;
+};
+
+// `model_simulations`: extra simulations from public-consistent worlds, building other seats'
+// statistics while the root conceals a card; zero leaves them at actor-view priors.
 struct PuctSearchConfig {
     std::uint32_t simulation_budget{};
     double c_puct{};
@@ -86,9 +124,11 @@ struct PuctSearchConfig {
     std::optional<PuctCleanupAllocation> cleanup{};
     std::uint32_t model_simulations{};
     std::optional<SearchProofConfig> proof{};
-    // Search prior softmax(logits / T), before root noise.
+    // softmax(logits / T), before root noise.
     double prior_temperature{1.0};
     std::optional<PuctPriorOpening> prior_opening{};
+    WorldLeaves world_leaves{WorldLeaves::None};
+    std::optional<WorldLeafCalibration> world_leaf_calibration{};
     bool operator==(const PuctSearchConfig&) const = default;
 };
 
@@ -106,30 +146,27 @@ using SearchConfig = std::variant<PuctSearchConfig, GumbelSearchConfig>;
 
 ValidationResult validate_search_config(const SearchConfig& config);
 
-// The resolved JSON form of a search configuration: the closed object of its contract,
-// every field typed and bounded (a PUCT `prior_opening` may be absent, reading as null).
-// Every boundary (Python, browser, tools) hands a configuration over in this form and the
-// parser is its one reader; `validate_search_config` then owns the semantics.
-// `search_config_json` writes the canonical form, every member present.
+// Closed JSON contract form; the one parser for all boundaries, semantics in
+// `validate_search_config`. `prior_opening` may be absent (null); `world_leaves` present iff
+// world-valued. `search_config_json` writes canonical form.
 SearchConfig parse_search_config(const splendor::Json& raw);
 splendor::Json search_config_json(const SearchConfig& config);
 
-// The same for the optional members that other configurations share: null or the closed
-// proof object, and null or the closed CLEANUP allocation.
+// Shared optional members: null or closed object.
 std::optional<SearchProofConfig> parse_proof_config(const splendor::Json& raw);
 splendor::Json proof_config_json(const std::optional<SearchProofConfig>& proof);
 std::optional<PuctCleanupAllocation> parse_cleanup_allocation(const splendor::Json& raw);
 splendor::Json cleanup_allocation_json(const std::optional<PuctCleanupAllocation>& cleanup);
+// Null or a valid closed `{temperature, floor}`.
+std::optional<SearchBeliefConfig> parse_search_belief(const splendor::Json& raw);
+splendor::Json search_belief_json(const std::optional<SearchBeliefConfig>& belief);
 
-// Whether `config` can run open-ended invocations (`SearchSession::run_open_ended`,
-// docs/specs/search.md#open-ended-invocations): a valid noise-free PUCT configuration with
-// tree reuse and at most one model simulation per root simulation.
+// Open-ended capable (docs/specs/search.md#open-ended-invocations): valid noise-free PUCT, tree
+// reuse, <= 1 model simulation per root simulation.
 ValidationResult validate_open_ended_search(const SearchConfig& config);
 
-// PUCT clean support (docs/specs/search.md#puct): a root's effective counts are its raw
-// visits when its clean (noise-free) visits `raw_total - noise_total` fall below
-// `max(1, ceil(raw_total / 8))`, otherwise its clean visits. Noise-cleaned training targets
-// apply the same rule to stored root statistics.
+// Clean support (docs/specs/search.md#puct): use raw visits when clean visits fall below
+// `max(1, ceil(raw_total / 8))`. Training targets apply the same rule.
 constexpr bool puct_clean_support_fallback(
     const std::uint64_t raw_total, const std::uint64_t noise_total) noexcept {
     const std::uint64_t ceiling = raw_total / 8 + (raw_total % 8 != 0 ? 1 : 0);
@@ -144,25 +181,21 @@ struct SearchResult {
     std::vector<std::uint64_t> visit_counts;
     std::vector<std::uint64_t> noise_visit_counts;
     std::vector<std::optional<double>> mean_action_values;
-    // The evaluator's root priors, candidate-aligned, before noise or allocation.
+    // Candidate-aligned, before noise/allocation.
     std::vector<float> root_priors;
     float root_evaluator_value{};
     float root_value{};
-    // Root simulations this invocation completed, and model simulations; the latter are
-    // zero whenever the root seat conceals no card.
+    // Model simulations are zero unless the root conceals a card.
     std::uint32_t completed_simulations{};
     std::uint32_t model_simulations{};
     bool reused_tree{};
-    // The root was exactly resolved: some choice wins outright, every choice is exact, or
-    // the root seat's sure win is proven.
+    // Exact: a choice wins outright, all choices exact, or root win proven.
     bool resolved{};
-    // Per candidate: another seat is proven to force a win after it. Such candidates are
-    // neither selected nor taught while some candidate is not.
+    // Proven losing; neither selected nor taught while some candidate is not.
     std::vector<bool> proven_losing;
 };
 
-// Ends an open-ended invocation cooperatively. `request` is safe from any thread; the
-// invocation honours it between simulations, once its root can produce a result.
+// `request` is thread-safe; honoured between simulations once the root can produce a result.
 class SearchStop {
 public:
     void request() noexcept { requested_.store(true, std::memory_order_relaxed); }
@@ -172,25 +205,19 @@ private:
     std::atomic<bool> requested_{false};
 };
 
-// Where an open-ended invocation's root stands among its choices in play (a choice
-// proven losing is out of play while another is not), on backed-up statistics only.
-// The leader holds the most visits, lowest index first, the runner-up the next most. The
-// root is challenged when a choice holding at least `support` of the leader's visits,
-// and at least four, has a greater mean value than the leader.
+// Root standing on backed-up stats, losing choices excluded while others remain. Leader: most
+// visits, lowest index. Challenged: a choice with >= `support` of leader visits (and >= 4) has
+// a higher mean.
 struct RootStanding {
     std::uint64_t leader_visits{};
     std::uint64_t runner_up_visits{};
     bool challenged{};
 };
 
-// An open-ended invocation between two rounds, as its `SearchLimit` sees it: borrowed for
-// the call. `simulations` and `model_simulations` are the ones the invocation completed,
-// `evaluations` the evaluator rows it requested, its root's and deferred priors included,
-// and `calls` the evaluator calls that carried them. `in_flight` root simulations carried
-// over from the last round have not backed up yet, and `headroom` is how many more root
-// visits may start before the visit limit. A resolved root's selection is exact; a root
-// that does not select by visits (a CLEANUP-allocation root selects by value, a positive
-// temperature samples) cannot be judged by its visit standing.
+// Borrowed for the call. `evaluations` counts rows incl. root/deferred priors; `calls`
+// evaluator calls. `in_flight` simulations not yet backed up; `headroom` visits before the
+// limit. Non-visit roots (CLEANUP allocation, positive temperature) cannot be judged by
+// standing.
 class SearchProgress {
 public:
     std::uint64_t simulations{};
@@ -208,11 +235,8 @@ protected:
     ~SearchProgress() = default;
 };
 
-// Ends an open-ended invocation from its own progress, as `SearchStop` ends it from
-// outside. The invocation asks `due` before every round, on its own thread, and ends as
-// `SearchStop` ends it once the answer is yes; it reports `closed` exactly once when it
-// ends, however it ended, with its final progress, so a limit that outlives several
-// invocations over one decision accounts for each one's work.
+// `due` asked before every round on the invocation thread; `closed` reported exactly once with
+// final progress.
 class SearchLimit {
 public:
     virtual bool due(const SearchProgress& progress) = 0;
@@ -222,10 +246,8 @@ protected:
     ~SearchLimit() = default;
 };
 
-// `leaf_batch` is how many PUCT simulations descend together, under virtual visits, before
-// one evaluator call scores their leaves (docs/specs/search.md#leaf-batches); one is the
-// sequential search. It is an execution setting, but above one it changes the trajectory,
-// so comparisons hold it fixed. A Gumbel configuration ignores it.
+// `leaf_batch` (docs/specs/search.md#leaf-batches): simulations per evaluator call under
+// virtual visits; one is sequential. Above one it changes the trajectory; ignored by Gumbel.
 class SearchSession {
 public:
     SearchSession(
@@ -241,20 +263,16 @@ public:
     SearchSession(const SearchSession&) = delete;
     SearchSession& operator=(const SearchSession&) = delete;
 
-    // `root` is the acting seat's own view of its decision; the search never reads
-    // knowledge that seat lacks. `turn_ordinal` is the decision's episode-relative
-    // zero-based turn; a turn's MAIN and CLEANUP share it. It is used solely for move
-    // selection.
+    // `root` is the acting seat's view; never reads knowledge it lacks. `turn_ordinal`:
+    // episode-relative, MAIN and CLEANUP share it; used only for move selection.
     SearchResult run(
         const PlayerView& root,
         std::uint64_t decision_seed,
         std::uint32_t turn_ordinal);
 
-    // An open-ended invocation: noise-free PUCT with tree reuse, simulating past any
-    // budget until `stop` is requested or `limit`, if any, is due, and the root can
-    // produce a result, or until the root's aggregate visits reach `root_visit_limit`.
-    // Its whole tree is retained, so the next invocation may re-root to any observed
-    // descendant or to the same decision. `stop` and `limit` must outlive the call.
+    // Noise-free PUCT with tree reuse; runs until `stop`/`limit` and the root can produce a
+    // result, or `root_visit_limit`. Whole tree retained for re-rooting. `stop` and `limit`
+    // must outlive the call.
     SearchResult run_open_ended(
         const PlayerView& root,
         std::uint64_t decision_seed,

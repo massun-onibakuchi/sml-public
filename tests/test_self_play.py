@@ -28,15 +28,16 @@ from tests.helpers import TRAIN_ONLY_SPLIT, cache_column
 from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
+@pytest.mark.parametrize(
+    "informed",
+    [{}, {"belief": {"temperature": 1.0, "floor": 0.01}, "world_leaves": "own"}],
+    ids=["uniform", "belief-world-leaves"],
+)
 def test_lockstep_concurrency_preserves_discrete_self_play_results(
-    checkpoint, tmp_path: Path
+    checkpoint, tmp_path: Path, informed: dict
 ) -> None:
-    """Execution parallelism does not move any root's discrete search path.
-
-    This is the falsifier for the scheduler's structural claim: seeds stay addressed, no state
-    crosses episodes, and rows are emitted in contract order. The evaluator's floating-point
-    `root_value` may vary slightly with batch shape, which `docs/specs/search.md` does not
-    require to be bit-identical across runtimes or hardware.
+    """Float `root_value` need not be bit-identical (`docs/specs/search.md`); belief
+    trackers are held to the same claim.
     """
     model = export_onnx_model(checkpoint, tmp_path / "generator")
     request = {
@@ -58,11 +59,13 @@ def test_lockstep_concurrency_preserves_discrete_self_play_results(
             "cleanup": None,
             "model_simulations": 8,
             "proof": None,
+            **{k: v for k, v in informed.items() if k == "world_leaves"},
         },
         "playout_cap": None,
         "loop": None,
+        **{k: v for k, v in informed.items() if k == "belief"},
     }
-    executions = [(1, 1), (3, 2), (2, 3)]
+    executions = [(1, 1, False), (3, 2, False), (2, 3, bool(informed))]
     sources = [
         generate_self_play_source(
             request,
@@ -71,13 +74,14 @@ def test_lockstep_concurrency_preserves_discrete_self_play_results(
             catalog_path=CATALOG,
             concurrent_games=concurrent_games,
             parallel_workers=parallel_workers,
+            defer_world_policy=defer,
         )
-        for concurrent_games, parallel_workers in executions
+        for concurrent_games, parallel_workers, defer in executions
     ]
     unbatched = sources[0]
     assert unbatched.episodes.num_rows == 8
     assert read_decisions(unbatched.decision_parts).num_rows > 8
-    # Row order is the source contract's, independent of episode completion order.
+    # Source-contract row order, not completion order.
     assert unbatched.episodes["group_id"].to_pylist() == [0, 0, 1, 1, 2, 2, 3, 3]
     assert unbatched.episodes["orientation"].to_pylist() == [0, 1] * 4
     evaluator_fields = {"root_value", "root_priors", "root_evaluator_value", "mean_action_values"}
@@ -189,7 +193,7 @@ def test_prepared_self_play_rows_retain_optional_root_values(
         [source.root], TRAIN_ONLY_SPLIT, tmp_path / "cache", catalog_path=CATALOG
     )
     assert np.all(cache_column(cache, "has_root_value"))
-    # Only ordinary-terminal games are retained; match rows by their coordinates.
+    # Only ordinary-terminal games are kept; match rows by coordinates.
     decisions = read_decisions(source.decision_parts).select(
         ["group_id", "orientation", "decision_ordinal", "root_value"]
     ).to_pylist()
@@ -259,7 +263,6 @@ def test_playout_cap_shrinks_its_full_search(
     probability: float, fast: dict, message: str
 ) -> None:
     search = resolve_search(_CAPPED_SEARCH)
-    # The largest cap the full search admits resolves to itself.
     largest = {
         "full_search_probability": 0.99,
         "fast_search": {
@@ -337,7 +340,7 @@ def test_playout_cap_draws_turn_classes_searches_fast_turns_cleanly_and_trains_f
             "candidate_count",
         ]
     ).to_pylist():
-        # Every turn draws its class from its turn seed, so MAIN and CLEANUP share it.
+        # Turn class comes from the turn seed, shared by MAIN and CLEANUP.
         observation = row["observation"]
         policy = derive64(
             seeds[(row["group_id"], row["orientation"])],
@@ -350,7 +353,7 @@ def test_playout_cap_draws_turn_classes_searches_fast_turns_cleanly_and_trains_f
         if not row["full_search"]:
             assert row["noise_visit_total"] == 0
             assert row["model_simulations"] <= 1
-            # A fast MAIN spends at most its budget; a fast CLEANUP its one visit per choice.
+            # Fast MAIN stays within budget; fast CLEANUP spends one visit per choice.
             limit = 2 if row["decision_phase"] == 0 else row["candidate_count"]
             assert row["completed_simulations"] <= limit
             fast_cleanup += row["decision_phase"] != 0
@@ -437,7 +440,7 @@ def test_native_search_publishes_self_play_source(
         "start_game_ply",
         "turn_count",
     ]
-    # Two turns reach the cap; a turn's MAIN and CLEANUP share its ordinal.
+    # MAIN and CLEANUP share a turn ordinal.
     assert source.episodes["start_game_ply"].to_pylist() == [0, 0]
     assert source.episodes["turn_count"].to_pylist() == [2, 2]
     for row in read_decisions(source.decision_parts).select(
@@ -445,7 +448,7 @@ def test_native_search_publishes_self_play_source(
     ).to_pylist():
         assert row["turn_ordinal"] == row["observation"]["game_ply"]
     supervised = open_supervised_source(checkpoint.root.parents[1] / "source")
-    # Parquet reads list children back under its compliant name, "element".
+    # Parquet reads list children back as "element".
     search_fields = [
         pa.field(
             "visit_counts",
@@ -504,7 +507,7 @@ def test_native_search_publishes_self_play_source(
         assert len(row["candidate_keys"]) == row["candidate_count"]
         assert len(row["noise_visit_counts"]) == row["candidate_count"]
         assert len(row["root_priors"]) == row["candidate_count"]
-        # A choice has a mean value exactly when the root visited it, on the utility scale.
+        # Mean value exists exactly for visited choices, on the utility scale.
         assert [q is not None for q in row["mean_action_values"]] == [
             visits > 0 for visits in row["visit_counts"]
         ]
@@ -534,8 +537,7 @@ def test_native_search_publishes_self_play_source(
                 ),
             ]
         )
-        # A mid-game start: turn ordinals count from its ply, not from setup. A start is a
-        # complete world, so the observation must name every reserve.
+        # Ordinals count from the start's ply; a start names every reserve.
         decisions = read_decisions(source.decision_parts)
         later = decisions.filter(
             pa.compute.and_(

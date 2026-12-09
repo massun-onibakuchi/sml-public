@@ -1,5 +1,3 @@
-"""Keep ordinary agent Runpod launches on the single-GPU fallback policy."""
-
 from __future__ import annotations
 
 import sys
@@ -7,8 +5,8 @@ from pathlib import Path
 
 from shell_invocations import invocations
 
-# Secure Cloud options observed near or below $0.30/h with at least 16 GB VRAM.
-# This is a hardware policy, not a quote or a forecast of workload throughput.
+# Secure Cloud GPUs with ≥16 GB VRAM observed near or below $0.30/h; neither price quote nor
+# throughput forecast.
 ALLOWED_GPUS = (
     "NVIDIA RTX 2000 Ada Generation",
     "NVIDIA RTX 4000 Ada Generation",

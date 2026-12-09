@@ -1,18 +1,8 @@
 """Self-play PPO: rollouts, recoverable iteration commits and probes.
 
-Iteration `k` plays the actor of commit `k` against itself (both seats train) and, once a
-snapshot pool exists, against uniformly drawn snapshots (only the learner's seat trains),
-the arenas recording the training seats' rows as they play
-([rollout](rollout.py)); updates ([objective](objective.py));
-and publishes commit `k + 1`. A commit is
-one directory written atomically: the learner state (model, optimizer, snapshot pool,
-sampling RNG, the parameter average of a run that averages), the iteration's immutable
-record and the next actor as weights and ONNX, with the averaged actor beside it. Resume
-continues from the newest commit, so an interruption loses at most
-the iteration in flight. Every published actor is both the raw policy and the PUCT
-evaluator. With a reference KL, iteration `k`'s reference is the actor of commit
-`R ⌊k / R⌋`, whose weights stay until the next reset. The rollouts, the snapshot pool and
-the reference read the actor, never its average.
+Iteration `k` plays commit `k`'s actor against itself and drawn snapshots, updates, and atomically
+publishes commit `k + 1`. Rollouts, pool and reference (commit `R ⌊k / R⌋`'s actor) never read the
+average.
 """
 
 from __future__ import annotations
@@ -30,6 +20,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from splendor_ai.actors.published import PublishedActor
 from splendor_ai.bindings import SEARCH_POLICY_CONTRACT, derive64
 from splendor_ai.training.checkpoint import export_onnx_model
 from splendor_ai.eat.actor import OnnxModelArtifact, open_onnx_model
@@ -38,8 +29,8 @@ from splendor_ai.arena.play import RecordedMatchup, play_initial_setups, record_
 from splendor_ai.arena.results import ArenaGames
 from splendor_ai.arena.statistics import pair_statistics
 from splendor_ai.policies.evaluation import raw_policy
-from splendor_ai.artifacts.output import atomic_output, replace_file
-from splendor_ai.artifacts.identity import canonical_json_bytes, sha256_bytes
+from splendor_ai.artifacts.output import atomic_output, replace_json
+from splendor_ai.artifacts.identity import canonical_json_sha256
 from splendor_ai.ppo.contracts import (
     ResolvedPpoRun,
     resolve_ppo_run,
@@ -50,7 +41,7 @@ from splendor_ai.training.optimization import build_adamw
 from splendor_ai.ppo.objective import BehaviorParityError, ppo_update
 from splendor_ai.training.runtime import validate_execution
 
-PPO_ITERATION_CONTRACT = "sml-ppo-iteration-v7"
+_PPO_ITERATION_CONTRACT = "sml-ppo-iteration-v7"
 
 
 @dataclass
@@ -60,7 +51,6 @@ class _Learner:
     iteration: int
     pool: list[int]
     rng: np.random.Generator
-    # The exponential moving average of the model's parameters, when the run averages.
     average: EatPolicyValueModel | None
 
 
@@ -80,10 +70,6 @@ class _Halt(Exception):
         self.evidence = dict(evidence)
 
 
-def _save_json(path: Path, value: Any) -> None:
-    replace_file(path, (json.dumps(value, indent=2) + "\n").encode())
-
-
 def _commit_path(base: Path, index: int) -> Path:
     return base / "commits" / f"{index:05d}"
 
@@ -97,7 +83,7 @@ def _commits(base: Path) -> list[int]:
 
 def _new_learner(resolved: ResolvedPpoRun, device: torch.device) -> _Learner:
     model = copy.deepcopy(resolved.initial_model).to(device)
-    # Fresh moments: a supervised parent's moments belong to a different objective.
+    # Fresh moments: the parent's belong to another objective.
     optimizer = build_adamw(
         model.parameters(), resolved.definition["update"]["adamw"], device_type=device.type
     )
@@ -108,11 +94,9 @@ def _new_learner(resolved: ResolvedPpoRun, device: torch.device) -> _Learner:
     return _Learner(model, optimizer, 0, [], rng, average)
 
 
-def _commit(base: Path, learner: _Learner, record: Mapping[str, Any] | None) -> None:
-    """Publish commit `learner.iteration`: state, the finished iteration's record, the
-    next actor and, when the run averages, the averaged actor, as one directory that
-    appears whole or not at all."""
-    with atomic_output(_commit_path(base, learner.iteration), "PPO commit") as directory:
+def _commit(base: Path, learner: _Learner, record: Mapping[str, Any] | None) -> OnnxModelArtifact:
+    commit_dir = _commit_path(base, learner.iteration)
+    with atomic_output(commit_dir, "PPO commit") as directory:
         state = {
             "model": learner.model.state_dict(), "optimizer": learner.optimizer.state_dict()
         }
@@ -137,10 +121,11 @@ def _commit(base: Path, learner: _Learner, record: Mapping[str, Any] | None) -> 
                 directory / "average-onnx",
             ).artifact_ref
         if record is not None:
-            _save_json(
+            replace_json(
                 directory / "record.json",
                 {**record, "next_actor": actor.artifact_ref, "next_average": average},
             )
+    return OnnxModelArtifact(commit_dir / "actor-onnx", actor.manifest)
 
 
 def _restore(base: Path, learner: _Learner, index: int, device: torch.device) -> None:
@@ -149,8 +134,7 @@ def _restore(base: Path, learner: _Learner, index: int, device: torch.device) ->
     learner.model.load_state_dict(state["model"])
     if learner.average is not None:
         learner.average.load_state_dict(state["average"])
-    # Saved groups carry the writing device's kernel choice; this device's rule applies, and
-    # applying it before the load also places the step counters where that kernel wants them.
+    # This device's kernel rule applies; set before load, it places step counters for that kernel.
     optimizer = state["optimizer"]
     for group in optimizer["param_groups"]:
         group["fused"] = learner.optimizer.defaults["fused"]
@@ -163,12 +147,7 @@ def _restore(base: Path, learner: _Learner, index: int, device: torch.device) ->
     learner.rng.bit_generator.state = saved["rng"]
 
 
-def _actor(base: Path, index: int) -> OnnxModelArtifact:
-    return open_onnx_model(_commit_path(base, index) / "actor-onnx")
-
-
 def _reference_index(run: Mapping[str, Any], iteration: int) -> int | None:
-    """The commit whose actor is iteration `iteration`'s reference, if the run has one."""
     anchor = run["policy"]["reference_kl"]
     if anchor is None:
         return None
@@ -176,11 +155,15 @@ def _reference_index(run: Mapping[str, Any], iteration: int) -> int | None:
 
 
 def _prune(
-    base: Path, learner: _Learner, probe: Mapping[str, Any] | None, reference: int | None
+    base: Path,
+    learner: _Learner,
+    probe: Mapping[str, Any] | None,
+    reference: int | None,
+    actors: dict[int, OnnxModelArtifact],
 ) -> None:
-    """Keep the two newest learner states, and the actors of the pool, of probe
-    iterations, of the next iteration's reference and of the newest commit; averaged
-    actors of probe iterations and of the newest commit; records stay."""
+    """Keep the two newest learner states, every actor or averaged actor still needed, and all
+    records.
+    """
     for index in _commits(base):
         path = _commit_path(base, index)
         if index < learner.iteration - 1:
@@ -190,6 +173,8 @@ def _prune(
         stale = [] if kept or probed else ["actor"]
         if index != learner.iteration and not probed:
             stale.append("average")
+        if "actor" in stale:
+            actors.pop(index, None)
         for name in stale:
             (path / f"{name}.pt").unlink(missing_ok=True)
             if (path / f"{name}-onnx").exists():
@@ -218,12 +203,18 @@ class _Run:
         self.run = resolved.definition
         self.execution = execution
         self.seed = int(self.run["run_seed"])
-        # The reference network and the commit it was loaded from; a resume reloads it.
         self.reference: EatPolicyValueModel | None = None
         self.reference_index: int | None = None
+        self.actors: dict[int, OnnxModelArtifact] = {}
+
+    def actor(self, index: int) -> OnnxModelArtifact:
+        cached = self.actors.get(index)
+        if cached is None:
+            cached = open_onnx_model(_commit_path(self.execution.base, index) / "actor-onnx")
+            self.actors[index] = cached
+        return cached
 
     def _reference(self, iteration: int) -> EatPolicyValueModel | None:
-        """Iteration `iteration`'s frozen reference: the actor of commit `R ⌊k / R⌋`."""
         index = _reference_index(self.run, iteration)
         if index is not None and index != self.reference_index:
             path = _commit_path(self.execution.base, index) / "actor.pt"
@@ -246,8 +237,7 @@ class _Run:
         )
 
     def probe(self, actor: OnnxModelArtifact, iteration: int) -> dict[str, Any]:
-        """The greedy actor against the probe opponent's greedy policy, and both under
-        the probe search when configured."""
+        """Greedy actor vs the probe opponent, raw and searched."""
         probe = self.resolved.probe
         opponent = self.resolved.probe_opponent
         greedy = self._play(
@@ -259,7 +249,7 @@ class _Run:
         )
         out = {"settings": probe, "greedy": _scores(greedy)}
         if probe["searched"] is not None:
-            def searched(model: OnnxModelArtifact) -> dict[str, Any]:
+            def searched(model: PublishedActor) -> dict[str, Any]:
                 return {
                     "contract": SEARCH_POLICY_CONTRACT,
                     "model": model.artifact_ref,
@@ -277,9 +267,6 @@ class _Run:
         return out
 
     def rollout(self, learner: _Learner, actor: OnnxModelArtifact):
-        """Self-play pairs plus, when a pool exists, pairs against uniformly drawn
-        snapshots, all played in one native run; the training seats' bank and the arena
-        summaries."""
         settings = self.run["rollout"]
         history = settings["history"]
         pairs = settings["pairs"]
@@ -304,7 +291,7 @@ class _Run:
             for index, (snapshot, count) in enumerate(zip(chosen, shares, strict=True)):
                 if count == 0:
                     continue
-                opponent = _actor(self.execution.base, snapshot)
+                opponent = self.actor(snapshot)
                 models[opponent.artifact_ref["payload_sha256"]] = opponent
                 matchups.append(RecordedMatchup(
                     behavior, raw_policy(opponent), "player_a",
@@ -318,6 +305,7 @@ class _Run:
             catalog_path=self.execution.catalog_path,
             workers=self.execution.workers,
             concurrent=self.execution.concurrent,
+            record_choices=False,
         )
         arenas = []
         for opponent, games in zip(opponents, played, strict=True):
@@ -333,10 +321,9 @@ class _Run:
 
     def iteration(self, learner: _Learner) -> dict[str, Any]:
         started = time.perf_counter()
-        base = self.execution.base
-        actor = _actor(base, learner.iteration)
+        actor = self.actor(learner.iteration)
         record: dict[str, Any] = {
-            "contract": PPO_ITERATION_CONTRACT,
+            "contract": _PPO_ITERATION_CONTRACT,
             "run_identity": self.resolved.identity,
             "iteration": learner.iteration,
             "actor": actor.artifact_ref,
@@ -395,10 +382,8 @@ def run_ppo(
     parallel_workers: int | None = None,
     stop_after: int | None = None,
 ) -> dict[str, Any]:
-    """Run or resume a PPO run up to its iteration bound (or the absolute `stop_after`).
-
-    The run directory is `run_root/<identity>`; the bound is excluded from identity, so
-    raising it extends the same run. A halted run never resumes.
+    """Run or resume to the bound (or absolute `stop_after`); the bound is outside identity, so
+    raising it extends the run. A halted run never resumes.
     """
     validate_execution(device_type, 0)
     resolved = resolve_ppo_run(definition, artifact_locations)
@@ -410,9 +395,9 @@ def run_ppo(
         raise ValueError(f"PPO run halted at iteration {halt['iteration']}: {halt['reason']}")
     definition_path = base / "run.json"
     if not definition_path.exists():
-        _save_json(definition_path, {"identity": resolved.identity, "definition": resolved.definition})
+        replace_json(definition_path, {"identity": resolved.identity, "definition": resolved.definition})
     for stale in (base / "commits").glob(".*"):
-        shutil.rmtree(stale)  # an interrupted commit's scratch directory
+        shutil.rmtree(stale)  # interrupted commit's scratch
     device = torch.device(device_type)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False  # parity with the float32 ONNX actor
@@ -423,17 +408,25 @@ def run_ppo(
     if committed:
         _restore(base, learner, committed[-1], device)
     else:
-        _commit(base, learner, None)
+        run.actors[learner.iteration] = _commit(base, learner, None)
     target = resolved.iteration_bound if stop_after is None else min(stop_after, resolved.iteration_bound)
     while learner.iteration < target:
         try:
             record = run.iteration(learner)
         except _Halt as halt:
-            _save_json(halt_path, {"iteration": learner.iteration, "reason": halt.reason,
-                                   "evidence": halt.evidence})
+            replace_json(
+                halt_path,
+                {"iteration": learner.iteration, "reason": halt.reason, "evidence": halt.evidence},
+            )
             raise ValueError(f"PPO run halted at iteration {learner.iteration}: {halt.reason}") from halt
-        _commit(base, learner, record)
-        _prune(base, learner, resolved.probe, _reference_index(resolved.definition, learner.iteration))
+        run.actors[learner.iteration] = _commit(base, learner, record)
+        _prune(
+            base,
+            learner,
+            resolved.probe,
+            _reference_index(resolved.definition, learner.iteration),
+            run.actors,
+        )
         update = record["update"]
         print(json.dumps({
             "iteration": record["iteration"], "learner_rows": record["learner_rows"],
@@ -451,31 +444,20 @@ def run_ppo(
             "stopped_by_kl": update["stopped_by_kl"], "value_only": update["value_only"],
             "seconds_iteration": record["seconds_iteration"],
         }), file=sys.stderr, flush=True)
-    # Keyed by iteration and settings: raising the bound later probes the new final actor,
-    # and changed probe settings probe it again rather than reuse another evaluation.
+    # Keyed by iteration and settings, so a raised bound or new settings probe anew.
     if learner.iteration >= resolved.iteration_bound and resolved.probe is not None:
-        settings = sha256_bytes(canonical_json_bytes(resolved.probe))[:16]
+        settings = canonical_json_sha256(resolved.probe)[:16]
         final_probe = base / f"final-probe-{learner.iteration:05d}-{settings}.json"
         if not final_probe.exists():
-            probe = run.probe(_actor(base, learner.iteration), learner.iteration)
-            _save_json(final_probe, {"iteration": learner.iteration, **probe})
+            probe = run.probe(run.actor(learner.iteration), learner.iteration)
+            replace_json(final_probe, {"iteration": learner.iteration, **probe})
     return {
         "identity": resolved.identity,
         "run": str(base),
         "iterations": learner.iteration,
         "iteration_bound": resolved.iteration_bound,
-        "actor": _actor(base, learner.iteration).artifact_ref,
+        "actor": run.actor(learner.iteration).artifact_ref,
     }
 
 
-def iteration_records(run: str | Path) -> list[dict[str, Any]]:
-    """A run directory's iteration records in iteration order: one per published commit
-    after the first (never an interrupted commit's scratch), each under its own contract."""
-    return [
-        json.loads((_commit_path(Path(run), index) / "record.json").read_text())
-        for index in _commits(Path(run))
-        if index > 0
-    ]
-
-
-__all__ = ["PPO_ITERATION_CONTRACT", "iteration_records", "run_ppo"]
+__all__ = ["run_ppo"]

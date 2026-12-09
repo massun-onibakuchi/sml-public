@@ -1,5 +1,3 @@
-"""Offline contracts for the Vast.ai instance monitor hook."""
-
 from __future__ import annotations
 
 import importlib.util

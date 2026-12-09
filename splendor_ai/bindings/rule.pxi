@@ -1,7 +1,6 @@
 cdef extern from "cppsml/rule/rule_policy.hpp" namespace "cppsml":
     cppclass TeacherConfig:
         pass
-    # `std::variant` of the rule policies' configurations.
     cppclass RulePolicy:
         RulePolicy() except +
 
@@ -20,8 +19,6 @@ cdef extern from *:
         if (!teacher) throw std::invalid_argument("unsupported teacher contract");
         return *teacher;
     }
-    // The canonical resolved form of a rule policy, checked by its native validator;
-    // `teacher` admits only the teacher, the one rule policy that supplies targets.
     static std::string sml_resolve_rule_policy(const std::string& text, bool teacher) {
         const cppsml::RulePolicy policy = sml_rule_policy(text);
         if (teacher && !std::holds_alternative<cppsml::TeacherConfig>(policy)) {
@@ -42,6 +39,5 @@ cdef RulePolicy _rule_policy(object raw) except *:
 
 
 def _resolve_rule_policy(object raw, bint teacher=False):
-    """The canonical resolved form of a rule policy (`cppsml::parse_rule_policy`), checked
-    natively; `teacher` admits only the teacher."""
+    """Canonical, natively validated rule policy; `teacher` admits only the teacher."""
     return _json.loads(sml_resolve_rule_policy(_json_text(raw), teacher))

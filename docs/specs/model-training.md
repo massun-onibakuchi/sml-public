@@ -50,8 +50,9 @@ Outputs are `policy_logits:float32[B,K]` and `wdl_logits:float32[B,3]`.
 Masks use true for present/legal/eligible. [Features](features.md) owns field meaning.
 [config.py](../../splendor_ai/eat/config.py) owns model configuration: width, layer/head counts,
 feed-forward width, dropout, optional [structural variants](#structural-variants), the
-optional [policy law](#policy-law) and the optional [value readout](#value-readout). The
-reference omits the architecture object; an explicit variant must differ from it.
+optional [policy law](#policy-law), the optional [value readout](#value-readout) and the
+optional action context, in which each candidate also reads its decision's legal candidates.
+The reference omits the architecture object; an explicit variant must differ from it.
 
 ```mermaid
 flowchart LR
@@ -107,12 +108,17 @@ value loss trains the pooled features and the trunk but never the policy scorer.
 illegal slots and candidate order do not change the WDL (up to float summation order); a
 candidate's own inputs do. Scores, weights and the pooled sum run in float32 under autocast.
 The state-only head is not built; `value_packed` (a WDL without candidates) exists only for
-the state readout.
+the state and `state_seat` readouts.
+
+`value_readout: {kind: "state_seat", queries: Q}` replaces the single value query with `Q`
+learned state queries plus the actor seat row and an attention-pooled opponent seat summary
+(2–4 player symmetric), projected through `LN((Q+2)w) → Linear → GELU → Linear(w, 3)`. It
+reads no candidate features and supports `value_packed`.
 
 ### Structural variants
 
-Each option biases the state encoder only; inputs, outputs, candidate scoring and the value
-readout are unchanged.
+Each option biases the state encoder (or, for `policy_gate`, the policy cross-attention);
+inputs, outputs and the interface are unchanged.
 
 - `relation_bias`: a per-layer, per-head attention bias indexed by the (query, key) row
   relation: the two row types (entity kind, reserved apart from market cards) and whether
@@ -120,13 +126,26 @@ readout are unchanged.
   position, so the evaluator's invariances hold.
 - `unknown_pool: player_conditioned`: each seat row also attends the actor's unknown pool
   through tier queries conditioned on that row.
+- `unknown_pool: seat_multihead`: multi-head tier summaries before block 0 plus per-seat
+  tier-specific multi-head unknown-pool queries read after block 0 (once player rows have
+  attended to nobles, market cards, bank and opponents), added back to each seat row through
+  a zero-initialized residual projection.
 - `feed_forward: swiglu`: `W2(silu(Wg x) ⊙ Wv x)` with `feed_forward_width` gate units.
 - `attention_gate`: a query-dependent elementwise sigmoid gate on each head's attended values
   before the output projection (Qiu et al., 2025).
+- `value_residual`: mixes layer-0 attention values into each later block's attention values
+  through a learned per-channel sigmoid gate (ResFormer, Zhou et al., 2025).
+- `depth_readout`: content-adaptive depth-attention mixing (AttnRes) over `[h_0, ..., h_L]`
+  producing separate policy and value state grids.
+- `depth_attention`: full content-adaptive depth-attention mixing over `[h_0, ..., h_ℓ]` before
+  each state block `ℓ >= 1` (AttnRes, Kimi / Moonshot, 2026), initialized near standard
+  residual flow.
+- `policy_gate`: a query-dependent elementwise sigmoid gate on policy cross-attention outputs
+  before the output projection, independent of `action_context`.
 
 Relation bias and player-conditioned pooling start inert and preserve the reference's seeded
-predictions; SwiGLU and attention gating do not. Warm starts require
-identical configuration.
+predictions; SwiGLU, attention gating, `seat_multihead`, `value_residual`, `depth_readout`,
+`depth_attention` and `policy_gate` do not. Warm starts require identical configuration.
 
 ### Policy law
 
@@ -173,19 +192,24 @@ meaning.
 Native loading rejects incompatible ordered names, types, shapes, symbolic dimensions,
 metadata, configuration, or WDL order. Export fixes `sml.row_layout` (`packed` or
 `dense`) without changing the tensor interface. `sml export-onnx --row-layout`
-defaults to `packed`. Dense export is limited to the canonical candidate-pool trunk
-and must not derive row counts from mask values.
+defaults to `packed`. Dense export ([dense_graph.py](../../splendor_ai/eat/dense_graph.py))
+supports state, `state_seat` and `candidate_pool` readouts (including `seat_multihead`,
+`value_residual`, `depth_readout`, `depth_attention` and `policy_gate`, excluding legacy
+`StructuralVariants` and `action_context`) and must not derive row counts from mask values.
 
 Native inference owns one ONNX Runtime image/environment per process. Sessions may
 release resources, but loading a different runtime image is rejected.
 `SML_ONNX_PROVIDER=auto|cpu|cuda|cuda-fp16|tensorrt` resolves once: auto prefers advertised
 CUDA, otherwise CPU; explicit unavailability or initialization failure is an error.
 
-CUDA defaults to FP32 with TF32 disabled. `cuda-fp16` opts export into mixed FP16 for the
-[qualified packed gated 256×6 trunk](../../splendor_ai/eat/cuda_fp16.py). The strict graph
-must pass its usual gates first. The derived graph keeps FP32 I/O, masks and softmax;
-it must match its native/Python CUDA heads and stay below policy KL `1e-4` and scalar
-value RMS `1e-3` against FP32 on each export probe. Its bytes distinguish the actor;
+CUDA defaults to FP32 with TF32 disabled. `cuda-fp16` opts export into mixed precision
+for either layout supported by [dense_graph.py](../../splendor_ai/eat/dense_graph.py).
+Mixed graphs target native ORT, not the browser or TensorRT. Residual sums, legal-mask
+reductions and the final WDL readout stay FP32; internal projections and attention
+may run in FP16. The strict graph must pass its usual gates first. The derived
+graph keeps FP32 I/O and must match its native/Python CUDA heads. On each export probe
+it must stay below policy KL `1e-4` and scalar value RMS `1e-3` against FP32.
+Its bytes distinguish the actor;
 only `cuda-fp16` accepts `sml.cuda_precision=mixed-fp16`. That mode can also run an
 unchanged FP32 opponent. Selecting the provider does not convert an already exported actor.
 
@@ -296,7 +320,11 @@ Model-config and training identities hash RFC 8785 bytes. Locators, device model
 worker counts, library/OS versions, checkpoint interval, expenditure, and selection
 mode are execution evidence, not training identity.
 
-AdamW has no AMSGrad. Accumulate consecutive batches, step at a final short accumulation,
+AdamW has no AMSGrad. Window fits may alternatively select Head/Block-Split Muon (and
+row-normalized NorMuon, `normuon: true`) for 2D hidden matrices alongside AdamW for 1D,
+input, and output parameters, and optional continual warm-start shrink-and-perturb
+(`warm_shrink` in `[0, 1)`, interpolating loaded weights toward freshly seeded initialization).
+Accumulate consecutive batches, step at a final short accumulation,
 and clip global L2 norm immediately before each step. Stop at the first epoch or optimizer
 step bound, including a partial epoch. Microbatching stays fixed within a campaign;
 equivalent full batches agree up to floating reduction order.

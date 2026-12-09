@@ -25,6 +25,10 @@ cdef extern from "cppsml/arrow/supervised.hpp" namespace "cppsml::arrow":
 cdef extern from "cppsml/episode/self_play.hpp" namespace "cppsml":
     cppclass PlayoutCap:
         pass
+    cppclass SelfPlayExecution:
+        uint16_t concurrent_games
+        uint16_t parallel_workers
+        bint defer_world_policy
 
 cdef extern from *:
     """
@@ -32,7 +36,6 @@ cdef extern from *:
     static std::optional<cppsml::PlayoutCap> sml_playout_cap(const std::string& text) {
         return cppsml::parse_playout_cap(splendor::Json::parse(text));
     }
-    // The canonical resolved form of a playout cap against its resolved full search.
     static std::string sml_resolve_playout_cap(const std::string& cap, const std::string& search) {
         const std::optional<cppsml::PlayoutCap> parsed = sml_playout_cap(cap);
         if (parsed) {
@@ -50,7 +53,7 @@ cdef extern from "cppsml/arrow/self_play.hpp" namespace "cppsml::arrow":
     void* search_states_arrow(
         void*, const uint64_t*, size_t, const string&, uint32_t,
         const ActorSource&, const string&, const SearchConfig&,
-        uint64_t, uint16_t,
+        uint64_t, uint16_t, const float*,
     ) except + nogil
     ArrowStreamPair generate_self_play_arrow(
         const string& catalog_path,
@@ -59,18 +62,18 @@ cdef extern from "cppsml/arrow/self_play.hpp" namespace "cppsml::arrow":
         const string& runtime_library_path,
         const SearchConfig& search_config,
         const optional[PlayoutCap]& playout_cap,
+        const optional[SearchBeliefConfig]& belief,
         uint64_t execution_root,
         uint64_t group_count,
         void* selected_state_stream,
         uint64_t state_count,
-        uint16_t concurrent_games,
-        uint16_t parallel_workers,
+        const string& start_domain,
+        SelfPlayExecution execution,
     ) except +
 
 
 def _resolve_playout_cap(object playout_cap, object search):
-    """Null, or the canonical resolved playout cap, which natively shrinks its resolved
-    full search."""
+    """Null or the canonical playout cap, validated against its full search."""
     return _json.loads(sml_resolve_playout_cap(_json_text(playout_cap), _json_text(search)))
 
 
@@ -84,13 +87,9 @@ def _generate_supervised_arrow(
     selected_state_reader,
     state_count,
 ):
-    """Return one group window's episode and decision RecordBatchReaders.
-
-    Each matchup is `teachers`, one per seat in player order (each a resolved teacher
-    `config` and its source `index`), and `group_count`. A `None` reader plays initial
-    setups; otherwise it supplies the window's selected states from a population of
-    `state_count`.
-    """
+    """One group window's episode and decision RecordBatchReaders. A matchup is
+    `teachers` (one per seat: resolved `config`, source `index`) and `group_count`; a
+    `None` reader plays initial setups, else selects from `state_count` states."""
     cdef vector[SupervisedMatchup] native_matchups
     cdef SupervisedMatchup native_matchup
     cdef SupervisedTeacher native_teacher
@@ -143,23 +142,24 @@ def _generate_self_play_arrow(
     str runtime_library_path,
     dict search,
     playout_cap,
+    belief,
     execution_root,
     group_count,
     selected_state_reader,
     state_count,
+    str start_domain,
     concurrent_games,
     parallel_workers,
+    bint defer_world_policy,
 ):
-    """Return complete native search self-play episode and decision streams, both seats
-    played by `generator`, a published actor's `native` description.
-
-    A `None` reader plays initial setups; otherwise it supplies the selected states from
-    a population of `state_count`.
-    """
+    """Search self-play episode and decision streams, `generator` in both seats. A `None`
+    reader plays initial setups, else `start_domain` (`group-start` samples, `fork-start`
+    takes each fork once) selects from `state_count`; `belief` is null or resolved."""
     cdef ArrowStreamPair streams
     cdef string native_catalog = catalog_path.encode("utf-8")
     cdef ActorSource native_generator = _actor_source(generator)
     cdef string native_library = runtime_library_path.encode("utf-8")
+    cdef string native_domain = start_domain.encode("utf-8")
     cdef void* input_stream = NULL
     if not 0 <= execution_root <= 0xffffffffffffffff:
         raise ValueError("execution_root must be a uint64")
@@ -174,35 +174,49 @@ def _generate_self_play_arrow(
             raise ValueError("state_count must be a positive uint64")
         input_capsule = selected_state_reader.__arrow_c_stream__()
         input_stream = _stream_pointer(input_capsule, "selected_state_reader")
+    cdef SelfPlayExecution execution
+    execution.concurrent_games = concurrent_games
+    execution.parallel_workers = parallel_workers
+    execution.defer_world_policy = defer_world_policy
     streams = generate_self_play_arrow(
         native_catalog, max_game_plies, native_generator, native_library,
-        _search_config(search), sml_playout_cap(_json_text(playout_cap)),
-        execution_root, group_count, input_stream, state_count,
-        concurrent_games, parallel_workers,
+        _search_config(search), sml_playout_cap(_json_text(playout_cap)), _search_belief(belief),
+        execution_root, group_count, input_stream, state_count, native_domain,
+        execution,
     )
     return _export_stream_pair(streams.episodes, streams.decisions)
 
 
 def _search_states_arrow(state_reader, const uint64_t[::1] coordinates, str catalog_path,
                          uint32_t max_game_plies, dict actor, str runtime_library_path,
-                         dict search, uint64_t execution_root, uint16_t concurrent_roots=32):
-    """Search supplied states in one native batch under `actor`, a published actor's
-    `native` description; return detached target rows.
-
-    `coordinates` is a contiguous uint64 array, read in place. Fixed-state targets label
-    the supervised fit, which trains the leaf law, so the native search refuses a
-    staged-law actor."""
+                         dict search, uint64_t execution_root, uint16_t concurrent_roots=32,
+                         beliefs=None):
+    """Detached target rows from one native search batch over supplied states.
+    `coordinates`: contiguous uint64, read in place. Refuses staged-law actors (targets
+    train the leaf law). `beliefs`: float32 `[roots, opponents, reserve slots, cards]`
+    weights over opponents' concealed reserves (all zero: uniform)."""
     cdef SearchConfig config = _search_config(search)
     cdef string catalog = catalog_path.encode("utf-8")
     cdef ActorSource source = _actor_source(actor)
     cdef string library = runtime_library_path.encode("utf-8")
+    cdef const float* weights = NULL
+    cdef cnp.ndarray belief_array
     if coordinates.shape[0] == 0:
         raise ValueError("selected start coordinates are empty")
+    if beliefs is not None:
+        layout = _EAT_LAYOUT
+        belief_array = np.ascontiguousarray(beliefs, dtype=np.float32)
+        if belief_array.ndim != 4 or belief_array.shape[0] != coordinates.shape[0] \
+                or belief_array.shape[1] != PLAYER_COUNT - 1 \
+                or belief_array.shape[2] != layout["reserve_slots_per_player"] \
+                or belief_array.shape[3] != layout["card_count"]:
+            raise ValueError("beliefs must be [roots, opponents, reserve slots, cards]")
+        weights = <const float*>_data(belief_array)
     capsule = state_reader.__arrow_c_stream__()
     cdef void* input_stream = _stream_pointer(capsule, "state_reader")
     cdef void* output
     with nogil:
         output = search_states_arrow(input_stream, &coordinates[0],
             coordinates.shape[0], catalog, max_game_plies, source, library, config,
-            execution_root, concurrent_roots)
+            execution_root, concurrent_roots, weights)
     return _export_stream(output)

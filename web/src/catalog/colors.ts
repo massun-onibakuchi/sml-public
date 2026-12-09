@@ -1,5 +1,3 @@
-// The color catalog shows palette roles and the board pieces drawn from them.
-
 import { Group, Quaternion, Vector3 } from "three";
 import { CARD_PX, drawCardFront, drawGem, Faces } from "../table/faces.ts";
 import { BONUS_COLORS, COLORS, type Card, type Color } from "../table/model.ts";
@@ -88,7 +86,7 @@ function canvasOf(width: number, height: number, draw: (ctx: CanvasRenderingCont
   return node;
 }
 
-// A sample card per bonus color: catalog-like costs, for showing the print only.
+// Catalog-like costs, for showing the print only.
 function sample(bonus: Card["bonus"], index: number): Card {
   const cost = [0, 0, 0, 0, 0];
   cost[(index + 1) % 5] = 3;
@@ -126,9 +124,7 @@ function gemSection(palette: Palette): HTMLElement {
   return section;
 }
 
-// The board's action surfaces, drawn with the board's own markup and classes: the card menu,
-// whose every row is a complete move played when chosen, and the confirm dock beside the
-// staged chips, in each of its states.
+// The board's action surfaces in their own markup, in each state.
 function actionSection(palette: Palette): HTMLElement {
   const section = el("section", "actions");
   section.dataset.testid = "catalog-actions";
@@ -186,8 +182,6 @@ function actionSection(palette: Palette): HTMLElement {
   return section;
 }
 
-// The 3D pieces as the table draws them: a stack of each gem, cards of each bonus, a noble
-// and a deck, lit like the table.
 async function shelf(palette: Palette, host: HTMLElement): Promise<void> {
   const canvas = el("canvas", "shelf-canvas");
   host.append(canvas);

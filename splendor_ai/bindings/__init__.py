@@ -8,8 +8,7 @@ from types import ModuleType
 
 STANDARD_CATALOG = Path(__file__).resolve().parents[2] / "cppsml/data/sml-standard-catalog-v1/catalog.json"
 
-# Load the dependency's shared core before resolving the AI extension (also in editable
-# installs, where the two Python packages need not be adjacent on disk).
+# Load the shared core first (also for editable installs).
 import_module("splendor_game")
 
 
@@ -88,8 +87,7 @@ def derive64(root: int, domain: str, coordinates: tuple[int, ...] = ()) -> int:
 
 
 def game_identity() -> dict[str, object]:
-    """The game every artifact and run of this build plays: its contract, the catalog's
-    identity and the candidate (staged action) contract. A fresh mapping per call."""
+    """A fresh mapping per call."""
     native = _require_native()
     return {
         "game_contract": native.GAME_CONTRACT,

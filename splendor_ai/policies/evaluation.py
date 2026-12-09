@@ -1,7 +1,4 @@
-"""Closed evaluation policies: rule policies, and a model's raw or searched policy over
-any published actor. This module owns the envelope (contract, model reference, raw
-selection and exploration); native parsers own the searches, proofs and rule policies
-within, and the native player validator their combination."""
+"""Closed evaluation policies; this module owns the envelope, native code the rest."""
 
 from __future__ import annotations
 
@@ -13,31 +10,34 @@ from splendor_ai.artifacts.scalars import artifact_ref, closed, finite
 from splendor_ai.bindings import RAW_POLICY_CONTRACT, SEARCH_POLICY_CONTRACT
 from splendor_ai.bindings._cppsml import _validate_policy
 from splendor_ai.policies.rule import RULE_POLICY_CONTRACTS, resolve_rule_policy
-from splendor_ai.policies.search import resolve_proof, resolve_search
+from splendor_ai.policies.search import resolve_proof, resolve_search, resolve_search_belief
 
 if TYPE_CHECKING:
     from splendor_ai.actors.published import PublishedActor
 
-# The policies a published actor plays; every other evaluation policy is a rule policy.
+# Actor-played policies; all others are rule policies.
 MODEL_POLICY_CONTRACTS = frozenset({SEARCH_POLICY_CONTRACT, RAW_POLICY_CONTRACT})
 
 
 def resolve_evaluation_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve one closed policy used only for evaluation arenas: a rule policy by its
-    resolver, a model policy's JSON shape here and its semantics by the native player
-    validator (searches by their resolver). A model policy's actor is of any family."""
     if not isinstance(policy, Mapping):
         raise ValueError("arena policy must be an object")
     contract = policy.get("contract")
     if contract in RULE_POLICY_CONTRACTS:
         return resolve_rule_policy(policy)
     if contract == SEARCH_POLICY_CONTRACT:
-        closed(policy, {"contract", "model", "search"}, "arena search policy")
-        return {
+        # Optional belief (docs/specs/search.md#belief-tracking); the uniform prior omits it.
+        believes = isinstance(policy, Mapping) and "belief" in policy
+        closed(policy, {"contract", "model", "search"} | ({"belief"} if believes else set()),
+               "arena search policy")
+        resolved = {
             "contract": contract,
             "model": artifact_ref(policy["model"], ACTOR_KINDS, "arena model"),
             "search": resolve_search(policy["search"]),
         }
+        if believes:
+            resolved["belief"] = resolve_search_belief(policy["belief"])
+        return resolved
     if contract != RAW_POLICY_CONTRACT:
         raise ValueError("unsupported arena policy contract")
     closed(policy, {"contract", "model", "selection", "exploration", "proof"}, "raw policy")
@@ -47,7 +47,7 @@ def resolve_evaluation_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
         "contract": contract,
         "model": artifact_ref(policy["model"], ACTOR_KINDS, "arena model"),
         "selection": policy["selection"],
-        "exploration": resolve_exploration(policy["exploration"]),
+        "exploration": _resolve_exploration(policy["exploration"]),
         "proof": resolve_proof(policy["proof"]),
     }
     _validate_policy(resolved)
@@ -55,17 +55,14 @@ def resolve_evaluation_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def resolve_stage_reference(raw: Any, name: str = "reference") -> dict[str, Any]:
-    """The declared stage reference `{null_share}`: the null move's share of the take family,
-    or null for an ordinary gain. Its range is the native validator's or its owner's."""
+    """`{null_share}`: the null move's share of the take family, or null."""
     closed(raw, {"null_share"}, name)
     share = raw["null_share"]
     return {"null_share": None if share is None else finite(share, f"{name}.null_share")}
 
 
-def resolve_exploration(raw: Any) -> dict[str, Any] | None:
-    """A raw policy's exploration mixture: a positive floor of the exploration law, the
-    product measure of its declared stage reference (zero is spelled null); the native
-    player checks the floor's bound and the reference."""
+def _resolve_exploration(raw: Any) -> dict[str, Any] | None:
+    """Positive exploration floor and stage reference (zero spelled null); bounds are native."""
     if raw is None:
         return None
     closed(raw, {"floor", "reference"}, "exploration")
@@ -80,13 +77,12 @@ def raw_policy(
     exploration: Mapping[str, Any] | None = None,
     proof: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """A model's raw arena player, optionally sampling a training exploration mixture or,
-    when greedy, consulting the sure-win solver before its decoder."""
+    """Greedy play consults the sure-win solver first."""
     return {
         "contract": RAW_POLICY_CONTRACT,
         "model": model.artifact_ref,
         "selection": selection,
-        "exploration": resolve_exploration(exploration),
+        "exploration": _resolve_exploration(exploration),
         "proof": resolve_proof(proof),
     }
 
@@ -95,6 +91,5 @@ __all__ = [
     "MODEL_POLICY_CONTRACTS",
     "raw_policy",
     "resolve_evaluation_policy",
-    "resolve_exploration",
     "resolve_stage_reference",
 ]

@@ -1,4 +1,4 @@
-"""Start sources and the native-validated durable supplied public decision states."""
+"""Start sources and natively validated supplied public decision states."""
 
 from __future__ import annotations
 
@@ -16,14 +16,14 @@ from splendor_ai.bindings._cppsml import (
     _import_start_states_arrow,
     _start_coordinates,
 )
-from splendor_ai.artifacts.envelope import open_manifest, verify_inventory, verify_payload
+from splendor_ai.artifacts.envelope import open_manifest, seal_manifest, verify_inventory, verify_payload
 from splendor_ai.artifacts.kinds import START_STATE_SET_KIND
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.artifacts.scalars import artifact_ref, closed, decimal_uint, uint
-from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256
+from splendor_ai.artifacts.identity import ManifestArtifact, manifest_payload_sha256
 from splendor_ai.artifacts.parquet import part_descriptor
 
-_STATE_SCHEMA_ID = "sml-start-states-v2"
+_STATE_SCHEMA_ID = "sml-start-states-v3"
 
 _MANIFEST_FIELDS = {
     "artifact_contract",
@@ -39,17 +39,7 @@ _MANIFEST_FIELDS = {
 
 
 @dataclass(frozen=True)
-class StartStateSet:
-    root: Path
-    manifest: Mapping[str, Any]
-
-    @property
-    def artifact_ref(self) -> dict[str, str]:
-        return {
-            "kind": START_STATE_SET_KIND,
-            "payload_sha256": self.manifest["payload_sha256"],
-        }
-
+class StartStateSet(ManifestArtifact):
     @property
     def state_count(self) -> int:
         return int(self.manifest["state_count"])
@@ -61,13 +51,12 @@ class StartStateSet:
         *,
         domain: str = "group-start",
     ) -> pa.RecordBatchReader:
-        """Read only parts containing coordinates selected for `groups`."""
         uint(execution_root, 64, "execution_root")
         if not isinstance(groups, range) or groups.step != 1 or not groups:
             raise ValueError("groups must be a non-empty contiguous ascending range")
         if not (0 <= groups.start and groups.stop <= 1 << 64):
             raise ValueError("group ids must be uint64")
-        if domain not in {"group-start", "arena-start"}:
+        if domain not in {"group-start", "arena-start", "fork-start"}:
             raise ValueError("unsupported start selection domain")
         coordinates = np.unique(
             _start_coordinates(
@@ -93,9 +82,28 @@ class StartStateSet:
             first_selected = last_selected
         if not tables:
             raise RuntimeError("selected start-state rows are missing")
-        # The native decoder checks exact membership and restores plan order, including
-        # repeated starts; the reader need not sort or revalidate that same selection.
+        # The native decoder checks membership and restores plan order.
         return pa.concat_tables(tables).to_reader()
+
+
+def _write_start_states(
+    temporary: Path, canonical: pa.Table, max_game_plies: int
+) -> dict[str, Any]:
+    if canonical.num_rows <= 0:
+        raise RuntimeError("native start-state import returned no rows")
+    state_path = temporary / "states/part-00000.parquet"
+    state_path.parent.mkdir()
+    pq.write_table(canonical, state_path, compression="zstd")
+    manifest: dict[str, Any] = {
+        "artifact_contract": START_STATE_SET_KIND,
+        **game_identity(),
+        "max_game_plies": max_game_plies,
+        "state_schema": _STATE_SCHEMA_ID,
+        "state_count": str(canonical.num_rows),
+        "files": [part_descriptor(state_path, temporary, canonical.num_rows)],
+    }
+    (temporary / "manifest.json").write_bytes(seal_manifest(manifest))
+    return manifest
 
 
 def import_start_state_set(
@@ -104,11 +112,27 @@ def import_start_state_set(
     output_path: str | Path,
     *,
     catalog_path: str | Path = STANDARD_CATALOG,
+    validated: bool = False,
 ) -> StartStateSet:
-    """Validate every authored row natively and publish one immutable state set."""
+    """Rows: `start_coordinate`, `state`, nullable `first_choice` (forks; column optional).
+    `validated=True` publishes an already-native-encoded `sml-start-states-v3` table or stream
+    without decoding and re-validating every state."""
     max_game_plies = uint(
         max_game_plies, 32, "max_game_plies", positive=True
     )
+    if validated:
+        if not isinstance(states, (pa.Table, pa.RecordBatchReader)):
+            raise TypeError("states must be an Arrow Table or RecordBatchReader")
+        destination = Path(output_path).absolute()
+        with atomic_output(destination, "artifact") as temporary:
+            canonical = states if isinstance(states, pa.Table) else states.read_all()
+            manifest = _write_start_states(temporary, canonical, max_game_plies)
+        return StartStateSet(destination, manifest)
+    if isinstance(states, pa.Table) and "first_choice" not in states.column_names:
+        states = states.append_column(
+            pa.field("first_choice", pa.string(), nullable=True),
+            pa.nulls(states.num_rows, pa.string()),
+        )
     reader = states.to_reader() if isinstance(states, pa.Table) else states
     if not isinstance(reader, pa.RecordBatchReader):
         raise TypeError("states must be an Arrow Table or RecordBatchReader")
@@ -117,26 +141,12 @@ def import_start_state_set(
         canonical = _import_start_states_arrow(
             str(Path(catalog_path)), max_game_plies, reader
         ).read_all()
-        if canonical.num_rows <= 0:
-            raise RuntimeError("native start-state import returned no rows")
-        state_path = temporary / "states/part-00000.parquet"
-        state_path.parent.mkdir()
-        pq.write_table(canonical, state_path, compression="zstd")
-        manifest: dict[str, Any] = {
-            "artifact_contract": START_STATE_SET_KIND,
-            **game_identity(),
-            "max_game_plies": max_game_plies,
-            "state_schema": _STATE_SCHEMA_ID,
-            "state_count": str(canonical.num_rows),
-            "files": [part_descriptor(state_path, temporary, canonical.num_rows)],
-        }
-        manifest["payload_sha256"] = manifest_payload_sha256(manifest)
-        (temporary / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+        manifest = _write_start_states(temporary, canonical, max_game_plies)
     return StartStateSet(destination, manifest)
 
 
 def open_start_state_set(path: str | Path) -> StartStateSet:
-    """Verify a supplied-state durable envelope without revalidating its states."""
+    """Verifies the envelope, not the states."""
     root, manifest = open_manifest(path, "start-state artifact")
     closed(manifest, _MANIFEST_FIELDS, "start-state manifest")
     if (
@@ -169,15 +179,16 @@ def open_start_state_set(path: str | Path) -> StartStateSet:
     return StartStateSet(root, manifest)
 
 
-def resolve_start_source(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """One closed start source: the native initial setup, or a supplied-state artifact."""
+def resolve_start_source(raw: Mapping[str, Any], *, forks: bool = False) -> dict[str, Any]:
+    """Initial setup, supplied states, or (`forks`, search self-play only) forks: group g
+    plays fork g once, its counterfactual MAIN first choice before any search."""
     if raw == {"kind": "initial_setup"}:
         return {"kind": "initial_setup"}
     closed(raw, {"kind", "artifact"}, "start_source")
-    if raw["kind"] != "supplied_states":
+    if raw["kind"] not in ({"supplied_states", "forks"} if forks else {"supplied_states"}):
         raise ValueError("supplied start source is invalid")
     return {
-        "kind": "supplied_states",
+        "kind": raw["kind"],
         "artifact": artifact_ref(raw["artifact"], START_STATE_SET_KIND, "start state artifact"),
     }
 
@@ -188,11 +199,7 @@ def resolve_supplied_states(
     *,
     expected: Mapping[str, Any],
 ) -> StartStateSet | None:
-    """Open the supplied-state artifact a resolved start source names, or None.
-
-    `expected` names the manifest fields the consumer pins, so a loop can require the
-    full game envelope while a single generation run pins only its resolved config.
-    """
+    """None for initial setup; `expected` names the manifest fields the consumer pins."""
     if start_source["kind"] == "initial_setup":
         if locator is not None:
             raise ValueError("initial_setup does not accept a start-state locator")
@@ -219,9 +226,10 @@ def selected_start_arguments(
     *,
     domain: str = "group-start",
 ) -> tuple[pa.RecordBatchReader | None, int]:
-    """Return the native selected-state reader and state count for one schedule."""
     if states is None:
         return None, 0
+    if domain == "fork-start" and count != states.state_count:
+        raise ValueError("a fork run plays every start of its fork set once")
     return (
         states.selected_reader(execution_root, range(count), domain=domain),
         states.state_count,

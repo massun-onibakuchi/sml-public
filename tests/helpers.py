@@ -15,17 +15,14 @@ from splendor_game import NO_FIELD, PRIMARY_FAMILIES, Catalog
 
 
 def read_decisions(parts: Sequence[Path]) -> pa.Table:
-    """A test-sized source's whole decision table in memory."""
     return pa.concat_tables([pq.read_table(part) for part in parts])
 
 
 def decode_evidence(key: str, codes: np.ndarray) -> np.ndarray:
-    """Float32 features of evidence-store `codes`, decoded on the host."""
     table = lookup(key)
     return table[np.arange(table.shape[0]), np.asarray(codes, np.int64)]
 
 
-# Prepared arrays a window exposes through `batch`: per candidate, flat in row order.
 _CANDIDATE_COLUMNS = (
     "candidate_action_tokens",
     "entity_reference_indices",
@@ -53,8 +50,7 @@ CACHE_COLUMNS = (
 
 
 def cache_column(cache, name: str) -> np.ndarray:
-    """Prepared array `name` over every window row, as one cache would have stored it:
-    per-row arrays row by row, candidate arrays flat behind `candidate_offsets`."""
+    """Array `name` as one cache stores it (candidate arrays flat)."""
     rows = np.arange(int(cache.manifest["row_count"]))
     if name == "candidate_offsets":
         return np.concatenate(([0], np.cumsum(cache.candidate_counts(rows)))).astype(np.uint64)
@@ -67,7 +63,6 @@ def cache_columns(cache) -> dict[str, np.ndarray]:
     return {name: cache_column(cache, name) for name in CACHE_COLUMNS}
 
 
-# Every structural variant of the U evaluator alone and all together.
 ARCHITECTURE_VARIANTS = {
     "relation_bias": {**REFERENCE_ARCHITECTURE, "relation_bias": True},
     "player_conditioned_pool": {**REFERENCE_ARCHITECTURE, "unknown_pool": "player_conditioned"},
@@ -125,9 +120,7 @@ def three_way_split(source) -> dict:
 
 
 def blind_reserve_rows(count: int, seed: int = 7) -> list[dict]:
-    """`count` native feature rows of one staged episode whose seats reserve blind while
-    they may and otherwise choose at random: the rows hold each seat's own and the
-    other seat's concealed reserves, blind reservations of tier summaries, both phases."""
+    """`count` rows of a staged episode whose seats reserve blind when allowed."""
     from splendor_ai.bindings._cppsml import AnalysisEpisode
 
     episode = AnalysisEpisode(Catalog(CATALOG), PLAYER_COUNT, 120, seed, seed + 1)
@@ -147,8 +140,7 @@ def blind_reserve_rows(count: int, seed: int = 7) -> list[dict]:
 
 
 def pack_eat_rows(rows: list[dict]):
-    """Pad native feature rows (`AnalysisEpisode.features()`) into one model batch;
-    every row of one episode carries the same pool table."""
+    """Episode rows share one pool table."""
     import torch
 
     from splendor_ai.eat.model import EatTensorBatch

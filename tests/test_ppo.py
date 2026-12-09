@@ -1,75 +1,71 @@
-"""Self-play PPO: own-turn λ-return labels and recoverable runs."""
-
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from splendor_ai.ppo.value_targets import Trajectories, lambda_returns
+from splendor_ai.ppo.value_targets import lambda_returns
 
 from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 
 def test_lambda_returns_decay_per_own_turn_with_the_bootstrap_states_lambda() -> None:
-    """MAIN and its CLEANUP share a turn (no decay), a forced turn still advances the
-    clock, and each backup uses the λ of the state it bootstraps from."""
-    turn = np.array([0, 0, 2, 3])  # MAIN, its CLEANUP, then a forced turn is skipped
+    """MAIN and its CLEANUP share a turn; a forced turn still advances the clock."""
+    game = np.zeros(4)
+    seat = np.zeros(4)
+    turn = np.array([0, 0, 2, 3])
     estimates = np.array([0.1, 0.2, 0.3, 0.4])
     terminal = np.full(4, -1.0)
     lam = np.array([0.0, 0.5, 0.9, 0.8])
-    trajectories = Trajectories.from_rows(np.zeros(4), np.zeros(4), turn)
-    returns = lambda_returns(estimates, terminal, lam, trajectories)
+    returns = lambda_returns(estimates, terminal, lam, game, seat, turn)
     g3 = -1.0
     g2 = (1 - 0.8) * 0.4 + 0.8 * g3
     g1 = (1 - 0.9**2) * 0.3 + 0.9**2 * g2
     np.testing.assert_allclose(returns, [g1, g1, g2, g3], rtol=0.0, atol=1e-12)
-    # λ = 1 is the terminal outcome; λ = 0 the estimate of the next own turn (a MAIN
-    # shares its CLEANUP's return: λ^0 = 1).
+    # λ = 1 is the terminal outcome; λ = 0 the next own turn's estimate.
     np.testing.assert_array_equal(
-        lambda_returns(estimates, terminal, np.ones(4), trajectories), terminal
+        lambda_returns(estimates, terminal, np.ones(4), game, seat, turn), terminal
     )
     np.testing.assert_allclose(
-        lambda_returns(estimates, terminal, np.zeros(4), trajectories),
+        lambda_returns(estimates, terminal, np.zeros(4), game, seat, turn),
         [0.3, 0.3, 0.4, -1.0],
     )
 
 
 def test_wdl_labels_keep_draw_mass_and_seats_never_mix() -> None:
-    """Two seats of one game are separate trajectories with their own outcomes."""
     game = np.array([0, 0, 0, 0])
     seat = np.array([0, 0, 1, 1])
-    trajectories = Trajectories.from_rows(game, seat, np.array([0, 1, 0, 1]))
+    turn = np.array([0, 1, 0, 1])
     probabilities = np.array(
         [[0.2, 0.6, 0.2], [0.1, 0.8, 0.1], [0.3, 0.4, 0.3], [0.5, 0.0, 0.5]]
     )
     labels = lambda_returns(
-        probabilities, np.eye(3)[[1, 1, 2, 2]], np.full(4, 0.5), trajectories
+        probabilities, np.eye(3)[[1, 1, 2, 2]], np.full(4, 0.5), game, seat, turn
     )
     np.testing.assert_allclose(labels.sum(axis=1), 1.0)
     np.testing.assert_allclose(labels[0], 0.5 * probabilities[1] + 0.5 * np.eye(3)[1])
     np.testing.assert_allclose(labels[2], 0.5 * probabilities[3] + 0.5 * np.eye(3)[2])
     with pytest.raises(ValueError, match="grouped"):
-        Trajectories.from_rows(np.zeros(3), np.array([0, 1, 0]), np.arange(3))
+        lambda_returns(
+            np.zeros(3), np.zeros(3), np.zeros(3),
+            np.zeros(3), np.array([0, 1, 0]), np.arange(3),
+        )
 
 
 def test_return_plan_handles_unequal_trajectories_and_clock_resets() -> None:
-    """Length sorting must neither reorder output rows nor bridge games or seats."""
-    trajectories = Trajectories.from_rows(
-        np.array([0, 0, 0, 0, 1, 1]),
-        np.array([0, 1, 1, 1, 0, 0]),
-        np.array([10, 0, 0, 2, 0, 1]),
-    )
+    game = np.array([0, 0, 0, 0, 1, 1])
+    seat = np.array([0, 1, 1, 1, 0, 0])
+    turn = np.array([10, 0, 0, 2, 0, 1])
     estimates = np.array([0.9, 0.1, 0.2, 0.4, 0.6, 0.8])
     terminal = np.array([-1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
     np.testing.assert_allclose(
-        lambda_returns(estimates, terminal, np.full(6, 0.5), trajectories),
+        lambda_returns(estimates, terminal, np.full(6, 0.5), game, seat, turn),
         [-1.0, 0.55, 0.55, 1.0, 0.4, 0.0],
     )
     empty = np.array([], dtype=np.int64)
-    empty_plan = Trajectories.from_rows(empty, empty, empty)
     np.testing.assert_array_equal(
-        lambda_returns(np.empty((0, 3)), np.empty((0, 3)), empty, empty_plan),
+        lambda_returns(np.empty((0, 3)), np.empty((0, 3)), empty, empty, empty, empty),
         np.empty((0, 3)),
     )
 
@@ -77,8 +73,9 @@ def test_return_plan_handles_unequal_trajectories_and_clock_resets() -> None:
 @pytest.mark.parametrize("clock_dtype", [np.int64, np.uint32])
 def test_return_plan_rejects_a_backwards_own_turn_clock(clock_dtype) -> None:
     with pytest.raises(ValueError, match="clock runs backwards"):
-        Trajectories.from_rows(
-            np.zeros(2), np.zeros(2), np.array([2, 1], dtype=clock_dtype)
+        lambda_returns(
+            np.zeros(2), np.zeros(2), np.zeros(2),
+            np.zeros(2), np.zeros(2), np.array([2, 1], dtype=clock_dtype),
         )
 
 
@@ -130,19 +127,21 @@ def _definition(checkpoint) -> dict:
 
 
 def _records(run: Path) -> list[dict]:
-    from splendor_ai.ppo.run import iteration_records
-
+    commits = sorted(
+        (int(item.name), item) for item in (run / "commits").iterdir() if item.name.isdigit()
+    )
     records = []
-    for record in iteration_records(run):
+    for index, directory in commits:
+        if index == 0:
+            continue
+        record = json.loads((directory / "record.json").read_text())
         records.append({k: v for k, v in record.items() if not k.startswith(("seconds", "arenas"))})
         records[-1]["games"] = [(a["opponent"], a["games"]) for a in record["arenas"]]
     return records
 
 
 def test_an_interrupted_run_resumes_to_the_uninterrupted_run(checkpoint, tmp_path: Path) -> None:
-    """A commit carries everything the next iteration reads: network, optimizer moments,
-    snapshot pool, sampling RNG, the parameter average and, through a retained actor, the
-    reference policy."""
+    """A commit carries network, optimizer moments, pool, RNG, average and reference."""
     from splendor_ai.eat.model import load_eat_checkpoint
     from splendor_ai.ppo.run import run_ppo
 
@@ -154,9 +153,7 @@ def test_an_interrupted_run_resumes_to_the_uninterrupted_run(checkpoint, tmp_pat
                        concurrent_games=4, parallel_workers=1, stop_after=stop_after)
 
     straight = run(tmp_path / "straight")
-    # Interrupted after the first policy update (iteration 1 follows one value-only
-    # iteration): moments, pool and RNG cross the boundary, and iteration 2 rebuilds its
-    # reference from commit 0, which is outside the one-actor pool; iteration 3 resets it.
+    # Iteration 2 rebuilds its reference from commit 0, outside the one-actor pool.
     assert run(tmp_path / "resumed", stop_after=2)["iterations"] == 2
     resumed = run(tmp_path / "resumed")
     assert straight["iterations"] == resumed["iterations"] == 4
@@ -164,7 +161,7 @@ def test_an_interrupted_run_resumes_to_the_uninterrupted_run(checkpoint, tmp_pat
     assert [r["iteration"] for r in actual] == [0, 1, 2, 3]
     assert [r["reference_iteration"] for r in actual] == [0, 0, 0, 3]
     assert any(opponent != "self" for opponent, _ in actual[2]["games"])
-    # Only the learner's seat of a snapshot game trains; self-play trains every seat.
+    # Snapshot games train only the learner's seat.
     assert actual[0]["learner_rows"] == actual[0]["rows"]
     assert actual[2]["learner_rows"] < actual[2]["rows"]
     assert actual == expected
@@ -177,7 +174,7 @@ def test_an_interrupted_run_resumes_to_the_uninterrupted_run(checkpoint, tmp_pat
     )
     for states in (weights, averages):
         assert all(torch.equal(states[0][name], states[1][name]) for name in states[0])
-    # The average trails the actor: it is neither the actor nor the initial weights.
+    # The average trails the actor.
     initial = checkpoint.model().state_dict()
     moved = [name for name in initial if not torch.equal(initial[name], weights[0][name])]
     assert moved
@@ -187,8 +184,6 @@ def test_an_interrupted_run_resumes_to_the_uninterrupted_run(checkpoint, tmp_pat
 
 
 def test_a_behavior_parity_miss_halts_the_run_for_good(checkpoint, tmp_path: Path) -> None:
-    """No step is taken on rows whose recorded behavior law the policy does not reproduce:
-    the run records the halt with its evidence and never resumes."""
     import json
 
     from splendor_ai.ppo.run import run_ppo
@@ -212,9 +207,7 @@ def test_a_behavior_parity_miss_halts_the_run_for_good(checkpoint, tmp_path: Pat
 
 
 def test_the_kl_guard_rejects_the_minibatch_that_crosses_it(checkpoint, tmp_path: Path) -> None:
-    """The categorical KL of a minibatch's forward is read before its step: the first
-    minibatch (still the starting policy) steps, the next one that crosses the threshold
-    takes no step and ends the iteration."""
+    """KL is read before the step: the first minibatch steps, the crossing one won't."""
     from splendor_ai.ppo.run import run_ppo
 
     definition = _definition(checkpoint)
@@ -237,9 +230,6 @@ def test_the_kl_guard_rejects_the_minibatch_that_crosses_it(checkpoint, tmp_path
 def test_the_entropy_bonus_broadens_and_the_reference_kl_restrains_the_same_update(
     checkpoint, tmp_path: Path
 ) -> None:
-    """From the same rows and minibatch order, the bonus leaves a broader policy than no
-    term, and a strong reference KL (whose first reference is the starting policy) leaves
-    the policy closer to where the update began."""
     from splendor_ai.ppo.run import run_ppo
 
     base = _definition(checkpoint)
@@ -267,9 +257,9 @@ def test_the_entropy_bonus_broadens_and_the_reference_kl_restrains_the_same_upda
 
 
 def _tree_rows():
-    """Two packed rows with their action trees: a MAIN decision (the null, a gain of
-    three returns, a gain of one, a purchase of two payments, a reservation) and a CLEANUP
-    decision of three choices, with one padded slot; the uniform stage reference."""
+    """MAIN tree (null, gain 3, gain 1, two-payment purchase, reservation), CLEANUP of 3
+    with one padded slot; uniform stage reference.
+    """
     from splendor_ai.bindings._cppsml import _stage_reference
     from splendor_ai.ppo.action_tree import tree_grid
 
@@ -295,11 +285,9 @@ def _tree_rows():
 
 
 def test_the_stage_regularizer_drops_only_the_credit_for_children_entropy() -> None:
-    """With equal coefficients and the uniform stage reference, Ω is worth c KL(π ‖ m)
-    and its gradient is the flat bonus's, -c ∇H(π), less the terms through which the flat
-    bonus pays a family for its intents' entropy and an intent for its parameters':
-    `+ c Σ_f H(G | f) ∇P_F(f) + c Σ_g H(P | g) ∇π(g)`, the conditional entropies held fixed.
-    Padding gets no gradient."""
+    """Ω = c KL(π ‖ m); its gradient is -c ∇H(π) minus `c Σ_f H(G | f) ∇P_F(f) + c Σ_g
+    H(P | g) ∇π(g)`, conditional entropies fixed. Padding gets no gradient.
+    """
     from splendor_ai.ppo.action_tree import stage_regularizer
     from splendor_ai.training.objective import masked_entropy, masked_log_softmax
 
@@ -335,7 +323,6 @@ def test_the_stage_regularizer_drops_only_the_credit_for_children_entropy() -> N
             for f in families
         ) + sum(entropy(p[member[g]] / intent_mass[g]) * intent_mass[g] for g in intents)
         credits.append(c * credit)
-        # The uniform reference over the tree: families, intents per family, leaves per intent.
         m = torch.tensor([
             1 / len(families)
             / sum(1 for g in intents if family_of[g] == leaf[0])
@@ -350,9 +337,7 @@ def test_the_stage_regularizer_drops_only_the_credit_for_children_entropy() -> N
 
 
 def test_the_family_prior_minimizes_the_family_kl_on_legal_sets() -> None:
-    """ρ minimizes the mean KL from each row's family law to ρ restricted to that row's
-    legal families: every small move of ρ raises it, with every family legal ρ is the mean
-    family law, and a family legal nowhere gets no share."""
+    """Any small move of ρ raises the loss; a never-legal family gets no share."""
     from splendor_ai.ppo.action_tree import fit_family_prior
 
     rng = np.random.default_rng(3)
@@ -383,9 +368,7 @@ def test_the_family_prior_minimizes_the_family_kl_on_legal_sets() -> None:
 
 
 def test_the_reference_kl_is_the_mode_seeking_direction_and_ignores_padding() -> None:
-    """KL(π_θ ‖ π_ref) stays below ln 2 for a policy concentrated inside a uniform
-    reference's support, where the mass-covering direction would be large; padded
-    candidates get no gradient."""
+    """Below ln 2 inside the reference's support, where mass-covering KL is large."""
     from splendor_ai.training.objective import masked_log_softmax
     from splendor_ai.ppo.objective import _reference_kl
 

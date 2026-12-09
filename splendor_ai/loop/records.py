@@ -1,10 +1,7 @@
-"""Durable loop generation and monitor records, and the run-root layout holding them.
+"""Durable loop generation and monitor records and their run-root layout.
 
-The loop host and the monitor host may see each other's publications through a file
-sync that copies each file atomically but a directory file by file. A transferred
-artifact therefore counts as published once every file it requires is present; a
-partially transferred directory is pending, while a complete but invalid one is an
-error.
+Sync is atomic per file, not per directory: an artifact is published once every required file
+exists; partial is pending, complete but invalid an error.
 """
 
 from __future__ import annotations
@@ -15,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from splendor_ai.artifacts.envelope import open_manifest, verify_inventory
+from splendor_ai.artifacts.envelope import open_manifest, seal_manifest, verify_inventory
 from splendor_ai.artifacts.kinds import (
     ACTOR_KINDS,
     PV_LEARNER_CHECKPOINT_KIND,
@@ -27,7 +24,8 @@ from splendor_ai.artifacts.scalars import (
     sha256_digest,
     uint,
 )
-from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256
+from splendor_ai.artifacts.identity import ManifestArtifact, manifest_payload_sha256
+from splendor_ai.bindings import PLAYER_COUNT
 from splendor_ai.sources.self_play import SELF_PLAY_ARTIFACT_CONTRACT
 from splendor_ai.sources.supervised import SUPERVISED_ARTIFACT_CONTRACT
 from splendor_ai.training.contracts import MODEL_CHECKPOINT_KINDS
@@ -45,7 +43,7 @@ _ARENA_RECORD_FIELDS = (
     "aggregate",
     "termination_counts",
 )
-# Canonical generation directory names: at least five digits, no other leading zeros.
+# At least five digits, no other leading zeros.
 _GENERATION = re.compile(r"generation-([0-9]{5}|[1-9][0-9]{5,})\Z")
 _GATE_FIELDS = {
     "config",
@@ -82,38 +80,19 @@ _MONITOR_FIELDS = {
 
 
 @dataclass(frozen=True)
-class GenerationRecord:
-    root: Path
-    manifest: Mapping[str, Any]
-
-    @property
-    def artifact_ref(self) -> dict[str, str]:
-        return {
-            "kind": GENERATION_RECORD_CONTRACT,
-            "payload_sha256": self.manifest["payload_sha256"],
-        }
+class GenerationRecord(ManifestArtifact):
+    """One committed challenger decision."""
 
 
 @dataclass(frozen=True)
-class MonitorRecord:
-    root: Path
-    manifest: Mapping[str, Any]
-
-    @property
-    def artifact_ref(self) -> dict[str, str]:
-        return {
-            "kind": MONITOR_RECORD_CONTRACT,
-            "payload_sha256": self.manifest["payload_sha256"],
-        }
-
+class MonitorRecord(ManifestArtifact):
     @property
     def generation(self) -> int:
         return int(self.manifest["loop"]["generation_index"])
 
 
 def _actor(value: Mapping[str, Any], name: str) -> None:
-    """An actor and its parameters: a learner checkpoint, or the weights file of a PPO actor
-    the lineage started from."""
+    """Learner checkpoint, or the lineage's initial PPO actor weights."""
     closed(value, {"actor", "checkpoint"}, name)
     artifact_ref(value["actor"], ACTOR_KINDS, f"{name}.actor")
     artifact_ref(value["checkpoint"], MODEL_CHECKPOINT_KINDS, f"{name}.checkpoint")
@@ -129,7 +108,7 @@ def _arena(arena: Mapping[str, Any]) -> None:
     )
     if (
         not isinstance(arena["by_challenger_seat"], list)
-        or len(arena["by_challenger_seat"]) != 2
+        or len(arena["by_challenger_seat"]) != PLAYER_COUNT
     ):
         raise ValueError("record arena seat summaries are invalid")
     for summary in arena["by_challenger_seat"]:
@@ -151,7 +130,7 @@ def _envelope(
 
 
 def _shape(manifest: Mapping[str, Any]) -> None:
-    """Gate structural compatibility; the composing controller establishes every value."""
+    """Structural gate only; the controller sets every value."""
     _envelope(manifest, _FIELDS, GENERATION_RECORD_CONTRACT, "loop generation record")
     _actor(manifest["incumbent"], "incumbent")
     _actor(manifest["resulting_incumbent"], "resulting incumbent")
@@ -236,10 +215,10 @@ def _publish(
 ) -> tuple[Path, dict[str, Any]]:
     target = Path(destination).absolute()
     manifest = dict(value)
-    manifest["payload_sha256"] = manifest_payload_sha256(manifest)
+    payload = seal_manifest(manifest)
     shape(manifest)
     with atomic_output(target, "loop record") as temporary:
-        (temporary / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+        (temporary / "manifest.json").write_bytes(payload)
     return target, manifest
 
 
@@ -257,7 +236,6 @@ def _open(path: str | Path, shape: Callable[..., None]) -> tuple[Path, Any]:
 def publish_generation_record(
     value: Mapping[str, Any], destination: str | Path
 ) -> GenerationRecord:
-    """Persist one composed generation record."""
     return GenerationRecord(*_publish(value, destination, _shape))
 
 
@@ -268,11 +246,10 @@ def open_generation_record(path: str | Path) -> GenerationRecord:
 def publish_monitor_record(
     value: Mapping[str, Any], destination: str | Path
 ) -> MonitorRecord:
-    """Persist one composed asynchronous monitor evaluation."""
     return MonitorRecord(*_publish(value, destination, _monitor_shape))
 
 
-def open_monitor_record(path: str | Path) -> MonitorRecord:
+def _open_monitor_record(path: str | Path) -> MonitorRecord:
     return MonitorRecord(*_open(path, _monitor_shape))
 
 
@@ -298,7 +275,7 @@ def _transferred(root: Path, files: tuple[str, ...]) -> bool:
 
 
 def recorded_generations(base: Path) -> list[int]:
-    """Return the dense prefix of published generation records under `base`."""
+    """Dense prefix of published generation records under `base`."""
     directories = _indexed(base)
     if any(not path.is_dir() for _, path in directories):
         raise ValueError("loop generation path is not a directory")
@@ -318,12 +295,11 @@ def recorded_generations(base: Path) -> list[int]:
 
 
 def monitor_records(base: Path, identity: str) -> list[MonitorRecord]:
-    """Open every transferred monitor record of one loop, in generation order."""
     records: list[MonitorRecord] = []
     for generation, child in _indexed(base / "monitor"):
         if not _transferred(child, ("manifest.json",)):
             continue
-        record = open_monitor_record(child)
+        record = _open_monitor_record(child)
         if (
             record.manifest["loop"]["identity"] != identity
             or record.generation != generation
@@ -334,11 +310,7 @@ def monitor_records(base: Path, identity: str) -> list[MonitorRecord]:
 
 
 def transferred_actor_generations(base: Path, actor_files: tuple[str, ...]) -> list[int]:
-    """Generations whose record and challenger payload have all arrived.
-
-    Unlike `recorded_generations`, this tolerates gaps and in-flight generations: a
-    monitor host may receive a newer generation before an older one.
-    """
+    """Generations whose record and challenger payload arrived; gaps allowed."""
     return [
         generation
         for generation, child in _indexed(base)
@@ -356,7 +328,6 @@ __all__ = [
     "monitor_directory",
     "monitor_records",
     "open_generation_record",
-    "open_monitor_record",
     "publish_generation_record",
     "publish_monitor_record",
     "recorded_generations",

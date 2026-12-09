@@ -1,8 +1,5 @@
-"""Kaggle CUDA study: gate four fresh paired cells on matched FP16 batch rates.
-
-One T4x2 session. Raw visits and pair scores are saved; a budget stop is not a
-qualification. Set the limit conservatively for two billed devices plus bootstrap.
-"""
+"""Gate four fresh paired cells on matched FP16 batch rates in one Kaggle T4x2 session. Save raw
+visits and pair scores; budget for both devices plus bootstrap. A budget stop does not qualify."""
 
 from __future__ import annotations
 from pathlib import Path
@@ -91,7 +88,7 @@ def run(actors, panel, out, tmp, deadline):
     }
     summary["speedup"] = ratio
     print("speedup", ratio, summary["root_agreement"], flush=True)
-    # Self-play is the cost driver: gate on B128 and do not regress at B512.
+    # Self-play cost motivates the B128 gate and B512 non-regression check.
     if ratio[128] < 1.3 or ratio[512] < 1:
         summary["status"] = "below throughput gate"
         write(out / "results.json", summary)

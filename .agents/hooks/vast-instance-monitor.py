@@ -1,8 +1,5 @@
-"""Vast.ai instance monitor: arms on the Vast.ai CLI; probes `vastai show instances`.
-
-Every listed instance bills (storage from creation, GPU while running), so any instance is
-live; an authoritative empty listing stays silent. Lifecycle and adapters: `resource_monitor`.
-"""
+"""Vast.ai CLI activity triggers `vastai show instances`. All listed instances count as live:
+storage bills from creation, GPU while running. Confirmed empty listings stay silent."""
 
 from __future__ import annotations
 
@@ -42,7 +39,6 @@ Do this now rather than recommending it for later."""
 
 
 def is_vast_activity(command: str) -> bool:
-    """Return whether a shell command invokes the Vast.ai CLI."""
     return any(Path(tokens[0]).name == "vastai" for tokens in invocations(command))
 
 
@@ -65,18 +61,18 @@ def _describe(instance: dict[str, Any]) -> str:
 
 
 def instance_probe() -> Observation | None:
-    """Return every account instance (or why listing failed); None when there are none."""
+    """Return all instances or a listing failure; None means confirmed empty."""
     listing = CLI.call(*LIST_ARGS)
     if isinstance(listing, Observation):
         return listing
-    # Rows also carry the instance environment; report selected fields only.
+    # Report selected fields to avoid exposing instance environments.
     start = next((m.start() for m in re.finditer(r"^\[", listing.stdout, re.MULTILINE)), None)
     try:
         instances = json.JSONDecoder().raw_decode(listing.stdout[start:])[0] if start is not None else None
     except json.JSONDecodeError:
         instances = None
     if not isinstance(instances, list) or not all(isinstance(row, dict) and "id" in row for row in instances):
-        # The CLI exits 0 even when the API refuses it (e.g. not logged in), with the error on stderr.
+        # API refusals can exit 0 with errors on stderr.
         command = shlex.join((*CLI.argv, *LIST_ARGS))
         detail = (listing.stdout.strip() or listing.stderr.strip())[-2000:]
         report = f"`{command}` printed an unrecognized listing:\n{detail}"

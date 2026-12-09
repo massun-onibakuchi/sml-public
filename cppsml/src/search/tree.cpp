@@ -10,14 +10,16 @@ namespace {
 
 // Bounds what an idle pool thread keeps; see `EntryPool`.
 constexpr std::size_t kSpareEntryLimit = 256;
+constexpr std::size_t kSpareNodeLimit = 1024;
+constexpr std::size_t kSpareSuccessorLimit = 1024;
 
 std::size_t phase_index(const DecisionPhase phase) {
     return phase == DecisionPhase::Main ? 0 : 1;
 }
 
-std::unique_ptr<PublicNode> public_node(Decision decision) {
+std::unique_ptr<PublicNode> public_node(EntryPool& pool, Decision decision) {
     conceal_all(decision.state);
-    auto node = std::make_unique<PublicNode>();
+    auto node = pool.take_node();
     node->decision = std::move(decision);
     return node;
 }
@@ -51,15 +53,36 @@ std::uint64_t progress(const Decision& decision) {
         + (decision.phase == DecisionPhase::Cleanup ? 1U : 0U);
 }
 
-TypedEntries& PublicNode::entries_of(const SeatType& type) {
-    if (TypedEntries* found = find_entries(type)) return *found;
-    entries.push_back(TypedEntries{type, {}, {}});
-    return entries.back();
+EntrySlot& PublicNode::entry_at(const SeatType& type, const Layer layer) {
+    if (!has_primary) {
+        primary_type = type;
+        has_primary = true;
+        if (layer == Layer::Root) return primary_root;
+        if (!overflow) overflow = std::make_unique<Overflow>();
+        return overflow->primary_model;
+    }
+    if (primary_type == type) {
+        if (layer == Layer::Root) return primary_root;
+        if (!overflow) overflow = std::make_unique<Overflow>();
+        return overflow->primary_model;
+    }
+    if (!overflow) overflow = std::make_unique<Overflow>();
+    for (TypedEntries& typed : overflow->others) {
+        if (typed.type == type) return typed.at(layer);
+    }
+    overflow->others.push_back(TypedEntries{type, {}, {}});
+    return overflow->others.back().at(layer);
 }
 
-TypedEntries* PublicNode::find_entries(const SeatType& type) {
-    for (TypedEntries& typed : entries) {
-        if (typed.type == type) return &typed;
+EntrySlot* PublicNode::find_entry_at(const SeatType& type, const Layer layer) noexcept {
+    if (!has_primary) return nullptr;
+    if (primary_type == type) {
+        if (layer == Layer::Root) return &primary_root;
+        return overflow ? &overflow->primary_model : nullptr;
+    }
+    if (!overflow) return nullptr;
+    for (TypedEntries& typed : overflow->others) {
+        if (typed.type == type) return &typed.at(layer);
     }
     return nullptr;
 }
@@ -71,60 +94,59 @@ Successor* find_successor(PublicNode& node, const TurnChoice& choice) {
     return nullptr;
 }
 
-Successor& SuccessorBuilder::successor(PublicNode& node, const TurnChoice& choice) const {
+Successor& SuccessorBuilder::successor(PublicNode& node, const TurnChoice& choice, EntryPool& pool) const {
     if (Successor* existing = find_successor(node, choice)) return *existing;
-    auto made = std::make_unique<Successor>();
+    auto made = pool.take_successor();
     made->choice = choice;
-    // Only the purchase of a concealed reserve reads an identity the public lacks, and
-    // its choice names that card: apply it where the actor holds the card.
+    // Only buying a concealed reserve reads a hidden identity; the choice names it, so apply
+    // where the actor holds it.
     const Decision* base = &node.decision;
     std::optional<Decision> revealed;
-    const Primary& primary = choice.primary;
-    if (choice.phase == DecisionPhase::Main && primary.family == PrimaryFamily::BuyReserved) {
+    if (choice.is_main() && choice.family() == PrimaryFamily::BuyReserved) {
         const std::uint8_t actor = node.actor();
-        if (node.decision.state.players[actor].reserves[*primary.reserve_slot]->concealed) {
+        const std::uint8_t slot = *choice.reserve_slot();
+        if (node.decision.state.players[actor].reserves[slot]->concealed) {
             revealed = node.decision;
-            revealed->state.players[actor].reserves[*primary.reserve_slot]->card_id =
-                primary.target_card_id;
-            revealed->state.unknown_card_ids.erase(*primary.target_card_id);
+            const std::uint16_t card = *choice.target_card_id();
+            revealed->state.players[actor].reserves[slot]->card_id = card;
+            revealed->state.unknown_card_ids.erase(card);
             base = &*revealed;
         }
     }
-    if (choice.phase == DecisionPhase::Cleanup) {
+    if (choice.is_cleanup()) {
         TurnStep step = apply_cleanup(*base, choice, max_game_plies_, *catalog_);
         made->terminal = step.terminal;
-        if (!step.terminal) made->next = public_node(std::move(step.decision));
+        if (!step.terminal) made->next = public_node(pool, std::move(step.decision));
     } else {
         MainOutcome outcome = apply_main(*base, choice, max_game_plies_, *catalog_);
         if (outcome.terminal) {
             made->terminal = outcome.terminal;
         } else if (outcome.awaiting_draw()) {
             if (outcome.draw->kind == DrawKind::BlindReserve) {
-                // Whichever card is drawn, the public sees one concealed reservation.
                 TurnStep step = resolve_main(
                     outcome, outcome.outcome_card_ids.front(), max_game_plies_, *catalog_);
                 if (step.terminal) throw std::logic_error("a blind draw ended the game");
-                made->next = public_node(std::move(step.decision));
+                made->next = public_node(pool, std::move(step.decision));
             }
             made->draw = std::make_unique<MainOutcome>(std::move(outcome));
         } else {
             TurnStep step = resolve_main(std::move(outcome), std::nullopt, max_game_plies_, *catalog_);
             if (step.terminal) throw std::logic_error("an undrawn forced turn ended late");
-            made->next = public_node(std::move(step.decision));
+            made->next = public_node(pool, std::move(step.decision));
         }
     }
     node.successors.push_back(std::move(made));
     return *node.successors.back();
 }
 
-PublicNode& SuccessorBuilder::refill(Successor& successor, const std::uint16_t card) const {
+PublicNode& SuccessorBuilder::refill(Successor& successor, const std::uint16_t card, EntryPool& pool) const {
     for (OutcomeBranch& branch : successor.refills) {
         if (branch.card == card) return *branch.node;
     }
     TurnStep step = resolve_main(*successor.draw, card, max_game_plies_, *catalog_);
     // A forced cleanup that ends the game is adjudicated before any draw.
     if (step.terminal) throw std::logic_error("a refill outcome ended the game");
-    successor.refills.push_back(OutcomeBranch{card, public_node(std::move(step.decision))});
+    successor.refills.push_back(OutcomeBranch{card, public_node(pool, std::move(step.decision))});
     return *successor.refills.back().node;
 }
 
@@ -160,6 +182,20 @@ std::unique_ptr<InfoEntry> EntryPool::take(const DecisionPhase phase) {
     return entry;
 }
 
+std::unique_ptr<PublicNode> EntryPool::take_node() {
+    if (spare_nodes_.empty()) return std::make_unique<PublicNode>();
+    std::unique_ptr<PublicNode> node = std::move(spare_nodes_.back());
+    spare_nodes_.pop_back();
+    return node;
+}
+
+std::unique_ptr<Successor> EntryPool::take_successor() {
+    if (spare_successors_.empty()) return std::make_unique<Successor>();
+    std::unique_ptr<Successor> succ = std::move(spare_successors_.back());
+    spare_successors_.pop_back();
+    return succ;
+}
+
 void EntryPool::release(std::unique_ptr<InfoEntry> entry) {
     if (!entry) return;
     entry->edges.reset(0);
@@ -175,16 +211,32 @@ void EntryPool::release(std::unique_ptr<PublicNode> root) {
     while (!stack_.empty()) {
         std::unique_ptr<PublicNode> node = std::move(stack_.back());
         stack_.pop_back();
-        for (TypedEntries& typed : node->entries) {
-            for (EntrySlot* slot : {&typed.root, &typed.model}) {
-                if (auto* active = std::get_if<Expanded>(slot)) release(std::move(*active));
+        if (auto active = node->primary_root.take_expanded()) release(std::move(active));
+        node->primary_root.reset();
+        node->has_primary = false;
+        if (node->overflow) {
+            if (auto active = node->overflow->primary_model.take_expanded()) release(std::move(active));
+            for (TypedEntries& typed : node->overflow->others) {
+                if (auto active = typed.root.take_expanded()) release(std::move(active));
+                if (auto active = typed.model.take_expanded()) release(std::move(active));
             }
+            node->overflow.reset();
         }
-        for (const std::unique_ptr<Successor>& successor : node->successors) {
+        for (std::unique_ptr<Successor>& successor : node->successors) {
             if (successor->next) stack_.push_back(std::move(successor->next));
             for (OutcomeBranch& branch : successor->refills) {
                 if (branch.node) stack_.push_back(std::move(branch.node));
             }
+            if (spare_successors_.size() < kSpareSuccessorLimit) {
+                successor->terminal.reset();
+                successor->draw.reset();
+                successor->refills.clear();
+                spare_successors_.push_back(std::move(successor));
+            }
+        }
+        node->successors.clear();
+        if (spare_nodes_.size() < kSpareNodeLimit) {
+            spare_nodes_.push_back(std::move(node));
         }
     }
 }

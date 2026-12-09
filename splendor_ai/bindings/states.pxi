@@ -4,6 +4,11 @@ cdef extern from "cppsml/arrow/states.hpp" namespace "cppsml::arrow":
         const string& catalog_path,
         uint32_t max_game_plies,
     ) except +
+    void* fork_starts_arrow(
+        void* source_stream,
+        const string& catalog_path,
+        uint32_t max_game_plies,
+    ) except +
 
 
 cdef extern from "cppsml/episode/state_sampler.hpp" namespace "cppsml":
@@ -41,6 +46,15 @@ def _import_start_states_arrow(str catalog_path, uint32_t max_game_plies, state_
     return _export_stream(output)
 
 
+def _fork_starts_arrow(str catalog_path, uint32_t max_game_plies, source_reader):
+    """Marked fork starts of a natively replayed sml-fork-source-v1 stream."""
+    cdef string native_path = catalog_path.encode("utf-8")
+    input_capsule = source_reader.__arrow_c_stream__()
+    cdef void* input_stream = _stream_pointer(input_capsule, "source_reader")
+    cdef void* output = fork_starts_arrow(input_stream, native_path, max_game_plies)
+    return _export_stream(output)
+
+
 cdef void _sampler_inputs(
     list behaviors,
     list strata,
@@ -63,7 +77,6 @@ cdef void _sampler_inputs(
 
 
 def _validate_sampling(dict request):
-    """Raise unless a resolved sampling request satisfies the native sampler."""
     cdef vector[RulePolicy] native_behaviors
     cdef vector[uint32_t] native_weights
     cdef vector[SamplerStratum] native_strata
@@ -114,4 +127,7 @@ def _sample_states_arrow(
         min_rollout_plies, max_start_ply, input_stream, state_count, parallel_workers,
     )
     states, provenance = _export_stream_pair(output.states, output.provenance)
-    return states, provenance, output.stratum_attempts
+    attempts = _row_array(
+        output.stratum_attempts.data(), output.stratum_attempts.size(), np.uint64
+    )
+    return states, provenance, attempts

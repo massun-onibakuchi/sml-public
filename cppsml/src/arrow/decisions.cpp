@@ -10,7 +10,6 @@
 namespace cppsml::arrow_internal {
 namespace {
 
-// Field positions of `configure_decision_schema`.
 constexpr std::int64_t kObservationField = 3;
 constexpr std::int64_t kPhaseField = 7;
 
@@ -30,26 +29,22 @@ DecisionBatches::DecisionBatches(void* decision_stream)
     check(ArrowArrayStreamGetSchema(stream_, &schema_.value, &error), "read decision schema");
     SchemaGuard expected;
     configure_decision_schema(&expected.value);
-    const auto field = [&](const std::int64_t expected_index) {
-        const ArrowSchema& wanted = *expected.value.children[expected_index];
-        for (std::int64_t index = 0; index < schema_.value.n_children; ++index) {
-            const char* name = schema_.value.children[index]->name;
-            if (name && std::strcmp(name, wanted.name) == 0) {
-                if (!schema_equal(*schema_.value.children[index], wanted)) {
-                    throw std::invalid_argument(
-                        std::string("decision field ") + wanted.name
-                        + " does not match the staged-decision schema");
-                }
-                return index;
-            }
-        }
-        throw std::invalid_argument(
-            std::string("decision Arrow stream has no ") + wanted.name + " field");
-    };
-    observation_ = field(kObservationField);
-    phase_ = field(kPhaseField);
+    observation_ = field(*expected.value.children[kObservationField]);
+    phase_ = field(*expected.value.children[kPhaseField]);
     check(ArrowArrayViewInitFromSchema(&view_.value, &schema_.value, &error),
           "initialize decision view");
+}
+
+std::int64_t DecisionBatches::field(const ArrowSchema& wanted) const {
+    for (std::int64_t index = 0; index < schema_.value.n_children; ++index) {
+        const ArrowSchema& candidate = *schema_.value.children[index];
+        if (candidate.name && std::strcmp(candidate.name, wanted.name) == 0) {
+            if (schema_equal(candidate, wanted)) return index;
+            throw std::invalid_argument(std::string("decision field ") + wanted.name
+                                        + " does not match the staged-decision schema");
+        }
+    }
+    throw std::invalid_argument(std::string("decision Arrow stream has no ") + wanted.name + " field");
 }
 
 bool DecisionBatches::next() {
@@ -89,7 +84,6 @@ Decision DecisionBatches::decision(
 
 void* release_batches(const ArrowSchema& schema, BatchList& batches, const std::string_view what) {
     if (batches.arrays.empty()) throw std::invalid_argument("decision stream is empty");
-    // The stream owns a copy of the schema.
     SchemaGuard owned;
     check(ArrowSchemaDeepCopy(&schema, &owned.value), "copy " + std::string(what) + " schema");
     return make_stream(owned.value, batches.arrays, what);

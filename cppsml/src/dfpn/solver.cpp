@@ -9,12 +9,11 @@
 namespace cppsml::internal {
 namespace {
 
-// Proof and disproof numbers saturate here; a proven node has (0, infinity) and a
-// refuted one (infinity, 0).
+// Saturating pn/dn; proven = (0, inf), refuted = (inf, 0).
 constexpr std::uint32_t kInfinity = 0x3FFFFFFF;
 static_assert(kMaxSureWinHorizonTurns < 256);  // LevelKey retains the low ply byte.
 constexpr std::size_t kUnplannedSlots = std::size_t{1} << 13;
-// Node levels per turn: MAIN, an observed draw, CLEANUP.
+// MAIN, observed draw, CLEANUP.
 constexpr std::size_t kLevelsPerTurn = 3;
 
 std::uint32_t add(const std::uint32_t left, const std::uint32_t right) {
@@ -22,19 +21,18 @@ std::uint32_t add(const std::uint32_t left, const std::uint32_t right) {
         std::min<std::uint64_t>(kInfinity, std::uint64_t{left} + right));
 }
 
-// A choice's last-round class: a purchase by its card, a visible reservation by its card, a
-// blind reservation by its tier (its private draw may inform the prover), every take alike,
-// a cleanup by its noble.
+// Last-round class: purchase/visible reserve by card, blind reserve by tier, all takes alike,
+// cleanup by noble.
 std::uint32_t choice_class(const TurnChoice& choice) {
-    if (choice.phase == DecisionPhase::Cleanup) {
-        return 0x40000U + (choice.noble_slot ? *choice.noble_slot + 1U : 0U);
+    if (choice.is_cleanup()) {
+        const auto slot = choice.noble_slot();
+        return 0x40000U + (slot ? *slot + 1U : 0U);
     }
-    const Primary& primary = choice.primary;
-    switch (primary.family) {
-        case PrimaryFamily::BuyVisible: return 0x10000U + *primary.target_card_id;
-        case PrimaryFamily::BuyReserved: return 0x60000U + (*primary.reserve_slot << 8) + *primary.target_card_id;
-        case PrimaryFamily::ReserveVisible: return 0x20000U + *primary.target_card_id;
-        case PrimaryFamily::ReserveBlind: return 0x50000U + primary.source_tier.value_or(0);
+    switch (choice.family()) {
+        case PrimaryFamily::BuyVisible: return 0x10000U + *choice.target_card_id();
+        case PrimaryFamily::BuyReserved: return 0x60000U + (*choice.reserve_slot() << 8) + *choice.target_card_id();
+        case PrimaryFamily::ReserveVisible: return 0x20000U + *choice.target_card_id();
+        case PrimaryFamily::ReserveBlind: return 0x50000U + choice.source_tier().value_or(0);
         case PrimaryFamily::Take:
         case PrimaryFamily::PassForced: return 0x30000U;
     }
@@ -63,11 +61,8 @@ std::uint32_t ProofSolver::remaining(const ProofNode& node) const {
     return used >= query_.horizon_turns ? 0 : query_.horizon_turns - used;
 }
 
-// A generated node's proof and disproof numbers: exact for a terminal, an exhausted
-// horizon, a stored result or a bound's verdict; otherwise the envelope's estimate: the
-// proof number counts the prover's fewest own turns still needed to reach a winning score,
-// the disproof number how far the envelope overshoots that score. Estimates only order the
-// search. The node that reaches the budget is the last one generated.
+// Exact for terminals, exhausted horizons, stored results and bound verdicts; else an
+// ordering-only estimate.
 void ProofSolver::evaluate(Child& child) {
     constexpr Numbers kProven{0, kInfinity};
     constexpr Numbers kRefuted{kInfinity, 0};
@@ -89,8 +84,8 @@ void ProofSolver::evaluate(Child& child) {
     }
     OpenEstimate estimate;
     if (query_.bounds) {
-        // Re-expansions regenerate a node many times; a node whose secured-plan searches
-        // failed skips them. The tag is lossy: a collision can only withhold a plan verdict.
+        // Skips re-running failed secured-plan searches; a lossy tag collision only withholds a
+        // plan verdict.
         std::uint64_t* unplanned = nullptr;
         std::uint64_t tag = 0;
         if (!unplanned_.empty()) {
@@ -107,7 +102,6 @@ void ProofSolver::evaluate(Child& child) {
                 child.numbers = kRefuted;
                 return;
             case ProofVerdict::ProverWins:
-                // Every choice wins, but a restricted prover may have none it can play.
                 if (game_->prover_chooses(child.node) && game_->restricted()) {
                     game_->choices(child.node, playable_);
                     if (playable_.empty()) {
@@ -119,7 +113,6 @@ void ProofSolver::evaluate(Child& child) {
                 return;
             case ProofVerdict::ClosingChoice:
             case ProofVerdict::ProverSecures:
-                // The witness plays only choices the prover's knowledge supports.
                 child.numbers = kProven;
                 return;
             case ProofVerdict::Open:
@@ -129,9 +122,7 @@ void ProofSolver::evaluate(Child& child) {
     child.numbers = Numbers{1 + estimate.turns, 1 + estimate.excess};
 }
 
-// Generates the children of `node` at `depth` in search order, stopping at the first that
-// decides the node -- a proven child of an OR node or a refuted child of an AND node -- or
-// once the budget is spent, which leaves the expansion incomplete.
+// Stops at the first deciding child or when the budget is spent (then incomplete).
 void ProofSolver::expand(const Child& parent, const std::size_t depth) {
     const auto& node = parent.node;
     Level& level = levels_[depth];
@@ -179,9 +170,8 @@ void ProofSolver::expand(const Child& parent, const std::size_t depth) {
     level.complete = true;
 }
 
-// Whether the denial-and-relevance skill's choice classes apply at this decision: a last
-// round whose one later seat, if any, keeps a legal take whatever this turn does to the bank
-// (a take removes at most three gems).
+// Last round whose one later seat, if any, keeps a legal take whatever this turn does to the
+// bank.
 bool ProofSolver::last_round_classes(const ProofNode& node) const {
     const State& state = node.decision.state;
     const std::uint32_t window = bounds_->ending_window(state, remaining(node));
@@ -191,7 +181,6 @@ bool ProofSolver::last_round_classes(const ProofNode& node) const {
     for (std::uint32_t turn = spent ? 1 : 0; turn < window; ++turn) {
         const std::uint32_t seat = (state.current_player + turn) % kPlayerCount;
         if (++primaries[seat] > 1) return false;
-        // A cleanup's returns are free only if its actor has no primary left.
         if (spent && seat == state.current_player) return false;
         if (turn > 0) ++later;
     }
@@ -202,10 +191,7 @@ bool ProofSolver::last_round_classes(const ProofNode& node) const {
     return gems >= (spent ? 1 : 4);
 }
 
-// Nagai's multiple-iterative-deepening df-pn: expand once, then repeatedly descend into
-// the most proving child (OR: least pn; AND: least dn) with thresholds that return as
-// soon as its sibling would become preferable, until the node's numbers reach their own
-// thresholds, it is decided, or the budget is spent. Stores and returns the numbers.
+// Nagai's MID df-pn.
 ProofSolver::Numbers ProofSolver::search(
     const Child& parent, const Numbers thresholds, const std::size_t depth) {
     expand(parent, depth);
@@ -214,7 +200,7 @@ ProofSolver::Numbers ProofSolver::search(
     Numbers numbers;
     std::size_t best = 0;
     while (true) {
-        // OR: pn is the least child pn and dn the sum; AND the reverse.
+        // OR: pn = min child pn, dn = sum; AND the reverse.
         std::uint32_t& least = chooses ? numbers.pn : numbers.dn;
         std::uint32_t& sum = chooses ? numbers.dn : numbers.pn;
         least = kInfinity;
@@ -232,8 +218,7 @@ ProofSolver::Numbers ProofSolver::search(
                 second = own;
             }
         }
-        // An ungenerated remainder is one unknown child: an OR node it leaves unrefuted
-        // and an AND node unproven.
+        // An ungenerated remainder counts as one unknown child.
         if (!level.complete) {
             least = std::min<std::uint32_t>(least, 1);
             sum = add(sum, 1);
@@ -247,7 +232,6 @@ ProofSolver::Numbers ProofSolver::search(
                       std::min(thresholds.dn, add(second, 1))};
         child.numbers = search(child, child_thresholds, depth + 1);
     }
-    // A decision stores its best child's choice index; a draw, its outcome index.
     const bool chosen = parent.node.kind != ProofNodeKind::Chance && best < level.indices.size();
     table_.store(parent.key, parent.hash, numbers, chosen ? level.indices[best] : static_cast<std::uint16_t>(best));
     return numbers;
@@ -268,15 +252,12 @@ ProofOutcome ProofSolver::solve(const ProofNode& root, const ProofQuery& query) 
     if (query.bounds && query.terms.secure_plan && unplanned_.empty()) unplanned_.assign(kUnplannedSlots, 0);
     const std::size_t depth = kLevelsPerTurn * (std::size_t{query.horizon_turns} + 1);
     if (levels_.size() < depth) levels_.resize(depth);
-    // Horizon deepening: a win within a horizon is a win within every larger one, and
-    // horizons with the same ending window share their status, wins ending at closings. Each
-    // shorter window's least horizon is solved first, from an empty table, until one proves
-    // the win or the budget runs out; the query's own horizon answers last.
+    // Horizon deepening: solve each shorter ending window's least horizon first (empty table);
+    // the query's own horizon last.
     std::array<std::uint32_t, kMaxSureWinHorizonTurns> horizons{};
     std::size_t count = 0;
     if (query.deepening && root.kind != ProofNodeKind::Terminal) {
         const State& state = root.decision.state;
-        // A post-choice query still counts from before that choice.
         const std::uint32_t spent = state.game_ply - query.start_ply;
         const std::uint32_t last = bounds_->ending_window(state, remaining(root));
         std::uint32_t previous = 0;
@@ -290,7 +271,7 @@ ProofOutcome ProofSolver::solve(const ProofNode& root, const ProofQuery& query) 
     horizons[count++] = query.horizon_turns;
     ProofOutcome outcome;
     for (std::size_t level = 0; level < count; ++level) {
-        // A shorter-window refutation is not an answer at the requested horizon.
+        // A shorter-window refutation does not answer the requested horizon.
         if (exhausted_) {
             outcome.status = ProofStatus::Unknown;
             break;
@@ -303,9 +284,8 @@ ProofOutcome ProofSolver::solve(const ProofNode& root, const ProofQuery& query) 
     return outcome;
 }
 
-// An AND needs only one counterexample. Try an inexpensive policy for finding it
-// before charging df-pn for all its children. At OR nodes cover every class, or
-// return open. Only zero numbers are stored in the shared table.
+// Cheap counterexample search before full df-pn; OR nodes must cover every class or return
+// open. Only zero numbers are stored.
 ProofSolver::Numbers ProofSolver::scout(const Child& parent, std::size_t depth, std::uint64_t stop) {
     constexpr Numbers open{1, 1};
     auto& level = levels_[depth];
@@ -325,7 +305,9 @@ ProofSolver::Numbers ProofSolver::scout(const Child& parent, std::size_t depth, 
     for (std::size_t pos = 0; pos < limit; ++pos) {
         if (nodes_ >= stop) return open;
         const std::size_t index = first_then_rest(first, pos);
-        if (merge || (!chance && !chooses && level.choices[index].primary.family != PrimaryFamily::Take)) {
+        if (merge || (!chance && !chooses
+                      && (level.choices[index].is_cleanup()
+                          || level.choices[index].family() != PrimaryFamily::Take))) {
             const auto key = choice_class(level.choices[index]);
             if (std::find(level.classes.begin(), level.classes.end(), key) != level.classes.end()) continue;
             level.classes.push_back(key);
@@ -335,8 +317,7 @@ ProofSolver::Numbers ProofSolver::scout(const Child& parent, std::size_t depth, 
         evaluate(child);
         auto n = child.numbers;
         if (n.pn && n.dn) {
-            // At the root save some effort for other actions even if the first
-            // has no easy rebuttal. Their disproofs still help the full search.
+            // Cap root scouting per action; disproofs still help the full search.
             const auto child_stop = depth == 0 ? nodes_ + std::min<std::uint64_t>(stop - nodes_, 4096) : stop;
             n = scout(child, depth + 1, child_stop);
         }
@@ -356,8 +337,7 @@ ProofSolver::Numbers ProofSolver::scout(const Child& parent, std::size_t depth, 
     return cut;
 }
 
-// Prefer to expose a card the prover cannot score soon, especially if a rival
-// could buy it now. This is ordering, not a release bound on the other outcomes.
+// Ordering only: prefer exposing a card the prover cannot score soon.
 std::size_t ProofSolver::adverse_draw(const ProofNode& node, const std::vector<std::uint16_t>& cards) const {
     if (cards.size() < 2) return 0;
     const auto& state = node.decision.state;
@@ -394,8 +374,6 @@ ProofOutcome ProofSolver::solve_level(const ProofNode& root) {
         }
     }
     if (top.numbers.pn == 0 && game_->prover_chooses(root)) {
-        // A searched root names its proof choice; a root a secured plan wins plays its first
-        // step; a root the final-turn bounds decide wins with any.
         if (const auto* entry = table_.find(top.key, top.hash)) {
             outcome.choice = levels_[0].choices[entry->best];
         } else {
@@ -433,10 +411,8 @@ ProofCertificate ProofSolver::certificate() {
     return certificate;
 }
 
-// Re-derives the proof below `node` from the table, regenerating every covered reply and
-// draw, and records the prover's choice at each of its decisions. A node is proven by the
-// table or by a bound's verdict; a proven prover decision without a table entry is its own
-// final turn with a lead, where every choice wins.
+// Records the prover's choice at each decision; a proven prover decision without an entry is
+// its final turn with a lead.
 void ProofSolver::extract(
     const ProofNode& node,
     ProofCertificate& certificate,
@@ -451,9 +427,7 @@ void ProofSolver::extract(
     if (!visited.insert(key).second) return;
     const std::uint32_t left = remaining(node);
     if (left == 0) throw std::logic_error("a certified play outlasts the horizon");
-    // Only called on an already-proven prefix. If the prover has no more
-    // decision, store nothing; for a closer with just one turn, every reached
-    // observation admits an immediate win that can be checked locally.
+    // Proven prefix only; a one-turn closer is checked locally.
     const auto window = bounds_->ending_window(node.decision.state, left);
     if (window == 1 && node.actor() != game_->prover()) return;
     if (game_->prover() == (node.decision.state.starting_player + kPlayerCount - 1) % kPlayerCount
@@ -474,7 +448,6 @@ void ProofSolver::extract(
         }
         if (verdict != ProofVerdict::ProverWins) throw std::logic_error("a certified node is not proven");
         if (node.actor() != game_->prover()) {
-            // The other seat's final turn cannot catch up: no prover decision follows.
             return;
         }
     }

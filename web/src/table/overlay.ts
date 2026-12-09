@@ -1,13 +1,9 @@
-// The table's DOM layer over the canvas: one element per piece a player can act on or read,
-// placed over the piece's projected box. Proxies are real buttons, so the table plays by
-// keyboard and screen reader, and carry the board's names (test IDs, classes, `data-card`);
-// labels keep counts and names crisp at any size.
+// DOM elements placed over pieces' projected boxes: real buttons for keyboard and screen
+// readers, crisp labels.
 
 import { Vector3 } from "three";
 import type { Stage } from "./stage.ts";
 
-// A piece's box on the table: centre on the felt, half extents, top (and bottom, for pieces
-// held above the felt) and turn.
 export interface Box {
   x: number;
   z: number;
@@ -21,10 +17,9 @@ export interface Box {
 interface Placed {
   node: HTMLElement;
   box: Box | null;
-  // Labels mark a point (the box's top centre) instead of covering the box.
+  // Marks the box's top centre instead of covering it.
   point: boolean;
-  // A contained point element hangs just below its point and ends at it (right-aligned), and
-  // is pushed back inside the table where it would cross an edge.
+  // Right-aligned below its point, pushed back inside the table.
   contain: boolean;
   used: boolean;
 }
@@ -42,12 +37,12 @@ export class Overlay {
     host.append(this.root);
   }
 
-  // Starts a render pass: anything not claimed before `end` is removed.
+  // Anything not claimed before `end` is removed.
   begin(): void {
     for (const item of this.placed.values()) item.used = false;
   }
 
-  // A group container (e.g. a seat's reserves) holding proxies; it takes no space itself.
+  // Takes no space itself.
   group(key: string, testid: string): HTMLElement {
     let node = this.groups.get(key);
     if (!node) {
@@ -60,7 +55,6 @@ export class Overlay {
     return node;
   }
 
-  // The element for `key`, created by `make` on first use and moved into `parent`.
   claim<T extends HTMLElement>(key: string, make: () => T, options: { parent?: HTMLElement; point?: boolean; contain?: boolean } = {}): T {
     let item = this.placed.get(key);
     if (!item) {
@@ -90,7 +84,6 @@ export class Overlay {
     return this.placed.get(key)?.node;
   }
 
-  // The key whose element is, or contains, `target`.
   keyOf(target: EventTarget | null): string | null {
     for (const [key, item] of this.placed) {
       if (target instanceof Node && item.node.contains(target)) return key;
@@ -98,7 +91,6 @@ export class Overlay {
     return null;
   }
 
-  // Re-projects every element onto the current view.
   layout(): void {
     for (const item of this.placed.values()) {
       if (!item.box) continue;

@@ -1,4 +1,3 @@
-# cppsml lint: run correctness-focused clang-tidy checks without formatting or style enforcement.
 name: cpp-lint
 
 on:
@@ -13,9 +12,7 @@ permissions:
 
 concurrency:
   group: cpp-lint-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'automatic' }}
-  # PR diffs cover the entire change; a docs-only main push must not cancel
-  # the preceding code push whose checks still need to complete.
-  # Unique push groups also prevent replacement of pending main checks.
+  # PR diffs are cumulative; pushes need separate groups to preserve running and pending checks.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -37,7 +34,6 @@ jobs:
         run: python3 .github/scripts/ci_scope.py
   clang-tidy:
     needs: changes
-    # A failed router falls back to full validation.
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.lint == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20

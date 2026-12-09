@@ -1,3 +1,3 @@
-"""Prepare training data from PV sources: caches, search-evidence stores and targets."""
+"""Training data preparation: caches, evidence stores, targets."""
 
 __all__: list[str] = []

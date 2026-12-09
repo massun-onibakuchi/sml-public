@@ -1,5 +1,4 @@
-// One ONNX actor on ONNX Runtime Web: the exact staged graph, checked against its digest,
-// on the WebAssembly CPU runtime or, when chosen, the WebGPU runtime.
+// ONNX actors on ONNX Runtime Web (CPU WebAssembly or WebGPU).
 
 import type * as Ort from "onnxruntime-web/wasm";
 import type { Engine, OrtFeed } from "./engine.js";
@@ -15,12 +14,11 @@ export interface Evaluation {
 
 export interface Model {
   backend: Backend;
-  /** Leaves the search descends per `run` (`docs/specs/search.md#leaf-batches`). */
+  /** Leaves per `run` (`docs/specs/search.md#leaf-batches`). */
   leafBatch: number;
   run(feeds: Record<string, OrtFeed>): Promise<Evaluation>;
 }
 
-// Each backend's leaf batch (docs/specs/web.md, "Model and search").
 export const LEAF_BATCH: Record<Backend, number> = { wasm: 1, webgpu: 16 };
 
 let runtimeBase: URL | null = null;
@@ -29,8 +27,7 @@ let gpu: Promise<Runtime> | null = null;
 
 function cpuThreads(): number {
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") return 1;
-  // Leave capacity for the board and other applications. Memory is an optional,
-  // coarse browser hint, not a requirement for running on Safari/Firefox.
+  // Leave capacity for the board; deviceMemory is an optional coarse hint.
   const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
   const cap = memory !== undefined && memory <= 4 ? 2 : 4;
   return Math.max(1, Math.min(cap, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
@@ -40,8 +37,13 @@ export function configureRuntime(base: string): void {
   runtimeBase = new URL("ort/", base);
 }
 
-export function webGpuAvailable(): boolean {
-  return "gpu" in navigator && typeof DecompressionStream !== "undefined";
+let adapterAvailable: Promise<boolean> | undefined;
+
+export function webGpuAvailable(): Promise<boolean> {
+  // Chromium can expose navigator.gpu with no usable adapter.
+  const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
+  return adapterAvailable ??= gpu && typeof DecompressionStream !== "undefined"
+    ? gpu.requestAdapter().then(Boolean, () => false) : Promise.resolve(false);
 }
 
 async function runtime(backend: Backend): Promise<Runtime> {
@@ -49,7 +51,7 @@ async function runtime(backend: Backend): Promise<Runtime> {
   const base = runtimeBase;
   if (backend === "wasm") {
     cpu ??= import("onnxruntime-web/wasm").then((loaded) => {
-      // Pthreads need the original same-origin module, not the application's chunk.
+      // Pthreads need the original same-origin module.
       loaded.env.wasm.wasmPaths = {
         wasm: new URL("ort-wasm-simd-threaded.wasm", base).href,
         mjs: new URL("ort-wasm-simd-threaded.mjs", base).href,
@@ -59,7 +61,7 @@ async function runtime(backend: Backend): Promise<Runtime> {
     });
     return cpu;
   }
-  // Imported on first use: WebGPU is opt-in, and its runtime is several times the CPU one.
+  // WebGPU is opt-in and its runtime is several times larger.
   gpu ??= (async () => {
     const [loaded, response] = await Promise.all([
       import("onnxruntime-web/webgpu"),
@@ -75,13 +77,13 @@ async function runtime(backend: Backend): Promise<Runtime> {
 }
 
 export async function createModel(engine: Engine, bytes: Uint8Array, backend: Backend): Promise<Model> {
-  if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
+  if (backend === "webgpu" && !await webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
   const ort = await runtime(backend);
   const session = await ort.InferenceSession.create(engine.boundGraph(bytes), {
     executionProviders: [backend],
     graphOptimizationLevel: "all",
   }).finally(() => {
-    // ORT only reads these bytes on its first initialization.
+    // ORT reads these bytes only on first initialization.
     if (backend === "webgpu") delete ort.env.wasm.wasmBinary;
   });
   return {

@@ -1,4 +1,3 @@
-# Never use pip directly. Use uv instead.
 prefix_rule(
     pattern = ["pip", "install"],
     decision = "forbidden",

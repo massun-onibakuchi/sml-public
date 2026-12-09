@@ -1,5 +1,3 @@
-"""Shared parser, validation, and diff selection for report metadata."""
-
 from __future__ import annotations
 
 import json
@@ -11,7 +9,9 @@ from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPORT_DIR = REPO_ROOT / "docs" / "reports"
+FINDING_DIR = REPO_ROOT / "docs" / "findings"
 REPORT_NAME = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})-.+\.md$")
+FINDING_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+\.md$")
 KEY = re.compile(r"^[a-z][a-z0-9_]*$")
 TAG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)?$")
 TEXT_LIMITS = {
@@ -26,7 +26,7 @@ TAG_MAX_COUNT = 5
 KINDS = {"experiment", "precommitment", "synthesis", "investigation"}
 STATUSES = {"planned", "running", "completed", "stopped", "invalid"}
 OUTCOMES = {"supports", "weakens", "mixed", "inconclusive", "none"}
-RELEVANCE = {"active", "scoped", "superseded"}
+OPEN_STATUSES = {"planned", "running"}
 FIELD_ORDER = (
     "kind",
     "status",
@@ -34,7 +34,8 @@ FIELD_ORDER = (
     "hypothesis",
     "outcome",
     "conclusion",
-    "relevance",
+    "reviewed_findings",
+    "distilled_findings",
     "scope",
     "tags",
 )
@@ -46,14 +47,18 @@ FIELD_HELP = {
     "hypothesis": "falsifiable expectation for an experiment; null when not applicable",
     "outcome": "effect of the evidence on the hypothesis",
     "conclusion": "claim supported by this report's evidence",
-    "relevance": "current retrieval status",
     "scope": "boundary within which the conclusion applies",
     "tags": "retrieval terms",
+    "reviewed_findings": "docs/findings notes that shaped a decision in this design, not every note read",
+    "distilled_findings": (
+        "docs/findings notes created or updated from this report's evidence; null while planned "
+        "or running. Closing a study distills each reusable result; [] means none was recorded"
+    ),
 }
 SEMANTIC_RULES = (
     "Completed report evidence is historical; do not rewrite observations to match later beliefs.",
-    "Express changes in applicability through relevance and scope rather than rewriting prior evidence.",
-    "Current beliefs spanning multiple reports belong in research synthesis, not retroactive edits to individual reports.",
+    "Reusable conclusions and their current applicability live in docs/findings notes, one mechanism per note; update those notes rather than rewriting prior evidence.",
+    "Do not restate known dead ends in a report; list the notes you relied on in reviewed_findings and describe only how this design treats them.",
 )
 
 
@@ -61,9 +66,9 @@ class CatalogError(ValueError):
     pass
 
 
-def read_frontmatter(path: Path) -> dict[str, Any]:
-    """Parse a `---`-fenced block of `<key>: <JSON literal>` lines."""
-    lines = path.read_text(encoding="utf-8").splitlines()
+def read_frontmatter(path: Path, text: str | None = None) -> dict[str, Any]:
+    """Parse a `---`-fenced block of `<key>: <JSON literal>` lines from `path` or its `text`."""
+    lines = (path.read_text(encoding="utf-8") if text is None else text).splitlines()
     if not lines or lines[0] != "---":
         raise CatalogError(f"{path}: missing frontmatter")
 
@@ -108,6 +113,16 @@ def _bounded_text(path: Path, metadata: dict[str, Any], key: str) -> str:
     return value
 
 
+def _finding_names(path: Path, value: Any, key: str) -> list[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(name, str) or FINDING_NAME.fullmatch(name) is None for name in value
+    ):
+        raise CatalogError(f"{path}: {key!r} must be a list of docs/findings file names")
+    if len(set(value)) != len(value):
+        raise CatalogError(f"{path}: {key!r} must not contain duplicates")
+    return value
+
+
 def parse_report(path: Path) -> dict[str, Any]:
     match = REPORT_NAME.match(path.name)
     if not match:
@@ -133,7 +148,6 @@ def parse_report(path: Path) -> dict[str, Any]:
     question = _bounded_text(path, metadata, "question")
     outcome = _nonempty_string(path, metadata, "outcome")
     conclusion = _bounded_text(path, metadata, "conclusion")
-    relevance = _nonempty_string(path, metadata, "relevance")
     scope = _bounded_text(path, metadata, "scope")
 
     hypothesis = metadata["hypothesis"]
@@ -170,16 +184,29 @@ def parse_report(path: Path) -> dict[str, Any]:
         raise CatalogError(f"{path}: unknown status {status!r}")
     if outcome not in OUTCOMES:
         raise CatalogError(f"{path}: unknown outcome {outcome!r}")
-    if relevance not in RELEVANCE:
-        raise CatalogError(f"{path}: unknown relevance {relevance!r}")
     if kind == "experiment" and not hypothesis:
         raise CatalogError(f"{path}: experiment reports require a hypothesis")
     if kind == "experiment" and status == "completed" and outcome == "none":
         raise CatalogError(f"{path}: completed experiments require an outcome")
-    if status in {"planned", "running"} and outcome != "none":
+    if status in OPEN_STATUSES and outcome != "none":
         raise CatalogError(
             f"{path}: planned/running reports must keep outcome='none'"
         )
+
+    reviewed = _finding_names(path, metadata["reviewed_findings"], "reviewed_findings")
+    distilled = metadata["distilled_findings"]
+    if status in OPEN_STATUSES:
+        if distilled is not None:
+            raise CatalogError(
+                f"{path}: planned/running reports must keep distilled_findings=null"
+            )
+    elif distilled is None:
+        raise CatalogError(
+            f"{path}: a {status} report must list the docs/findings notes its evidence created "
+            "or updated in distilled_findings ([] only when it yields no reusable finding)"
+        )
+    else:
+        distilled = _finding_names(path, distilled, "distilled_findings")
 
     return {
         "date": report_date,
@@ -187,12 +214,13 @@ def parse_report(path: Path) -> dict[str, Any]:
         "kind": kind,
         "status": status,
         "outcome": outcome,
-        "relevance": relevance,
         "question": question,
         "hypothesis": hypothesis,
         "conclusion": conclusion,
         "scope": scope,
         "tags": tags,
+        "reviewed_findings": reviewed,
+        "distilled_findings": distilled,
     }
 
 
@@ -208,7 +236,6 @@ def render_contract() -> str:
         "kind": KINDS,
         "status": STATUSES,
         "outcome": OUTCOMES,
-        "relevance": RELEVANCE,
     }
     for key in FIELD_ORDER:
         detail = FIELD_HELP[key]
@@ -236,6 +263,9 @@ def render_contract() -> str:
             "- experiment requires a non-null hypothesis",
             "- completed experiment requires outcome != none",
             "- planned or running reports require outcome = none",
+            "- planned or running reports require distilled_findings = null",
+            "- completed, stopped or invalid reports require a distilled_findings list",
+            "- every listed finding must exist under docs/findings/",
             "",
             "Semantic rules:",
             *(f"- {rule}" for rule in SEMANTIC_RULES),
@@ -255,8 +285,20 @@ def _scan_reports(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], list[str
     return records, errors
 
 
-def validate_reports(paths: Iterable[Path]) -> list[dict[str, Any]]:
+def validate_reports(
+    paths: Iterable[Path], finding_dir: Path = FINDING_DIR, root: Path = REPO_ROOT
+) -> list[dict[str, Any]]:
+    paths = list(paths)
     records, errors = _scan_reports(paths)
+    by_name = {path.name: path for path in paths}
+    # Notes may later be pruned; only names this change cites anew must exist.
+    for record in records:
+        base = frontmatter_at_base(by_name[record["file"]], root) or {}
+        for key in ("reviewed_findings", "distilled_findings"):
+            cited = base.get(key) if isinstance(base.get(key), list) else []
+            for name in record[key] or ():
+                if name not in cited and not (finding_dir / name).is_file():
+                    errors.append(f"{record['file']}: {key} names missing finding {name!r}")
     if errors:
         raise CatalogError("\n".join(errors))
     return records
@@ -287,8 +329,6 @@ def git_optional(root: Path, *args: str) -> str | None:
 
 
 def main_ref(root: Path) -> str:
-    """Return the first of origin/main or main that exists."""
-
     for candidate in ("origin/main", "main"):
         if git_optional(root, "rev-parse", "--verify", "--quiet", candidate) is not None:
             return candidate
@@ -305,12 +345,26 @@ def merge_base_with_main(root: Path) -> str:
     raise CatalogError("cannot determine merge base with origin/main or main")
 
 
-def changed_paths(root: Path, pathspec: str) -> list[str]:
-    """Return existing files under `pathspec` changed from the main-branch merge base.
+def frontmatter_at_base(path: Path, root: Path = REPO_ROOT) -> dict[str, Any] | None:
+    """The file's frontmatter at main's merge base; None if it did not exist there or git cannot
+    tell."""
+    try:
+        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        base = merge_base_with_main(root)
+    except (ValueError, CatalogError):
+        return None
+    text = git_optional(root, "show", f"{base}:{rel}")
+    if text is None:
+        return None
+    try:
+        return read_frontmatter(path, text)
+    except CatalogError:
+        return None
 
-    The diff includes committed, staged, and unstaged changes plus untracked files.
-    Deleted files are ignored.
-    """
+
+def changed_paths(root: Path, pathspec: str) -> list[str]:
+    """Existing paths changed since main’s merge base, including staged, unstaged and untracked
+    files."""
 
     base = merge_base_with_main(root)
     status = git_optional(
@@ -359,8 +413,6 @@ def _is_active_report_path(rel: str) -> bool:
 
 
 def changed_report_paths(root: Path = REPO_ROOT) -> list[Path]:
-    """Return existing active reports changed from the main-branch merge base."""
-
     return [
         root / rel
         for rel in changed_paths(root, "docs/reports")

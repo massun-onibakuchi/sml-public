@@ -21,18 +21,11 @@
 namespace cppsml {
 
 namespace {
-// The packed graph (`sml.row_layout=packed`) pads only the candidate attention grid and
-// emitted logits. The call cost in padding cells is a tuning estimate from before
-// session-bound pool tables; recalibrate for the target CPU and graph size with
-// `CPPSML_BENCH_CALIBRATE=1 cppsml_inference_benchmark` (`call_cost_cells`).
+// Packed graph pads only the candidate grid and logits. Call cost (cells) is a tuning estimate;
+// recalibrate with `CPPSML_BENCH_CALIBRATE=1 cppsml_inference_benchmark`.
 constexpr internal::EvaluationChunkPolicy kCpuPackedChunkPolicy{412, 16384};
-// GPU batches use width-sorted chunks of at most 256 rows. On the packed path,
-// splitting a self-play step at 8,192 padded cells
-// cost 1.5 Runs per step on the Colab L4 and A100 (2026-10-02 self-play throughput report).
-// A Gumbel step carries a whole Sequential Halving round per game, up to 16x a one-leaf
-// step. On the L4 TensorRT path, running such steps whole (up to 2,048 rows) cost more host
-// and GPU time than the same rows in one-leaf steps; width-sorted chunks of 128 or 256 rows
-// beat 64 and 512, and 256 left one-leaf self-play and the 4x512 arena at one call per step.
+// 256-row width-sorted chunks beat 64/128/512 on L4 TensorRT for Gumbel steps (up to 2,048
+// rows) and keep one call per one-leaf step (2026-10-02 self-play throughput report).
 constexpr std::size_t kGpuChunkRows = 256;
 constexpr std::size_t kDenseSplitSavings = 4096;
 
@@ -41,6 +34,18 @@ std::vector<std::vector<std::size_t>> whole_chunk(const std::size_t rows) {
     chunks.front().resize(rows);
     std::iota(chunks.front().begin(), chunks.front().end(), std::size_t{0});
     return chunks;
+}
+
+// Ascending width, stable.
+std::vector<std::size_t> width_order(const std::span<const std::size_t> widths) {
+    std::vector<std::size_t> order(widths.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::stable_sort(
+        order.begin(), order.end(),
+        [&](const std::size_t left, const std::size_t right) {
+            return widths[left] < widths[right];
+        });
+    return order;
 }
 
 std::atomic<std::uint64_t> work_requests{}, work_calls{}, work_rows{}, work_candidates{},
@@ -55,15 +60,8 @@ std::vector<std::vector<std::size_t>> plan_evaluation_chunks(
     if (policy.padded_cell_limit == 0) {
         throw std::invalid_argument("padded candidate cell limit must be positive");
     }
-    std::vector<std::size_t> order(widths.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(
-        order.begin(), order.end(),
-        [&](const std::size_t left, const std::size_t right) {
-            return widths[left] < widths[right];
-        });
-    // cost[end] is the least cost of chunking sorted rows [0, end); a chunk is a
-    // contiguous run of sorted rows padded to its last (widest) row.
+    const std::vector<std::size_t> order = width_order(widths);
+    // cost[end]: least cost of chunking sorted rows [0, end); chunks pad to their widest row.
     const std::size_t count = order.size();
     std::vector<std::size_t> cost(count + 1, 0);
     std::vector<std::size_t> start(count + 1, 0);
@@ -88,24 +86,20 @@ std::vector<std::vector<std::size_t>> plan_evaluation_chunks(
     return chunks;
 }
 
-// A dense graph pays its candidate MLPs and attention on *every* padded cell.
-// Pay at most one extra Run per row-capped chunk. Cutting after sorted row i
-// saves (i + 1) * (widest - width[i]) cells without changing any legal row.
+// Dense graphs pay on every padded cell. At most one extra Run per row-capped chunk; cutting
+// after sorted row i saves (i + 1) * (widest - width[i]) cells.
 std::vector<std::vector<std::size_t>> plan_gpu_chunks(
     const std::span<const std::size_t> widths, const bool dense_cuda) {
     if (widths.empty()) return {};
     const std::size_t count = (widths.size() - 1) / kGpuChunkRows + 1;
     if (count == 1) {
-        // Even removing all padding cannot justify a split on most small requests.
         if (!dense_cuda) return whole_chunk(widths.size());
         const auto widest = *std::max_element(widths.begin(), widths.end());
         const auto padding = widths.size() * widest
             - std::accumulate(widths.begin(), widths.end(), std::size_t{0});
         if (padding < kDenseSplitSavings) return whole_chunk(widths.size());
     }
-    std::vector<std::size_t> order(widths.size());
-    std::iota(order.begin(), order.end(), std::size_t{0});
-    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return widths[a] < widths[b]; });
+    const std::vector<std::size_t> order = width_order(widths);
     std::vector<std::vector<std::size_t>> chunks;
     chunks.reserve(count);
     for (std::size_t chunk = 0; chunk < count; ++chunk) {
@@ -141,8 +135,7 @@ EvaluatorWork evaluator_work() {
 
 namespace {
 
-// Runs `rows` as one batch and writes row `i`'s evaluation to `result[targets[i]]`, the
-// evaluation of `inputs[targets[i]]` under `law` (`decode_eat_evaluation`).
+// Writes row `i`'s `law` evaluation to `result[targets[i]]`.
 void evaluate_chunk(
     const EatOnnxEvaluator& evaluator,
     const PolicyLaw law,
@@ -182,8 +175,11 @@ public:
         std::string artifact_identity,
         const PolicyLaw law,
         Catalog catalog,
-        const std::size_t cuda_feature_threads)
-        : evaluator_(graph_path, runtime_library_path, eat_pool_card_tokens(catalog)),
+        const std::size_t cuda_feature_threads,
+        const std::size_t cpu_inference_threads)
+        : evaluator_(
+              graph_path, runtime_library_path, eat_pool_card_tokens(catalog),
+              cpu_inference_threads),
           identity_(std::move(artifact_identity)),
           law_(law),
           catalog_(std::move(catalog)),
@@ -210,10 +206,8 @@ public:
                                  const std::function<void(std::size_t)>& body) {
             features_.for_each(count, body);
         };
-        // Reused per calling thread (a CPU evaluator serves concurrent callers): rows are
-        // extracted in place, so steady-state calls neither allocate nor fault in large
-        // rows. Pool helpers reach the caller's buffer through `features`, never their
-        // own. Each chunk is extracted just before it runs, so the buffer holds one chunk.
+        // Per-thread (CPU evaluators serve concurrent callers); rows are reused in place and
+        // hold one chunk. Pool helpers use the caller's buffer via `features`.
         thread_local std::vector<EatFeatureRow> buffer;
         thread_local std::vector<const EatFeatureRow*> rows;
         std::vector<EatFeatureRow>& features = buffer;
@@ -223,8 +217,7 @@ public:
             if (features.size() < chunk.size()) features.resize(chunk.size());
             features_.for_each(chunk.size(), [&](const std::size_t index) {
                 const SearchEvaluationInput& input = inputs[chunk[index]];
-                // Search hands over its validated root and successors valid by
-                // construction, so the leaf decision is not validated again.
+                // Search inputs are valid by construction; skip revalidation.
                 extract_produced_eat_features(
                     input.view, input.choices, catalog_, features[index]);
             });
@@ -245,11 +238,10 @@ private:
     std::string identity_;
     PolicyLaw law_;
     Catalog catalog_;
-    // CPU uses the least-cost partition; GPU pricing depends on row layout.
     std::optional<internal::EvaluationChunkPolicy> chunk_policy_;
     TaskPool features_;
 
-    // Plan before extraction so the reusable feature buffer holds only one chunk.
+    // Plan first so the buffer holds one chunk.
     std::vector<std::vector<std::size_t>> plan(
         const std::span<const SearchEvaluationInput> inputs) const {
         if (inputs.size() == 1) return whole_chunk(1);
@@ -271,14 +263,16 @@ EatOnnxSearchEvaluator::EatOnnxSearchEvaluator(
     std::string artifact_identity,
     const PolicyLaw law,
     Catalog catalog,
-    const std::size_t cuda_feature_threads)
+    const std::size_t cuda_feature_threads,
+    const std::size_t cpu_inference_threads)
     : impl_(std::make_unique<Impl>(
           graph_path,
           runtime_library_path,
           std::move(artifact_identity),
           law,
           std::move(catalog),
-          cuda_feature_threads)) {}
+          cuda_feature_threads,
+          cpu_inference_threads)) {}
 
 EatOnnxSearchEvaluator::~EatOnnxSearchEvaluator() = default;
 

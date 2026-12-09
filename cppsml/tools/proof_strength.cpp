@@ -1,29 +1,17 @@
-// Playing strength of endgame proofs (docs/specs/search.md#endgame-proofs): one ONNX actor's
-// PUCT search with proofs (player A) against the same search without them (player B),
-// seat-swapped from initial setups. Every exposed decision of every game is then audited
-// by the solver, independently of how it was played: certified wins the actor did not keep,
-// and choices proven to let the opponent force a win while some alternative was not. Each
-// B error becomes a before/after sample: the proof-enabled search re-run on that decision.
-// Finally both searches are timed on the audited endgame decisions. Every game's result,
-// choice digest and audited errors are written too, so runs sharing setups and seeds can
-// be compared game by game; `audit=h_res` audits with the solver's bound terms off, so the
-// audit stays fixed across solver versions. At every audited endgame decision of either
-// player, the root queries of player A's proofs -- the actor's win, and the loss after the
-// choice played -- are replayed at A's horizon and root budget with the relaxed release
-// alone, with the purchase terms, with the draws bound and with all of them; per-setting
-// statuses, nodes and time are counted and the first queries whose status changes listed.
-//
-//   CPPSML_ORT_LIB=<libonnxruntime> cppsml_proof_strength <actor dir> <pairs> <out.json>
-//       [simulations=128] [horizon=4] [root_budget=100000] [entry_budget=2000]
-//       [workers=4] [concurrent=8] [arena_root=2026110500] [baseline_simulations=simulations]
-//       [audit=full|h_res]
+// Endgame-proof playing strength (docs/specs/search.md#endgame-proofs): ONNX PUCT with proofs
+// (A) vs without (B), seat-swapped. The solver audits every exposed decision for kept/missed
+// certified wins and proven-losing choices; each B error is re-run with proofs, and both
+// searches are timed on audited endgame decisions. Per-game results, choice digests and errors
+// allow game-by-game comparison across runs sharing setups and seeds. `audit=h_res` turns bound
+// terms off so audits stay fixed across solver versions. A's root queries (win, loss after the
+// played choice) are replayed per setting at A's horizon and root budget.
 #include "cppsml/arena/arena.hpp"
 #include "cppsml/common/public_state.hpp"
 #include "cppsml/inference/search_evaluator.hpp"
 #include "cppsml/search/search.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/policy/action_law.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 #include "dfpn/solver_internal.hpp"
 
@@ -49,10 +37,8 @@ using namespace cppsml;
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kMaxGamePlies = 160;
-// The audit's own proof query, larger than any configured player's.
 constexpr std::uint32_t kAuditHorizon = 4;
 constexpr std::uint64_t kAuditBudget = 400'000;
-// Complete-world check nodes per audit certificate.
 constexpr std::uint64_t kCheckLimit = 300'000;
 constexpr std::uint16_t kEndgamePrestige = 10;
 constexpr std::size_t kSampleLimit = 40;
@@ -71,8 +57,7 @@ std::string json_string(const std::string& value) {
     return out + '"';
 }
 
-// FNV-1a over a game's exposed choice keys: equal digests mean the same play, so runs that
-// share setups and seeds can be compared game by game.
+// FNV-1a over exposed choice keys; equal digests mean the same play.
 std::string choices_digest(const std::vector<std::string>& choices) {
     std::uint64_t hash = 0xCBF29CE484222325ULL;
     for (const std::string& key : choices) {
@@ -84,8 +69,8 @@ std::string choices_digest(const std::vector<std::string>& choices) {
     return out.str();
 }
 
-// A certified win is kept when the played choice still proves a win, missed when it is
-// refuted within the audit horizon, and unresolved when the audit budget decides neither.
+// Kept: played choice still proves a win; missed: refuted within the audit horizon; else
+// unresolved.
 struct Audit {
     std::uint64_t decisions{};
     std::uint64_t endgame_decisions{};
@@ -93,7 +78,6 @@ struct Audit {
     std::uint64_t kept_wins{};
     std::uint64_t missed_wins{};
     std::uint64_t unresolved_wins{};
-    // Each audit certificate checked over every compatible complete world.
     std::uint64_t certificates_valid{};
     std::uint64_t certificates_invalid{};
     std::uint64_t certificates_incomplete{};
@@ -102,7 +86,7 @@ struct Audit {
     std::uint64_t losing_without_alternative{};
 };
 
-// One game's audited errors, indexed by player (A first).
+// Indexed by player (A first).
 struct GameErrors {
     std::array<std::uint32_t, 2> missed{};
     std::array<std::uint32_t, 2> losing{};
@@ -124,15 +108,13 @@ struct Sample {
     Decision view;
 };
 
-// The solver's verdicts on one decision, from its actor's own view: the audit's at its own
-// horizon, budget and bound terms, and any proof search's root queries.
+// Solver verdicts from the actor's own view.
 class Auditor {
 public:
     Auditor(const Catalog& catalog, const internal::BoundTerms terms)
         : solver_(kMaxGamePlies, catalog), catalog_(catalog), terms_(terms) {}
 
-    // A certified first choice of the actor, if the actor can force a win; its certificate
-    // is then checked over every compatible complete world.
+    // Certificate is checked over every compatible complete world.
     std::optional<TurnChoice> certified_win(const Decision& view, Audit& audit) {
         const internal::ProofOutcome outcome = win(view, kAuditHorizon, kAuditBudget, terms_);
         if (outcome.status != internal::ProofStatus::Proven) return std::nullopt;
@@ -151,7 +133,6 @@ public:
         return outcome.choice;
     }
 
-    // Whether the actor still forces a win after `choice`.
     internal::ProofStatus keeps_win(const Decision& view, const TurnChoice& choice) {
         const std::uint8_t seat = actor(view);
         const internal::ProofGame game(seat, internal::ProverKnowledge::OwnView, kMaxGamePlies, catalog_);
@@ -162,12 +143,11 @@ public:
             .status;
     }
 
-    // Whether the other seat forces a win after `choice`, knowing only what is public.
+    // Public knowledge only.
     bool loses(const Decision& view, const TurnChoice& choice) {
         return loss(view, choice, kAuditHorizon, kAuditBudget, terms_).status == internal::ProofStatus::Proven;
     }
 
-    // The actor's own win, as a proof search's root query.
     internal::ProofOutcome win(
         const Decision& view, const std::uint32_t horizon, const std::uint64_t budget,
         const internal::BoundTerms terms) {
@@ -176,8 +156,6 @@ public:
             query(view, actor(view), internal::ProverKnowledge::OwnView, horizon, budget, terms));
     }
 
-    // The other seat's win after `choice` from public knowledge, as a proof search verifies
-    // the choice it is about to play.
     internal::ProofOutcome loss(
         const Decision& view, const TurnChoice& choice, const std::uint32_t horizon,
         const std::uint64_t budget, const internal::BoundTerms terms) {
@@ -210,9 +188,7 @@ private:
     internal::BoundTerms terms_;
 };
 
-// Deployed-query ablations: relaxed releases, purchase terms, draws, and the complete
-// envelope without the coupled final turn or the opponent purchase race. The first and
-// last are compared query by query.
+// First and last settings are compared query by query.
 struct ReplaySetting {
     const char* name;
     internal::BoundTerms terms;
@@ -234,9 +210,7 @@ constexpr ReplaySetting kReplaySettings[] = {
 };
 constexpr std::size_t kReplaySettingCount = std::size(kReplaySettings);
 
-// One kind of root query replayed under every setting: statuses per setting (order Proven,
-// Disproven, Unknown), nodes and seconds per setting, and statuses by pair of the first and
-// last settings.
+// Status order: Proven, Disproven, Unknown.
 struct QueryReplay {
     std::array<std::array<std::uint64_t, 3>, kReplaySettingCount> statuses{};
     std::array<std::uint64_t, kReplaySettingCount> nodes{};
@@ -244,7 +218,6 @@ struct QueryReplay {
     std::array<std::array<std::uint64_t, 3>, 3> transitions{};
 };
 
-// A replayed query whose status differs between the first and last settings.
 struct ReplayChange {
     std::string kind;
     std::uint64_t pair{};
@@ -300,12 +273,11 @@ int main(int argc, char** argv) {
     if (audit_terms != "full" && audit_terms != "h_res") {
         throw std::invalid_argument("audit must be full or h_res");
     }
-    // The actor's policy law, as its manifest's model configuration names it.
     const PolicyLaw law = policy_law_named(argument(argc, argv, 13, "leaf"));
 
     const Catalog catalog = Catalog::load(
         CPPSML_CATALOG);
-    // One actor directory is one model; the memo never mixes identities across runs.
+    // One actor directory is one model; the memo never mixes identities.
     const std::string identity = "proof-strength:" + actor.filename().string();
     const std::string graph = (actor / "model.onnx").string();
 
@@ -331,7 +303,7 @@ int main(int argc, char** argv) {
             .front();
     const double arena_seconds = std::chrono::duration<double>(Clock::now() - arena_started).count();
 
-    // Player A's score per pair: win 1, draw 1/2, loss 0, averaged over both orientations.
+    // Win 1, draw 1/2, loss 0, averaged over both orientations.
     std::vector<double> scores;
     std::uint64_t wins = 0, draws = 0, losses = 0, caps = 0;
     std::array<std::uint64_t, 2> simulated{};
@@ -358,7 +330,6 @@ int main(int argc, char** argv) {
               << " W/D/L " << wins << "/" << draws << "/" << losses << " caps " << caps << " wall "
               << arena_seconds << "s\n";
 
-    // Audit every exposed decision of both players by replaying each game's keys.
     Auditor auditor(catalog, audit_terms == "h_res" ? kRelaxedTerms : internal::BoundTerms{});
     QueryReplay win_replay;
     QueryReplay loss_replay;
@@ -473,8 +444,6 @@ int main(int argc, char** argv) {
     }
     const double audit_seconds = std::chrono::duration<double>(Clock::now() - audit_started).count();
 
-    // The proof-enabled search on each recorded B error, and both searches' latency on
-    // the sampled endgame decisions.
     auto evaluator =
         std::make_shared<EatOnnxSearchEvaluator>(graph, runtime, identity, law, catalog);
     for (Sample& entry : samples) {
@@ -530,9 +499,7 @@ int main(int argc, char** argv) {
             << ",\"losing_with_alternative\":" << audit.losing_with_alternative
             << ",\"losing_without_alternative\":" << audit.losing_without_alternative << "}";
     }
-    // Each replayed query kind: per setting its proven/refuted/unknown counts, nodes and
-    // milliseconds, and the first-by-last setting status pairs (rows and columns proven,
-    // refuted, unknown).
+    // Rows and columns: proven, refuted, unknown.
     const auto write_counts = [&](const std::array<std::uint64_t, 3>& counts) {
         out << "[" << counts[0] << "," << counts[1] << "," << counts[2] << "]";
     };
@@ -593,8 +560,7 @@ int main(int argc, char** argv) {
             << ",\"proof_search_verdict\":" << json_string(entry.proof_search_verdict)
             << "}";
     }
-    // Every game by pair and orientation (player A's seat): A's result, the exposed
-    // decisions, a digest of their choices, and each player's audited errors there.
+    // By pair and orientation (A's seat).
     out << "],\"games\":[";
     for (std::size_t index = 0; index < results.size(); ++index) {
         for (std::uint8_t orientation = 0; orientation < 2; ++orientation) {

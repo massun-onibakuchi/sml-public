@@ -29,7 +29,7 @@ def _runtime() -> tuple[Path, dict]:
         ort.preload_dlls()
     if info["resolved_provider"] == "TensorrtExecutionProvider":
         try:
-            # The wheel loads its native libraries before ORT opens the provider.
+            # Loads TensorRT's libraries before ORT opens the provider.
             import tensorrt  # noqa: F401
         except ImportError as error:
             raise RuntimeError(

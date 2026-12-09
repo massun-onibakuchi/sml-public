@@ -9,9 +9,8 @@
 
 namespace cppsml {
 
-// The tokens `player` still lacks for `card` after its bonuses, its held tokens and its
-// gold. Zero exactly when a payment exists, so the engine offers the purchase whenever the
-// card is the player's to buy.
+// Tokens still lacking after bonuses, tokens and gold; zero exactly when the purchase is
+// offered.
 inline std::uint32_t purchase_deficit(const PlayerState& player, const Card& card) noexcept {
     int missing = 0;
     for (std::size_t color = 0; color < kGemColorCount; ++color) {
@@ -22,7 +21,7 @@ inline std::uint32_t purchase_deficit(const PlayerState& player, const Card& car
         std::max(0, missing - player.tokens[static_cast<std::size_t>(Color::Gold)]));
 }
 
-// The bonuses `player` still lacks for `noble`; zero exactly when the noble is claimable.
+// Zero exactly when the noble is claimable.
 inline std::uint32_t noble_deficit(const PlayerState& player, const Noble& noble) noexcept {
     std::uint32_t missing = 0;
     for (std::size_t color = 0; color < kGemColorCount; ++color) {

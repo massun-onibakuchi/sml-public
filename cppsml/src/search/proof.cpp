@@ -1,13 +1,57 @@
 #include "worker_internal.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
-// Endgame proofs in the search (docs/specs/search.md#endgame-proofs): the solver runs
-// beside the statistics and hands the tree only proven outcomes -- a resolution for an
-// entry whose actor can force a win, and the root choices that let another seat force one.
-// Every query is a function of the proving actor's own knowledge and the configuration.
-namespace cppsml::internal {
+// Endgame proofs (docs/specs/search.md#endgame-proofs): the solver hands the tree only proven
+// outcomes.
+namespace cppsml {
+
+std::size_t select_proven_choice(
+    const SearchProofConfig& proof,
+    const Catalog& catalog,
+    const std::uint32_t max_game_plies,
+    const PlayerView& view,
+    const std::span<const TurnChoice> choices,
+    const std::span<const float> logits,
+    const std::function<std::size_t(std::span<const float>)>& select) {
+    ProofSession prover(max_game_plies, catalog, proof.horizon_turns);
+    if (const auto choice = prover.root_choice(view, proof.root_node_budget)) {
+        const auto found = std::find(choices.begin(), choices.end(), *choice);
+        if (found == choices.end()) throw std::logic_error("certified choice is not legal");
+        return static_cast<std::size_t>(found - choices.begin());
+    }
+    std::vector<float> scored(logits.begin(), logits.end());
+    std::size_t remaining = scored.size();
+    if (proof.entry_node_budget != 0) {
+        std::vector<bool> proven(scored.size(), false);
+        std::size_t count = 0;
+        for (std::size_t index = 0; index < scored.size(); ++index) {
+            proven[index] = prover.losing_choice(view, choices[index], proof.entry_node_budget).losing;
+            count += proven[index];
+        }
+        if (count < scored.size()) {
+            for (std::size_t index = 0; index < scored.size(); ++index) {
+                if (proven[index]) scored[index] = -std::numeric_limits<float>::infinity();
+            }
+            remaining -= count;
+        }
+    }
+    std::uint32_t allowance = proof.root_node_budget;
+    std::size_t selected = select(scored);
+    while (allowance != 0 && remaining > 1) {
+        const auto verdict = prover.losing_choice(view, choices[selected], allowance);
+        allowance -= static_cast<std::uint32_t>(std::min<std::uint64_t>(allowance, verdict.nodes));
+        if (!verdict.losing) break;
+        scored[selected] = -std::numeric_limits<float>::infinity();
+        --remaining;
+        selected = select(scored);
+    }
+    return selected;
+}
+
+namespace internal {
 
 const SearchProofConfig* SearchWorkerImpl::proof_config() const {
     return std::visit(
@@ -17,8 +61,7 @@ const SearchProofConfig* SearchWorkerImpl::proof_config() const {
         config());
 }
 
-// The certified choice wins for the entry's actor whatever every other seat and every draw
-// does: its exact utility is the actor's sole win.
+// Exact utility: the actor's sole win.
 void SearchWorkerImpl::resolve_proven(InfoEntry& entry, const TurnChoice& choice) const {
     const auto found = std::find(entry.choices.begin(), entry.choices.end(), choice);
     if (found == entry.choices.end()) throw std::logic_error("a certified choice is not a choice");
@@ -41,10 +84,8 @@ void SearchWorkerImpl::prove_entry(InfoEntry& entry) {
 void SearchWorkerImpl::prove_root() {
     const SearchProofConfig* proof = proof_config();
     if (resumes_root_ && proof) {
-        // Proof queries are deterministic in this unchanged view/configuration.
-        // Keep certified losses out of subsequent slices, but give verification of
-        // a newly selected choice its full allowance. If every choice has since
-        // been proven losing, the new slice searches all of them again.
+        // Deterministic for this view and configuration: certified losses persist, but a newly
+        // selected choice gets full allowance.
         proof_allowance_ = 0;
         if (!root_->resolved) {
             refresh_exclusion();
@@ -77,10 +118,7 @@ void SearchWorkerImpl::refresh_exclusion() {
     eligible_.flip();
 }
 
-// The choice actually played gets the root's remaining allowance: while the selected
-// choice is proven losing and some choice is not, it leaves play and the root selects
-// again. Should every choice turn out proven losing, the statistics' own selection
-// stands under the exclusion the simulations ran with, whose estimates they hold.
+// Exclude a proven-losing selection and reselect while some choice is not proven losing.
 std::size_t SearchWorkerImpl::verify_selection(std::size_t selected) {
     if (!proof_config() || root_->resolved) return selected;
     const std::size_t original = selected;
@@ -91,7 +129,8 @@ std::size_t SearchWorkerImpl::verify_selection(std::size_t selected) {
             if (proof_allowance_ == 0) return selected;
             const auto result = prover_->losing_choice(
                 observe_actor(*root_->view), root_->choices[selected], proof_allowance_);
-            proof_allowance_ -= static_cast<std::uint32_t>(result.nodes);
+            proof_allowance_ -=
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(proof_allowance_, result.nodes));
             losing_[selected] = result.losing;
             if (!losing_[selected]) return selected;
         }
@@ -105,4 +144,5 @@ std::size_t SearchWorkerImpl::verify_selection(std::size_t selected) {
     }
 }
 
-}  // namespace cppsml::internal
+}  // namespace internal
+}  // namespace cppsml

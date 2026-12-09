@@ -15,6 +15,7 @@ from splendor_ai.bindings import (
     NNUE_POLICY_CONTRACT,
     NNUE_ROW_CONTRACT,
     PUCT_CONTRACT,
+    game_identity,
     RAW_POLICY_CONTRACT,
     SEARCH_POLICY_CONTRACT,
 )
@@ -28,7 +29,10 @@ from splendor_ai.bindings._cppsml import (
 from splendor_ai.loop.controller import run_self_play_loop
 from splendor_ai.loop.monitor import run_loop_monitor
 from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT, nnue_features
-from splendor_ai.nnue.model import nnue_choice_sharing, nnue_row_sharing
+from splendor_ai.nnue.model import (
+    _nnue_choice_sharing as nnue_choice_sharing,
+    _nnue_row_sharing as nnue_row_sharing,
+)
 from splendor_ai.preparation.cache import prepare_training_cache
 from tests.helpers import read_decisions
 from splendor_ai.sources.self_play import SELF_PLAY_REQUEST_CONTRACT, generate_self_play_source
@@ -65,7 +69,6 @@ def _source(root: Path, execution_root: int, groups: int):
 
 @pytest.fixture(scope="module")
 def sources(tmp_path_factory: pytest.TempPathFactory):
-    """Two rule-policy sources of two groups each."""
     root = tmp_path_factory.mktemp("nnue")
     return _source(root / "a", 20261118, 2), _source(root / "b", 20261119, 2)
 
@@ -83,7 +86,7 @@ def test_frames_do_not_depend_on_how_the_decision_stream_is_batched(sources) -> 
     assert len(whole) == decisions.num_rows
     assert all(len(frames) == 2 for frames in whole)
     assert frames_of(decisions, 7) == whole
-    # A buy or a take changes the mover's rows, so consecutive decisions never repeat a frame.
+    # Buys and takes change the mover's rows, so frames never repeat.
     assert whole[0] != whole[1]
 
 
@@ -96,7 +99,6 @@ def test_choice_rows_follow_the_recorded_choice_order_whatever_the_batching(sour
         return _extract_nnue_choice_rows_arrow(str(CATALOG), MAX_GAME_PLIES, 2, reader).read_all()
 
     whole = extracted(decisions.num_rows)
-    # One list per legal choice, keyed as the decision table recorded them.
     assert [len(choices) for choices in whole["choices"].to_pylist()] == (
         decisions["candidate_count"].to_pylist())
     keys = whole["action_keys"].to_pylist()
@@ -113,8 +115,7 @@ def test_sharing_folds_counts_as_increments_and_card_relations_by_attribute() ->
     folded = sharing.fold(torch.ones(sharing.parameters, 1)).squeeze(1).numpy()
     family = np.array(table["family"].to_pylist())
     ordered = table["ordered"].to_numpy(zero_copy_only=False)
-    # With every parameter one, a count row sums as many parameters as its value, a card
-    # relation its two attribute parameters, and any other row its own.
+    # Unit parameters: a count row sums to its value, a card relation to 2.
     assert np.array_equal(folded[ordered], table["value"].to_numpy()[ordered].astype(np.float32))
     assert np.all(folded[family == "card_relation"] == 2.0)
     assert np.all(folded[~ordered & (family != "card_relation")] == 1.0)
@@ -132,7 +133,7 @@ def test_sharing_folds_counts_as_increments_and_card_relations_by_attribute() ->
         else:
             first[key] = row
     assert shared > 0
-    # Cards of one tier and colour that differ in prestige share only one of the two.
+    # Same tier and colour, different prestige: one shared parameter.
     by_class = {}
     for row, key in zip(relation, keys):
         other = by_class.setdefault(key[:5], (row, key[5]))
@@ -148,7 +149,6 @@ def test_choice_sharing_folds_identity_counts_as_increments() -> None:
     identity = _nnue_choice_row_table(2)
     sharing = nnue_choice_sharing(rows, identity)
     folded = sharing.fold(torch.ones(sharing.parameters, 1)).squeeze(1).numpy()
-    # The state rows fold as the state layout does.
     state = nnue_row_sharing(rows)
     assert np.array_equal(folded[:rows.num_rows], state.fold(torch.ones(state.parameters, 1)).squeeze(1).numpy())
     ordered = identity["ordered"].to_numpy(zero_copy_only=False)
@@ -171,9 +171,6 @@ def _bags(rows: np.ndarray, offsets: np.ndarray) -> list[list[int]]:
 
 
 def test_cached_rows_of_any_segments_are_the_native_rows_of_their_decisions(sources, cache) -> None:
-    """A batch gathered across both sources' segments in shuffled order holds each
-    decision's native frames and signed choice rows, indexed for the learner, in batch
-    order."""
     decisions = pa.concat_tables(read_decisions(source.decision_parts) for source in sources)
     native = _extract_nnue_choice_rows_arrow(
         str(CATALOG), MAX_GAME_PLIES, 2,
@@ -306,21 +303,32 @@ def test_an_actor_whose_weights_changed_is_refused(actor, tmp_path: Path) -> Non
         open_actor(copy)
 
 
-def test_an_nnue_actor_plays_arenas_and_generates_self_play(actor, tmp_path: Path) -> None:
-    search = {
-        "contract": PUCT_CONTRACT, "simulation_budget": 8, "c_puct": 1.0,
+def _search(budget: int) -> dict:
+    return {
+        "contract": PUCT_CONTRACT, "simulation_budget": budget, "c_puct": 1.0,
         "prior_temperature": 1.0, "fpu_reduction": 0.0, "root_noise": None,
         "move_selection": {"temperature": 0.0, "opening": None}, "reuse_tree": False,
-        "cleanup": None, "model_simulations": 8, "proof": None,
+        "cleanup": None, "model_simulations": budget, "proof": None,
     }
-    searched = {"contract": SEARCH_POLICY_CONTRACT, "model": actor.artifact_ref, "search": search}
-    raw = {"contract": RAW_POLICY_CONTRACT, "model": actor.artifact_ref, "selection": "greedy",
+
+
+def test_an_nnue_actor_plays_arenas_and_generates_self_play(actor, tmp_path: Path) -> None:
+    search = _search(8)
+    searched = {"contract": SEARCH_POLICY_CONTRACT, "model": actor.artifact_ref, "search": search,
+                "belief": {"temperature": 1.0, "floor": 0.1}}
+    raw = {"contract": RAW_POLICY_CONTRACT, "model": actor.artifact_ref, "selection": "sampled",
            "exploration": None, "proof": None}
-    evidence = run_evaluation_arena(
-        {"max_game_plies": MAX_GAME_PLIES, "start_source": {"kind": "initial_setup"},
-         "player_a": searched, "player_b": raw, "arena_root": 5, "pair_count": 1},
-        model_locations={actor.manifest["payload_sha256"]: actor.root}, catalog_path=CATALOG,
-        concurrent_games=2, parallel_workers=1)
+    request = {"max_game_plies": MAX_GAME_PLIES, "start_source": {"kind": "initial_setup"},
+               "player_a": searched, "player_b": raw, "arena_root": 5, "pair_count": 2}
+
+    def play(concurrent, workers):
+        return run_evaluation_arena(
+            request, model_locations={actor.manifest["payload_sha256"]: actor}, catalog_path=CATALOG,
+            concurrent_games=concurrent, parallel_workers=workers)
+
+    # Integer inference is batch independent.
+    evidence = play(2, 2)
+    assert evidence == play(1, 1)
     work = evidence["work"]
     assert int(work["player_a"]["simulations"]) > 0 and int(work["player_b"]["simulations"]) == 0
 
@@ -337,18 +345,34 @@ def test_an_nnue_actor_plays_arenas_and_generates_self_play(actor, tmp_path: Pat
 def test_nnue_loop_extends_from_its_integer_challenger_and_monitors_complete_transfers(
     actor, trained, sources, tmp_path: Path,
 ) -> None:
-    loop = json.loads(Path("examples/u-self-play.json").read_bytes())
-    loop["initial_incumbent"] = {"actor": actor.artifact_ref, "checkpoint": trained.artifact_ref}
-    loop["generation_bound"] = 1
-    loop["self_play"]["group_budget"] = 1
-    loop["supervised_anchor"] = sources[0].artifact_ref
-    for search in (loop["self_play"]["search"], loop["arena"]["policy_search"]):
-        search.update(simulation_budget=2, model_simulations=2, cleanup=None)
     run = _run(1)
-    loop["challenger_training"] = {
-        key: run[key] for key in ("model", "objective", "optimization", "preparation")
+    del run["optimization"]["sample_order_seed"]
+    loop = {
+        "contract": "sml-self-play-loop-v10",
+        "initial_incumbent": {"actor": actor.artifact_ref, "checkpoint": trained.artifact_ref},
+        "game": game_identity(),
+        "max_game_plies": MAX_GAME_PLIES,
+        "loop_seed": 818,
+        "generation_bound": 1,
+        "self_play": {
+            "start_source": {"kind": "initial_setup"},
+            "group_budget": 1,
+            "search": _search(2),
+            "playout_cap": None,
+        },
+        "replay_window_generations": 3,
+        "supervised_anchor": sources[0].artifact_ref,
+        "challenger_training": {
+            key: run[key] for key in ("model", "objective", "optimization", "preparation")
+        },
+        "arena": {
+            "mode": "monitor",
+            "start_source": {"kind": "initial_setup"},
+            "policy_search": _search(2),
+            "pair_count": 200,
+            "gate": {"contract": "sml-promotion-gate-v2", "alpha": 0.01},
+        },
     }
-    del loop["challenger_training"]["optimization"]["sample_order_seed"]
     locations = {a.artifact_ref["payload_sha256"]: a.root for a in (actor, trained, sources[0])}
     request = {"loop": loop, "execution": {
         "run_root": tmp_path, "checkpoint_interval_steps": 1000,

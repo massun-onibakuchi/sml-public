@@ -1,18 +1,12 @@
-// Where every piece rests on the table: pure geometry from the table's shape (seats, nobles)
-// and the screen's arrangement. Units are card widths; +x right, +z toward the viewer, y up.
-// The shown seat sits nearest the viewer; the others share the far edge, in turn order, so
-// three- and four-seat tables reuse the same zones at a smaller scale.
+// Rest poses. Units are card widths; +x right, +z toward the viewer, y up.
 
 import { CARD_HEIGHT, CARD_WIDTH, CHIP_HEIGHT, CHIP_RADIUS } from "../../pieces/pieces.mjs";
 
 const GAP = 0.16;
 const PITCH_X = CARD_WIDTH + GAP;
 const PITCH_Z = CARD_HEIGHT + GAP;
-// Chips stack at a hair over their height, so faces never touch.
 export const CHIP_STEP = CHIP_HEIGHT + 0.004;
-// How a column of cards overlaps: each card shows `step` of its top band above the next,
-// tightening to fit `budget` once long. A landscape table cascades every seat's columns;
-// a phone cascades its own seat's more tightly and piles the others' (their counts show).
+// Phones pile far seats' cards.
 interface Cascade {
   step: number;
   budget: number;
@@ -21,16 +15,13 @@ const CASCADES: Record<Arrangement, { near: Cascade; far: Cascade }> = {
   wide: { near: { step: 0.3, budget: 1.2 }, far: { step: 0.3, budget: 1.2 } },
   tall: { near: { step: 0.22, budget: 0.66 }, far: { step: 0, budget: 0 } },
 };
-// Pending chips (a draft's take or return) hover over the shown seat's stack of their color:
-// the height, before the zone's scale, of the `level`th one above a stack of `settled`.
+// Height (before zone scale) of the `level`th pending chip above `settled` chips.
 const STAGED_GAP = 0.42;
 export const hoverHeight = (settled: number, level: number) => settled * CHIP_STEP + STAGED_GAP + level * CHIP_STEP * 1.25;
-// Room kept beside a zone for its seat plate (a line of DOM text), in table units.
 const PLATE_ROOM = 0.6;
-// Cards resting on cards rise by this much each, so their faces never fight.
+// Per-layer rise so stacked cards never z-fight.
 export const LAYER = 0.018;
 
-// Wide: a landscape board column. Tall: a phone's single column, scrolled.
 export type Arrangement = "wide" | "tall";
 
 export interface Pose {
@@ -51,15 +42,11 @@ export interface Bounds {
 
 export interface Zone {
   scale: number;
-  // The chip stack of a gem color (0-5): its base.
   chips(color: number): Pose;
-  // The `index`th card of a bonus color among `count`, cascading toward the viewer.
   card(color: number, index: number, count: number): Pose;
-  // Reserved cards cascade under the gold chips: gold is what reserving earns.
   reserve(index: number, peeking?: boolean): Pose;
   noble(index: number): Pose;
-  // The seat plate's anchor on the table: the zone's corner nearest the table's edge, the
-  // plate standing above it (far seats) or below it (the shown seat).
+  // The plate stands above far seats, below the shown seat.
   plate: { x: number; z: number; below: boolean };
   bounds: Bounds;
 }
@@ -77,22 +64,18 @@ export interface TableShape {
   seats: number;
   shownSeat: number;
   nobles: number;
-  // Per seat, its longest column of cards (a bonus color or its reserves). A wide table
-  // grows a zone as its columns do; a tall one keeps room for long columns, so the page
-  // never reflows mid-game.
+  // Tall tables reserve room so the page never reflows.
   columns: number[];
 }
 
 const pose = (x: number, z: number, scale = 1, y = 0, yaw = 0): Pose => ({ x, y, z, yaw, scale });
 
-// Market card columns: the deck, a wider gap, then four cards.
 const DECK_X = -2.4;
 const cardX = (column: number) => -1.16 + column * PITCH_X;
-// Tier rows: tier 3 farthest, as players lay the market out.
+// Tier 3 farthest.
 const tierZ = (tier: number) => (2 - tier) * PITCH_Z;
 
-// A seat's holdings in its own frame, before scale: six columns (five bonus colors and
-// gold), each a chip stack with its cards below; nobles beside (wide) or below (tall).
+// Six columns (bonus colors, gold) of chips over cards.
 const COLUMN_X = (color: number) => (color - 2.5) * PITCH_X;
 const CARDS_Z = CHIP_RADIUS + 0.2 + CARD_HEIGHT / 2;
 const cascadeStep = (cascade: Cascade, count: number) => (count > 1 ? Math.min(cascade.step, cascade.budget / (count - 1)) : 0);
@@ -101,7 +84,6 @@ const cascadeEnd = (cascade: Cascade, count: number) =>
 
 function zoneFrame(arrangement: Arrangement, columns: number, cascade: Cascade) {
   if (arrangement === "wide") {
-    // Nobles overlap leftward beside the chips; the zone ends below its longest column.
     return {
       noble: (index: number) => ({ x: COLUMN_X(0) - 1.25 - index * 0.34, z: 0.55 }),
       minX: COLUMN_X(0) - 1.25 - 2 * 0.34 - 0.5,
@@ -110,7 +92,6 @@ function zoneFrame(arrangement: Arrangement, columns: number, cascade: Cascade) 
       maxZ: columns === 0 ? 1.1 : cascadeEnd(cascade, columns),
     };
   }
-  // Room for the longest column the cascade allows, so the page never reflows mid-game.
   const nobleZ = CARDS_Z + cascade.budget + CARD_HEIGHT / 2 + 0.55;
   return {
     noble: (index: number) => ({ x: COLUMN_X(0) + index * 0.95, z: nobleZ }),
@@ -135,8 +116,7 @@ function makeZone(arrangement: Arrangement, columns: number, scale: number, orig
     },
     reserve: (index, peeking = false) => {
       const { z, y } = cascade(index, 3);
-      // A slight turn sets reserved cards apart from purchased ones. A privately turned card
-      // clears the whole fan; its hit target uses this same pose.
+      // A peeked card clears the fan.
       return at(COLUMN_X(5), z, y + (peeking ? 0.32 : 0), index % 2 === 0 ? 0.06 : -0.06);
     },
     noble: (index) => {
@@ -153,7 +133,6 @@ function makeZone(arrangement: Arrangement, columns: number, scale: number, orig
 
 export function computeLayout(shape: TableShape, arrangement: Arrangement): Layout {
   const wide = arrangement === "wide";
-  // The center: nobles, decks, market and bank.
   const nobleSpan = 2 * PITCH_Z;
   const noblePitch = wide ? Math.min(PITCH_Z, nobleSpan / Math.max(1, shape.nobles - 1)) : PITCH_X;
   const nobleScale = wide ? Math.min(1, noblePitch - 0.14) : 0.9;
@@ -172,7 +151,6 @@ export function computeLayout(shape: TableShape, arrangement: Arrangement): Layo
     : { minX: DECK_X - CARD_WIDTH / 2, maxX: cardX(3) + CARD_WIDTH / 2, minZ: marketTop - 0.25 - nobleScale, maxZ: marketBottom + 0.3 + 2 * CHIP_RADIUS };
   const centerX = (center.minX + center.maxX) / 2;
 
-  // Zones: the shown seat near, the others in turn order across the far edge.
   const frame = zoneFrame(arrangement, 0, CASCADES[arrangement].near);
   const frameWidth = frame.maxX - frame.minX;
   const frameMidX = (frame.minX + frame.maxX) / 2;

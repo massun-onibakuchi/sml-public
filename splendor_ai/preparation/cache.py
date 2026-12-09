@@ -1,10 +1,7 @@
-"""Disposable, memory-mappable preparation cache for policy-value training.
+"""Disposable, memory-mappable preparation cache.
 
-A preparation is two layers. Each source's admitted rows are extracted once into a
-feature segment keyed by the source and the contracts that shape its rows, never by the
-window it serves: a replay window that slides by one generation extracts only its new
-source. A window cache is an index over segments: per retained row, its split, source
-and segment row. Batches gather straight from the segments.
+Admitted rows are extracted once per source into a segment keyed by source and row contracts, never
+the window; a window cache indexes retained rows.
 """
 
 from __future__ import annotations
@@ -14,6 +11,7 @@ import os
 import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,8 +24,8 @@ from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.bindings._cppsml import _eat_pool_card_tokens
 from splendor_ai.eat.layout import EAT_INPUT_CONTRACT
 from splendor_ai.bindings.columns import SegmentedArray, SegmentedOffsets
+from splendor_ai.preparation._storage import close_mapped, mapped_arrays
 from splendor_ai.preparation.features import (
-    EatFeatures,
     FeatureFamily,
     feature_family,
 )
@@ -42,7 +40,7 @@ from splendor_ai.preparation.composition import (
     validate_composition,
 )
 from splendor_ai.artifacts.envelope import open_manifest, verify_inventory
-from splendor_ai.artifacts.identity import canonical_json_bytes, sha256_bytes
+from splendor_ai.artifacts.identity import canonical_json_bytes, canonical_json_sha256
 from splendor_ai.preparation.policy_targets import (
     NOISE_CLEANED_POLICY_TARGET_CONTRACT,
     REFERENCE_SOFTENED_POLICY_TARGET_CONTRACT,
@@ -60,7 +58,6 @@ from splendor_ai.preparation.split import SPLIT_NAMES, resolve_split
 
 _CACHE_CONTRACT = "sml-pv-training-cache-v7"
 _SEGMENT_CONTRACT = "sml-pv-source-segment-v1"
-# Segments live beside the window caches of one cache root.
 _SEGMENT_DIRECTORY = "segments"
 
 _MANIFEST_FIELDS = {
@@ -74,17 +71,6 @@ _MANIFEST_FIELDS = {
     "arrays",
 }
 _SEGMENT_MANIFEST_FIELDS = {"contract", "segment_key", "inputs", "row_count", "arrays"}
-# Per-row segment arrays beyond the decision features: every family's targets and
-# identities.
-_ROW_FIELDS = (
-    "selected_action_index",
-    "wdl_target",
-    "root_value",
-    "has_root_value",
-    "start_coordinate",
-    "orientation",
-    "decision_ordinal",
-)
 _TARGET_DTYPES = {
     "candidate_offsets": np.dtype("uint64"),
     "policy_targets": np.dtype("float32"),
@@ -96,8 +82,8 @@ _TARGET_DTYPES = {
     "orientation": np.dtype("uint8"),
     "decision_ordinal": np.dtype("uint32"),
 }
-# Per retained row of a window: its split, its source's position in the window, and its
-# row in that source's segment.
+# Per-row targets and identities of every family.
+_ROW_FIELDS = tuple(name for name in _TARGET_DTYPES if name not in {"candidate_offsets", "policy_targets"})
 _INDEX_DTYPES = {
     "split": np.dtype("uint8"),
     "source_index": np.dtype("uint32"),
@@ -114,28 +100,20 @@ _CACHE_INPUT_FIELDS = {
     "sampling",
 }
 _PREPARATION_CHUNK_ROWS = 8192
-# A reference policy's entropy in nats, float64, for `rows` of columnar storage laid out as
-# an EAT segment's arrays (pool table included): a softened target's frozen reference,
-# whose `reference` attribute names the checkpoint it evaluates.
+# Reference entropy (nats, float64) over EAT-segment-layout `rows`.
 ReferenceEntropy = Callable[[Mapping[str, np.ndarray], np.ndarray], np.ndarray]
 _SOFTENED_FIELDS = {"contract", "reference", "entropy_ratio"}
 
 
 @dataclass(frozen=True, repr=False)
 class PreparedCache:
-    """One window of retained rows over its sources' feature segments.
-
-    `rows` and `batch` address window rows: sources in window order, each source's
-    retained rows in payload order. `row_values` reads one per-row array. `features` is
-    the family whose features the segments hold.
-    """
+    """Sources in window order, rows in payload order."""
 
     root: Path
     manifest: Mapping[str, Any]
     index: Mapping[str, np.ndarray]
     columns: Mapping[str, Any]
     features: FeatureFamily
-    # Each window row's position in the segments taken in window order.
     _positions: np.ndarray
 
     @property
@@ -162,8 +140,7 @@ class PreparedCache:
         return indices
 
     def row_values(self, name: str, row_indices: Sequence[int]) -> np.ndarray:
-        """Per-row array `name` (a segment row field or feature, `split` or
-        `source_index`) at window rows `row_indices`, in their order."""
+        """`name`: a segment field, feature, `split` or `source_index`."""
         indices = self._checked(row_indices)
         if name in self.index:
             return np.asarray(self.index[name][indices])
@@ -172,7 +149,6 @@ class PreparedCache:
         return self.columns[name][self._positions[indices]]
 
     def candidate_counts(self, row_indices: Sequence[int]) -> np.ndarray:
-        """Each window row's candidate count, in `row_indices` order."""
         positions = self._positions[self._checked(row_indices)]
         offsets = self.columns["candidate_offsets"]
         return (offsets[positions + 1] - offsets[positions]).astype(np.int64)
@@ -181,12 +157,10 @@ class PreparedCache:
         return self.features.main_mask(self.columns, self._positions[self._checked(row_indices)])
 
     def value_batch(self, row_indices: Sequence[int]) -> dict[str, np.ndarray]:
-        """Inputs for a value pass: packed EAT state or just the NNUE frame bags."""
         positions = self._positions[self._checked(row_indices)]
         return self.features.value_batch(self.columns, positions)
 
     def batch(self, row_indices: Sequence[int]) -> dict[str, np.ndarray]:
-        """The family's training inputs for `row_indices`, with their targets."""
         indices = self._checked(row_indices)
         if not len(indices):
             raise ValueError("a batch requires a nonempty one-dimensional row index")
@@ -227,8 +201,7 @@ def _cache_inputs(
 
 
 def _segment_inputs(window_inputs: Mapping[str, Any], source_digest: str, features: FeatureFamily) -> dict[str, Any]:
-    """What shapes one source's segment: the source and the row contracts, never the
-    window's other sources, split or sampling."""
+    """Never the window's other sources, split or sampling."""
     return {
         "contract": _SEGMENT_CONTRACT,
         "source": source_digest,
@@ -240,10 +213,6 @@ def _segment_inputs(window_inputs: Mapping[str, Any], source_digest: str, featur
     }
 
 
-def _key(inputs: Mapping[str, Any]) -> str:
-    return sha256_bytes(canonical_json_bytes(inputs))
-
-
 def _decision_column(decisions: pa.Table, name: str, dtype: Any = None) -> np.ndarray:
     return np.asarray(
         decisions[name].combine_chunks().to_numpy(zero_copy_only=False), dtype=dtype
@@ -251,11 +220,7 @@ def _decision_column(decisions: pa.Table, name: str, dtype: Any = None) -> np.nd
 
 
 def _selected_action_indices(action_keys: pa.Array, decisions: pa.Table) -> np.ndarray:
-    """Resolve each row's selected_action_key to its regenerated candidate index.
-
-    Raises if any row's selected_action_key resolves to zero or more than one
-    regenerated candidate -- checked per row via bincount, not just in aggregate.
-    """
+    """Raises unless each row's key matches exactly one regenerated candidate."""
     offsets = np.asarray(action_keys.offsets, dtype=np.int64)
     offsets = offsets - offsets[0]
     parent_indices = pc.list_parent_indices(action_keys)
@@ -271,8 +236,7 @@ def _selected_action_indices(action_keys: pa.Array, decisions: pa.Table) -> np.n
         raise ValueError(
             "selected_action_key does not resolve to one regenerated candidate"
         )
-    # list_parent_indices is nondecreasing over ascending positions, so with
-    # exactly one match per row match_rows is already [0, 1, ..., row_count-1].
+    # Parent indices are nondecreasing, so match_rows is already arange(row_count).
     return (match_positions - offsets[:-1]).astype(np.uint16)
 
 
@@ -288,8 +252,6 @@ def _prepare_chunk(
     start_coordinate_by_group_orientation: np.ndarray,
     winner_seat_by_group_orientation: np.ndarray,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """One chunk of a source's admitted decision rows: its family features, and its
-    targets and identities with the candidate offsets they share."""
     extracted, candidate_offsets, key_chunks = features.extract(
         decisions, catalog_path, source.manifest["max_game_plies"]
     )
@@ -341,7 +303,7 @@ def _prepare_chunk(
         )
 
     group_id = _decision_column(decisions, "group_id")
-    # Extraction chunks are coalesced. Read the seat without copying the nested state.
+    # Read the seat without copying the nested state.
     current_player = np.asarray(
         decisions["observation"]
         .chunk(0)
@@ -360,7 +322,7 @@ def _prepare_chunk(
     else:
         output["root_value"] = np.zeros(row_count, dtype=np.float32)
         output["has_root_value"] = np.zeros(row_count, dtype=np.bool_)
-    # start_coordinate is episode-level and joined in via (group_id, orientation).
+    # start_coordinate is episode-level.
     output["start_coordinate"] = start_coordinate_by_group_orientation[
         group_id, orientation
     ].astype(np.uint64)
@@ -380,11 +342,7 @@ def _target_shape(name: str, row_count: int, candidate_count: int) -> tuple[int,
 def _rows_in_chunks(
     source: PVSource, rows: np.ndarray, policy_target: str | Mapping[str, Any]
 ) -> Iterator[pa.Table]:
-    """Rows `rows` selects, in payload order, in native-extraction chunks.
-
-    Buffers the selected stream up to one extraction chunk, so neither a whole
-    decision table nor more than one chunk of payload rows is ever live.
-    """
+    """Bounded: one extraction chunk live."""
     buffered: list[pa.RecordBatch] = []
     buffered_rows = 0
     columns = [
@@ -413,33 +371,22 @@ def _rows_in_chunks(
         yield pa.Table.from_batches(buffered).combine_chunks()
 
 
-def _write_arrays(
-    temporary: Path, dtypes: Mapping[str, np.dtype], shapes: Mapping[str, tuple[int, ...]]
-) -> dict[str, np.ndarray]:
-    return {
-        name: np.lib.format.open_memmap(
-            temporary / f"{name}.npy", mode="w+", dtype=dtype, shape=shapes[name]
-        )
-        for name, dtype in dtypes.items()
-    }
-
-
-def _descriptions(arrays: Mapping[str, np.ndarray]) -> dict[str, Any]:
-    return {
-        name: {"path": f"{name}.npy", "dtype": array.dtype.name, "shape": list(array.shape)}
-        for name, array in arrays.items()
-    }
+@contextmanager
+def _staging(destination: Path, key: str) -> Iterator[Path]:
+    """Scratch beside `destination`, gone once `_publish` moved it or the writer failed."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=destination.parent))
+    try:
+        yield temporary
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
 
 
 def _publish(
     temporary: Path, destination: Path, manifest: Mapping[str, Any], *, shared: bool = False
 ) -> None:
-    """Write the manifest and rename `temporary` into place.
-
-    A window has one producer per cache key, so it replaces a stale entry. A segment may
-    be built by several windows' producers at once: it is published create-only, and a
-    producer that finds another's segment in place discards its own equal one.
-    """
+    """Segments publish create-only; a racing loser discards its equal copy."""
     (temporary / "manifest.json").write_bytes(canonical_json_bytes(manifest))
     if not shared and destination.exists():
         shutil.rmtree(destination)
@@ -461,23 +408,14 @@ def _write_segment(
     catalog_path: Path,
     reference_entropy: ReferenceEntropy | None,
 ) -> None:
-    """Extract one source's admitted rows, streamed in chunks, into an atomically
-    published segment. Only one decision chunk and its native-feature chunk are live."""
     row_count = int(np.count_nonzero(plan.admitted))
     candidate_count = plan.admitted_candidate_count
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{segment_key}.", dir=destination.parent))
-    try:
-        arrays = _write_arrays(
-            temporary,
-            _TARGET_DTYPES,
-            {
-                name: _target_shape(name, row_count, candidate_count)
-                for name in _TARGET_DTYPES
-            },
-        )
+    with _staging(destination, segment_key) as temporary:
+        arrays = mapped_arrays(temporary, {
+            name: (dtype, _target_shape(name, row_count, candidate_count))
+            for name, dtype in _TARGET_DTYPES.items()
+        })
         writer = features.writer(temporary, row_count, candidate_count, catalog_path)
-        # A softened target's reference reads EAT segment arrays, pool table included.
         pool_card_tokens = (
             _eat_pool_card_tokens(str(catalog_path)) if reference_entropy is not None else None
         )
@@ -507,15 +445,11 @@ def _write_segment(
             arrays["policy_targets"][candidate_position:candidate_end] = part["policy_targets"]
             row_position = row_end
             candidate_position = candidate_end
-            # Release both the prepared NumPy arrays and the Arrow chunk before invoking
-            # native extraction for the next chunk.  Keeping either local alive across
-            # that call would briefly retain two feature chunks at the extraction boundary.
+            # Free these before the next extraction, or two chunks are briefly live.
             del extracted, part, chunk
         if row_position != row_count or candidate_position != candidate_count:
             raise RuntimeError("source segment row or candidate count changed during extraction")
-        descriptions = {**_descriptions(arrays), **writer.finish()}
-        for array in arrays.values():
-            array.flush()
+        descriptions = {**close_mapped(arrays), **writer.finish()}
         del arrays, writer
         _publish(
             temporary,
@@ -529,10 +463,6 @@ def _write_segment(
             },
             shared=True,
         )
-    except Exception:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
 
 
 def _write_window(
@@ -544,20 +474,17 @@ def _write_window(
     plans: Sequence[SourcePlan],
     root_value_search_contracts: list[str],
 ) -> None:
-    """Publish the window index: each retained row's split, source and segment row."""
     row_count = sum(plan.row_count for plan in plans)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{cache_key}.", dir=destination.parent))
-    try:
-        arrays = _write_arrays(
-            temporary, _INDEX_DTYPES, {name: (row_count,) for name in _INDEX_DTYPES}
+    with _staging(destination, cache_key) as temporary:
+        arrays = mapped_arrays(
+            temporary, {name: (dtype, (row_count,)) for name, dtype in _INDEX_DTYPES.items()}
         )
         position = 0
         for source_index, plan in enumerate(plans):
             end = position + plan.row_count
             arrays["split"][position:end] = plan.split.group_codes[plan.group_id]
             arrays["source_index"][position:end] = source_index
-            # Retained rows are admitted rows, so each one's rank among them addresses it.
+            # Retained rows are admitted: admitted rank is the segment row.
             arrays["segment_row"][position:end] = (np.cumsum(plan.admitted) - 1)[plan.retain]
             position = end
         split_counts = {
@@ -569,9 +496,7 @@ def _write_window(
         ):
             if is_enabled and count == 0:
                 raise ValueError(f"enabled {SPLIT_NAMES[code]} split has no rows")
-        descriptions = _descriptions(arrays)
-        for array in arrays.values():
-            array.flush()
+        descriptions = close_mapped(arrays)
         del arrays
         _publish(
             temporary,
@@ -587,17 +512,11 @@ def _write_window(
                 "arrays": descriptions,
             },
         )
-    except Exception:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
 
 
 def _open_arrays(
     root: Path, descriptions: Any, dtypes: Mapping[str, np.dtype]
 ) -> dict[str, np.ndarray]:
-    """Map every named array after checking the file inventory, dtypes and shapes the
-    manifest records."""
     if not isinstance(descriptions, Mapping) or set(descriptions) != set(dtypes):
         raise ValueError("prepared cache array inventory is invalid")
     arrays: dict[str, np.ndarray] = {}
@@ -616,8 +535,7 @@ def _open_arrays(
         if (array.dtype != dtype or list(array.shape) != description["shape"]
                 or not array.flags.c_contiguous):
             raise ValueError("prepared cache array shape or dtype is invalid")
-        # Plain view over the map: np.memmap's __array_finalize__ dominates the
-        # per-slice cost of batch assembly.
+        # np.memmap's __array_finalize__ dominates per-slice cost.
         arrays[name] = np.asarray(array)
     verify_inventory(root, {"manifest.json", *(f"{name}.npy" for name in dtypes)}, "prepared cache")
     return arrays
@@ -636,36 +554,25 @@ def _row_count(value: Any, *, allow_zero: bool) -> int:
 def _open_segment(
     root: Path, expected_inputs: Mapping[str, Any], features: FeatureFamily
 ) -> dict[str, np.ndarray]:
-    """Map one source segment after checking its identity and array structure.
-
-    Array values are guarantees of the producer in this module; opening checks what
-    persistence can break.
-    """
     _, manifest = open_manifest(root, "cache")
     if not isinstance(manifest, Mapping) or set(manifest) != _SEGMENT_MANIFEST_FIELDS:
         raise ValueError("source segment manifest fields are invalid")
     if (
         manifest["contract"] != _SEGMENT_CONTRACT
         or manifest["inputs"] != expected_inputs
-        or manifest["segment_key"] != _key(expected_inputs)
+        or manifest["segment_key"] != canonical_json_sha256(expected_inputs)
     ):
         raise ValueError("source segment identity is invalid")
     arrays = _open_arrays(root, manifest["arrays"], {**_TARGET_DTYPES, **features.dtypes})
     row_count = _row_count(manifest["row_count"], allow_zero=True)
     offsets = arrays["candidate_offsets"]
-    if (
-        offsets.shape != (row_count + 1,)
-        or offsets[0] != 0
-        or np.any(np.diff(offsets) <= 0)
-    ):
+    if offsets.shape != (row_count + 1,) or offsets[0] != 0:
         raise ValueError("source segment candidate offsets are invalid")
     candidate_count = int(offsets[-1])
     for name in _TARGET_DTYPES:
         if arrays[name].shape != _target_shape(name, row_count, candidate_count):
             raise ValueError(f"source segment {name} shape is invalid")
     features.validate(arrays, row_count, candidate_count)
-    if np.any(arrays["selected_action_index"] >= np.diff(offsets)):
-        raise ValueError("source segment selected action index is invalid")
     return arrays
 
 
@@ -676,13 +583,8 @@ def _segment_root(cache_root: Path, segment_key: str) -> Path:
 def open_prepared_cache(
     path: str | Path, expected_cache_key: str | None = None
 ) -> PreparedCache:
-    """Map one prepared window and its segments after checking what persistence can break.
-
-    Array values are guarantees of the producer in this module; opening checks the
-    identity, feature contracts, segment bindings, file inventory, dtypes, shapes, and
-    ragged offsets that decide whether the maps are the arrays it wrote. Data-loader
-    workers reopen through the same path.
-    """
+    """Verifies keys, contracts, segment bindings and array structure, never producer-established
+    values; data-loader workers reopen here."""
     root, manifest = open_manifest(path, "cache")
     if not isinstance(manifest, Mapping) or set(manifest) != _MANIFEST_FIELDS:
         raise ValueError("cache manifest fields are invalid")
@@ -707,12 +609,12 @@ def open_prepared_cache(
             or set(inputs) != _CACHE_INPUT_FIELDS | features.storage_inputs.keys()
             or any(inputs[k] != v for k, v in features.storage_inputs.items())):
         raise ValueError("prepared cache input contracts are invalid")
-    if manifest["cache_key"] != _key(inputs):
+    if manifest["cache_key"] != canonical_json_sha256(inputs):
         raise ValueError("prepared cache key is invalid")
     if expected_cache_key and manifest["cache_key"] != expected_cache_key:
         raise ValueError("prepared cache key is stale")
     segment_inputs = [_segment_inputs(inputs, digest, features) for digest in inputs["sources"]]
-    if manifest["segments"] != [_key(item) for item in segment_inputs]:
+    if manifest["segments"] != [canonical_json_sha256(item) for item in segment_inputs]:
         raise ValueError("prepared cache segment bindings are invalid")
     index = _open_arrays(root, manifest["arrays"], _INDEX_DTYPES)
     row_count = _row_count(manifest["row_count"], allow_zero=False)
@@ -723,13 +625,8 @@ def open_prepared_cache(
         for key, item in zip(manifest["segments"], segment_inputs, strict=True)
     ]
     segment_rows = np.array([len(segment["decision_ordinal"]) for segment in segments])
-    source_index = index["source_index"].astype(np.int64)
-    if np.any(source_index >= len(segments)) or np.any(np.diff(source_index) < 0):
-        raise ValueError("prepared cache source index is invalid")
-    local = index["segment_row"]
-    if np.any(local < 0) or np.any(local >= segment_rows[source_index]):
-        raise ValueError("prepared cache segment rows are invalid")
-    positions = np.concatenate(([0], np.cumsum(segment_rows)[:-1]))[source_index] + local
+    segment_bases = np.concatenate(([0], np.cumsum(segment_rows)[:-1]))
+    positions = segment_bases[index["source_index"]] + index["segment_row"]
     columns: dict[str, Any] = {
         name: SegmentedArray([segment[name] for segment in segments])
         for name in _TARGET_DTYPES
@@ -751,16 +648,15 @@ def _segment(
     catalog_path: Path,
     reference_entropy: ReferenceEntropy | None,
 ) -> str:
-    """Reuse or extract `source`'s segment under `inputs`; return its key."""
     segment_inputs = _segment_inputs(inputs, source.manifest["payload_sha256"], features)
-    segment_key = _key(segment_inputs)
+    segment_key = canonical_json_sha256(segment_inputs)
     destination = _segment_root(cache_root, segment_key)
     if destination.exists():
         try:
             _open_segment(destination, segment_inputs, features)
             return segment_key
         except (EOFError, OSError, TypeError, ValueError, json.JSONDecodeError):
-            # Structurally broken: no producer publishes it, so it is safe to remove.
+            # Broken segments have no producer; removal is safe.
             shutil.rmtree(destination, ignore_errors=True)
     _write_segment(
         destination, segment_key, segment_inputs, source, plan, features, catalog_path,
@@ -780,12 +676,9 @@ def prepare_training_cache(
     feature_contract: Any = EAT_INPUT_CONTRACT,
     catalog_path: str | Path = STANDARD_CATALOG,
 ) -> PreparedCache:
-    """Prepare (or reuse) the cache of `source_paths` holding the features of
-    `feature_contract` (`feature_family`) under one training policy target: a contract
-    name, or a resolved `sml-reference-softened-policy-target-v1` object, whose
-    `reference_entropy` must evaluate the checkpoint the object names on EAT features.
-    Sources whose segments `cache_root` already holds under the same row contracts are not
-    re-extracted."""
+    """A softened target's `reference_entropy` must evaluate its checkpoint on EAT features.
+    Existing segments are reused.
+    """
     features = feature_family(feature_contract)
     contract = policy_target_contract
     name = contract if isinstance(contract, str) else contract.get("contract")
@@ -800,7 +693,7 @@ def prepare_training_cache(
         or getattr(reference_entropy, "reference", None) != contract["reference"]
     ):
         raise ValueError("the reference entropy does not evaluate the softened target's reference")
-    if reference_entropy is not None and not isinstance(features, EatFeatures):
+    if reference_entropy is not None and features.contract != EAT_INPUT_CONTRACT:
         raise ValueError("a softened policy target's reference reads EAT features")
     sources = [open_pv_source(path) for path in source_paths]
     validate_composition(sources)
@@ -811,8 +704,8 @@ def prepare_training_cache(
     resolved_split = resolve_split(split)
     resolved_sampling = resolve_sampling(sampling) if sampling is not None else None
     inputs = _cache_inputs(sources, resolved_split, resolved_sampling, contract, features)
-    cache_key = _key(inputs)
-    # Ahead of cache reuse: a cache built before the leakage check carries the same key.
+    cache_key = canonical_json_sha256(inputs)
+    # Before reuse: pre-leakage-check caches share the key.
     splits = split_sources(sources, resolved_split)
     root = Path(cache_root).absolute()
     destination = root / cache_key

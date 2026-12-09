@@ -74,6 +74,26 @@ test("the player can use the 2D board and switch views mid-decision on a capable
   await expect(page.locator("#market").locator("*")).toHaveCount(0);
 });
 
+test("a failed 3D render returns to 2D and the switch can reopen 3D", async ({ page }) => {
+  await page.goto("/#/play");
+  await humanFirst(page);
+  await require3d(page);
+
+  await page.locator('.table-overlay [data-testid^="bank-"].pickable').first().evaluate((chip: HTMLButtonElement) => {
+    const card = document.querySelector<HTMLElement>('.table-overlay [data-testid^="market-"]')!;
+    card.setAttribute = () => { throw new Error("injected 3D render failure"); };
+    chip.click();
+  });
+
+  const toggle = by(page, "btn-table-3d");
+  await expect(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".table-canvas")).toHaveCount(0);
+  await expect(by(page, "token-count")).toContainText("0 → 1");
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".table-canvas")).toBeVisible();
+});
+
 test("a taken chip touched in the hand goes back to the bank", async ({ page }) => {
   await page.goto("/#/play");
   await humanFirst(page);
@@ -164,13 +184,12 @@ test("a take is ready when its net change is legal, however it was composed", as
   await humanFirst(page);
   await require3d(page);
   const held = await nineHeld(page);
-  // A wide table confirms from the dock beside the staged chips, shown only once something
-  // is drafted; a phone confirms from the composer pinned to the screen and has no dock.
+  // Wide tables confirm from the dock once something is drafted; phones use the composer.
   const wide = page.viewportSize()!.width > 900;
   const dock = by(page, "table-confirm");
   await expect(dock).toHaveCount(0);
 
-  // At nine tokens, one token is a whole take: three taken, two of them given back.
+  // At nine tokens, one token is a whole take: three taken, two given back.
   const one = (await pickable(page))[0];
   await by(page, `bank-${one}`).click();
   await expect(by(page, "token-count")).toContainText("9 → 10");
@@ -181,13 +200,13 @@ test("a take is ready when its net change is legal, however it was composed", as
   await expect(by(page, "btn-confirm")).toBeDisabled();
   await expect(dock).toHaveCount(0);
 
-  // Putting a color back leaves two given back where one is due: refused, with the reason.
+  // Two returns where one is due: refused.
   const { taken, given } = await overTheLimit(page, held);
   await by(page, `taking-${taken[2]}`).click();
   await expect(by(page, "btn-confirm")).toBeDisabled();
   if (wide) await expect(dock).toBeDisabled();
   await expect(by(page, "hint")).toContainText("more than the 1 over the limit");
-  // Keeping one of them (the chip lifted from the player's stack) makes it a legal take.
+  // Keeping one makes it legal.
   await by(page, `giving-${given[1]}`).click();
   await expect(by(page, "token-count")).toContainText("9 → 10");
   await expect(by(page, "btn-confirm")).toBeEnabled();
@@ -199,7 +218,7 @@ test("a take is ready when its net change is legal, however it was composed", as
       ? after.board.players[before.perspective].tokens.reduce((total, count) => total + count, 0) : null;
   }).toBe(10);
 
-  // At ten tokens, taking nothing is a take of its own: a pass.
+  // At ten tokens, taking nothing is a pass.
   await expect.poll(async () => (await decision(page)).choices.length, { timeout: 60_000 }).toBeGreaterThan(0);
   await expect(by(page, "btn-confirm")).toHaveText("Take nothing");
   await expect(by(page, "btn-confirm")).toBeEnabled();
@@ -218,7 +237,7 @@ test("the confirm dock stays inside the table on the narrowest wide layout, cove
   await humanFirst(page);
   await require3d(page);
   await nineHeld(page);
-  // Three colors at nine held: the dock asks for two back, its longest words.
+  // The dock's longest label.
   const taken: string[] = [];
   while (taken.length < 3) {
     const color = (await pickable(page)).find((name) => !taken.includes(name))!;
@@ -227,7 +246,6 @@ test("the confirm dock stays inside the table on the narrowest wide layout, cove
   }
   await expect(by(page, "token-count")).toContainText("9 → 12");
   await expect(by(page, "table-confirm")).toBeDisabled();
-  // The overlay settles its placement on the next view frame.
   await page.waitForTimeout(500);
   const dock = (await page.locator(".table-dock").boundingBox())!;
   const table = (await page.locator(".table-overlay").boundingBox())!;
@@ -235,7 +253,7 @@ test("the confirm dock stays inside the table on the narrowest wide layout, cove
   expect(dock.y).toBeGreaterThanOrEqual(table.y);
   expect(dock.x + dock.width).toBeLessThanOrEqual(table.x + table.width);
   expect(dock.y + dock.height).toBeLessThanOrEqual(table.y + table.height);
-  // Nothing the player acts on lies under it: every proxy over a piece stays clear.
+  // No actionable proxy lies under it.
   const overlaps = await page.locator(".table-overlay .table-proxy").evaluateAll((nodes, box) => nodes
     .map((node) => ({ id: (node as HTMLElement).dataset.testid, rect: node.getBoundingClientRect() }))
     .filter(({ rect }) => rect.width > 0 && rect.left < box.x + box.width && rect.right > box.x
@@ -257,8 +275,7 @@ test("an idle 3D table draws no frames", async ({ page }) => {
   await page.goto("/#/play");
   await humanFirst(page);
   await require3d(page);
-  // Keep the pointer off the table and let arrival motion settle, which takes longer on a
-  // busy host: wait for a quiet half second, then watch.
+  // Let arrival motion settle (slower on a busy host).
   await page.mouse.move(0, 0);
   const frames = () => page.evaluate(() => (globalThis as unknown as { frameRequests: number }).frameRequests);
   await expect.poll(async () => {

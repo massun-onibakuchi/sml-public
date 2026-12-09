@@ -1,4 +1,4 @@
-"""Native paired arenas: seat-rotated play of resolved matchups over one set of workers."""
+"""Seat-rotated native arena play over one set of workers."""
 
 from __future__ import annotations
 
@@ -30,13 +30,9 @@ from splendor_ai.starts.states import resolve_supplied_states, selected_start_ar
 if TYPE_CHECKING:
     from splendor_ai.starts.states import StartStateSet
 
-# Games each worker advances in lockstep when the caller does not choose. On CPU 32 beat
-# 16 and 128 (800 pairs, c3d-standard-16): wider per-worker working sets lost. A CUDA
-# Run amortizes its dispatch over a wider batch and each worker owns its sessions: on a
-# Colab L4, 800 U pairs over 4 workers took 300 s with every game of a worker at once
-# (400) against 377 s at 128 (2026-10-06 U self-play throughput report).
-DEFAULT_CONCURRENT_GAMES = 32
-CUDA_CONCURRENT_GAMES = 512
+# Per-worker lockstep games. CPU: 32 beat 16 and 128; CUDA: 512 amortizes dispatch.
+_DEFAULT_CONCURRENT_GAMES = 32
+_CUDA_CONCURRENT_GAMES = 512
 
 
 def resolve_execution(
@@ -44,22 +40,15 @@ def resolve_execution(
     concurrent_games: int | None,
     parallel_workers: int | None,
 ) -> tuple[int, int]:
-    """Resolve and check execution settings; `None` selects the runtime default.
-
-    When an actor of `actors` runs on a GPU provider the defaults are
-    `CUDA_CONCURRENT_GAMES` and the GPU worker count. CPU workers keep one game
-    live for NNUE-only models; CPU ONNX and rule-only runs use `DEFAULT_CONCURRENT_GAMES`.
-    """
+    """`None` selects the runtime default."""
     if concurrent_games is None or parallel_workers is None:
         models = tuple(model for model in actors if model is not None)
         gpu = actors_use_gpu(models)
         if concurrent_games is None:
-            # NNUE loops over rows on this worker's CPU. Interleaving games only
-            # multiplies the number of live trees and displaces their working sets.
             if models and not any(model.uses_onnx_runtime for model in models):
                 concurrent_games = 1
             else:
-                concurrent_games = CUDA_CONCURRENT_GAMES if gpu else DEFAULT_CONCURRENT_GAMES
+                concurrent_games = _CUDA_CONCURRENT_GAMES if gpu else _DEFAULT_CONCURRENT_GAMES
         if parallel_workers is None:
             parallel_workers = default_parallel_workers(gpu)
     execution_settings(concurrent_games, parallel_workers)
@@ -67,14 +56,7 @@ def resolve_execution(
 
 
 def _leaf_batches(value: int | Sequence[int]) -> tuple[int, ...]:
-    """Each player's leaf batch (search spec, leaf batches): simulations a searched player
-    descends per evaluator call, player A first. One positive integer applies to all.
-
-    An execution setting, not part of the authored request, but above one it changes the
-    search's trajectory: arenas comparing searches hold it fixed or vary it on purpose,
-    and the evidence records it. One (the default) is the sequential search; a larger
-    batch fills the evaluator when few games run at once.
-    """
+    """Per player, A first; above one it changes search trajectories (search spec, leaf batches)."""
     batches = (value,) * PLAYER_COUNT if isinstance(value, int) else tuple(value)
     if len(batches) != PLAYER_COUNT:
         raise ValueError("leaf_batch is one integer or one per player")
@@ -83,25 +65,22 @@ def _leaf_batches(value: int | Sequence[int]) -> tuple[int, ...]:
 
 @dataclass(frozen=True)
 class _Matchup:
-    """One resolved schedule of an arena run, its players (one per seat, player A first)
-    named by `roles`, with the players it records (none by default), each player's leaf
-    batch (one by default), and the clock it plays on (`None`: budgeted searches)."""
+    """`time_control` `None`: budgeted searches."""
 
     scalars: Mapping[str, Any]
     players: tuple[Mapping[str, Any], ...]
     models: tuple[PublishedActor | None, ...]
     roles: tuple[str, ...]
     record: tuple[bool, ...] | None = None
-    privileged: bool = False
     leaf_batch: tuple[int, ...] | None = None
     time_control: Mapping[str, Any] | None = None
+    record_choices: bool = True
 
     @property
     def leaf_batches(self) -> tuple[int, ...]:
         return self.leaf_batch or (1,) * len(self.players)
 
     def entrants(self) -> list[dict[str, Any]]:
-        """The native entrants (`_run_arenas`), player A first."""
         record = self.record or (False,) * len(self.players)
         clock = self.time_control
         return [
@@ -132,10 +111,7 @@ def _play(
     concurrent_games: int,
     parallel_workers: int,
 ) -> tuple[list[ArenaGames], dict[str, Any] | None]:
-    """Play every matchup's complete predeclared schedule natively, each start in every
-    seat rotation, all over one set of workers: each matchup's games as native columns, and
-    the `record`ed players' decisions as one set of columns for the whole run
-    (`_run_arenas`)."""
+    """Each start in every seat rotation; returns per-matchup games and recorded decision rows."""
     if not matchups:
         raise ValueError("an arena run needs a matchup")
     (max_game_plies,) = {matchup.scalars["max_game_plies"] for matchup in matchups}
@@ -154,7 +130,7 @@ def _play(
             "start_count": scalars["pair_count"],
             "selected_state_reader": selected,
             "state_count": state_count,
-            "privileged": matchup.privileged,
+            "record_choices": matchup.record_choices,
             "time_control": matchup.time_control,
         })
     games, rows = _run_arenas(
@@ -182,19 +158,12 @@ def run_arena(
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
 ) -> ArenaGames:
-    """Play the challenger against the incumbent and return the native game columns.
-    ``leaf_batch`` (`_leaf_batches`) is an execution setting too, but above one it changes
-    each player's search trajectory.
-
-    Each parallel worker advances up to ``concurrent_games`` games in lockstep. Both
-    values are private execution settings: they do not change the authored request,
-    pair schedule, search budget, seed addressing, or result ordering. A batch-shape
-    sensitive evaluator may still change realized games across layouts (search spec,
-    parallel roots). `None` selects the native runtime's default.
-    """
+    """Execution settings never change request, schedule, seeds or result order; batch-shape
+    sensitive evaluators may still change games (search spec, parallel roots)."""
     resolved = resolve_arena_request(request)
+    entrants = (challenger, *((incumbent,) * (PLAYER_COUNT - 1)))
     concurrent_games, parallel_workers = resolve_execution(
-        (challenger, incumbent), concurrent_games, parallel_workers
+        entrants, concurrent_games, parallel_workers
     )
     search = resolved["search"]
     matchup = _Matchup(
@@ -205,11 +174,12 @@ def run_arena(
                 "model": model.artifact_ref,
                 "search": search,
             }
-            for model in (challenger, incumbent)
+            for model in entrants
         ),
-        (challenger, incumbent),
+        entrants,
         PROMOTION_ROLES,
         leaf_batch=_leaf_batches(leaf_batch),
+        record_choices=False,
     )
     (games,), _ = _play(
         [matchup],
@@ -231,11 +201,8 @@ def run_evaluation_arena(
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
 ) -> dict[str, Any]:
-    """Run a paired evaluation matchup without promotion semantics. ``leaf_batch``
-    (`_leaf_batches`) applies to both players, or to each in order; the evidence records
-    it."""
     (matchup,) = _evaluation_matchups(
-        [(request, None, False)], model_locations, _leaf_batches(leaf_batch)
+        [(request, None)], model_locations, _leaf_batches(leaf_batch)
     )
     (games,), _ = _play_evaluation(
         [matchup],
@@ -248,10 +215,8 @@ def run_evaluation_arena(
     return {
         **matchup.evidence(games),
         "players": dict(zip(EVALUATION_ROLES, players, strict=True)),
-        # Equal per-decision allowances: both players search under one resolved search
-        # configuration. Realized work still differs with each player's own choices.
         "budget_matched": all(policy["contract"] == SEARCH_POLICY_CONTRACT for policy in players)
-        and players[0]["search"] == players[1]["search"],
+        and all(policy["search"] == players[0]["search"] for policy in players[1:]),
     }
 
 
@@ -265,15 +230,8 @@ def run_timed_arena(
     parallel_workers: int | None = None,
     leaf_batch: int | Sequence[int] = 1,
 ) -> dict[str, Any]:
-    """Run a paired evaluation matchup on the clock (`resolve_timed_arena_request`): equal
-    time, not equal simulations, so a faster model or a better use of its time can win.
-
-    On the host's time each worker plays one game at a time, so the games are not
-    reproducible and depend on the host; ``parallel_workers`` caps the native workers
-    sharing it. Only ``None`` selects the default of one; explicit counts must pass
-    ``execution_settings``. On simulated time the games depend on the run's settings only, and
-    workers advance ``concurrent_games`` in lockstep as an evaluation arena's do. The
-    evidence records both settings with each player's ``leaf_batch``."""
+    """Equal time, not simulations. Host time is irreproducible (one game per worker, one
+    worker by default); simulated time depends only on the run's settings."""
     resolved = resolve_timed_arena_request(request)
     players = tuple(resolved[role] for role in EVALUATION_ROLES)
     models = _open_models(players, model_locations)
@@ -312,9 +270,8 @@ def _open_models(
     players: Sequence[Mapping[str, Any]],
     model_locations: Mapping[str, str | Path | PublishedActor] | None,
 ) -> tuple[PublishedActor | None, ...]:
-    """Each model player's actor, opened from its located payload; none for a rule
-    player."""
-    locations = model_locations or {}
+    """`None` for rule players."""
+    locations = dict(model_locations or {})
     if not {
         policy["model"]["payload_sha256"]
         for policy in players
@@ -326,25 +283,29 @@ def _open_models(
         if policy["contract"] not in MODEL_POLICY_CONTRACTS:
             return None
         reference = policy["model"]
-        return located_actor(reference, locations[reference["payload_sha256"]], "arena model")
+        digest = reference["payload_sha256"]
+        actor = located_actor(reference, locations[digest], "arena model")
+        locations[digest] = actor
+        return actor
 
     return tuple(model(policy) for policy in players)
 
 
 def _evaluation_matchups(
-    requests: Sequence[tuple[Mapping[str, Any], tuple[bool, ...] | None, bool]],
+    requests: Sequence[tuple[Mapping[str, Any], tuple[bool, ...] | None]],
     model_locations: Mapping[str, str | Path | PublishedActor] | None,
     leaf_batch: tuple[int, ...] | None = None,
+    *,
+    record_choices: bool = True,
 ) -> list[_Matchup]:
-    """Resolve evaluation matchups `(request, record, privileged)` and open their models."""
     matchups = []
-    for request, record, privileged in requests:
+    for request, record in requests:
         resolved = resolve_evaluation_arena_request(request)
         players = tuple(resolved[role] for role in EVALUATION_ROLES)
         matchups.append(
             _Matchup(
                 resolved, players, _open_models(players, model_locations),
-                EVALUATION_ROLES, record, privileged, leaf_batch,
+                EVALUATION_ROLES, record, leaf_batch, record_choices=record_choices,
             )
         )
     return matchups
@@ -358,7 +319,6 @@ def _play_evaluation(
     concurrent_games: int | None,
     parallel_workers: int | None,
 ) -> tuple[list[ArenaGames], dict[str, Any] | None]:
-    """`_play` under the runtime defaults of the matchups' players."""
     concurrent_games, parallel_workers = resolve_execution(
         [model for matchup in matchups for model in matchup.models],
         concurrent_games,
@@ -393,8 +353,7 @@ def _initial_setup_request(
 
 @dataclass(frozen=True)
 class InitialSetupMatchup:
-    """A paired evaluation matchup on `pairs` fresh initial setups from `root`, each played
-    in both seat orders, player A first."""
+    """`pairs` fresh setups from `root`, both seat orders."""
 
     player_a: Mapping[str, Any]
     player_b: Mapping[str, Any]
@@ -412,12 +371,8 @@ def play_initial_setup_matchups(
     concurrent: int | None,
     leaf_batch: int | Sequence[int] = 1,
 ) -> list[ArenaGames]:
-    """Paired evaluation arenas on fresh initial setups played over one set of workers,
-    each matchup's games as native columns, in matchup order; `models` maps payload digests
-    to opened artifacts. A worker refills a finished game's slot from any matchup, so the
-    run's tail is one matchup's, not one per matchup. Each game follows its own matchup's
-    schedule and seeds. `leaf_batch` applies to both players or to each in order, as in
-    `run_evaluation_arena`."""
+    """Games in matchup order; `models` maps payload digests to actors. Workers refill slots
+    from any matchup, so the run has one tail."""
     requests = [
         (
             _initial_setup_request(
@@ -425,12 +380,13 @@ def play_initial_setup_matchups(
                 max_game_plies=max_game_plies,
             ),
             None,
-            False,
         )
         for matchup in matchups
     ]
     games, _ = _play_evaluation(
-        _evaluation_matchups(requests, models, _leaf_batches(leaf_batch)),
+        _evaluation_matchups(
+            requests, models, _leaf_batches(leaf_batch), record_choices=False
+        ),
         start_states=None,
         catalog_path=catalog_path,
         concurrent_games=concurrent,
@@ -452,7 +408,6 @@ def play_initial_setups(
     concurrent: int | None,
     leaf_batch: int | Sequence[int] = 1,
 ) -> ArenaGames:
-    """One matchup of `play_initial_setup_matchups`."""
     (games,) = play_initial_setup_matchups(
         [InitialSetupMatchup(player_a, player_b, root, pairs)], models,
         max_game_plies=max_game_plies, catalog_path=catalog_path, workers=workers,
@@ -463,8 +418,7 @@ def play_initial_setups(
 
 @dataclass(frozen=True)
 class RecordedMatchup:
-    """A matchup on fresh initial setups whose `learner` seats are recorded: `both`
-    players, or `player_a` alone; each recorded player is a sampled raw policy."""
+    """`learner` seats (`both` or `player_a`) are recorded sampled raw policies."""
 
     player_a: Mapping[str, Any]
     player_b: Mapping[str, Any]
@@ -481,12 +435,9 @@ def record_initial_setups(
     catalog_path: str | Path,
     workers: int | None,
     concurrent: int | None,
-    privileged: bool = False,
+    record_choices: bool = True,
 ) -> tuple[list[ArenaGames], dict[str, Any]]:
-    """Evaluation arenas played together over one set of workers: each matchup's games as
-    native columns, in matchup order, and every learner seat's decisions as one set of
-    native columns (`ArenaTrajectory` rows, games numbered across the matchups;
-    `privileged` adds the privileged view)."""
+    """Also returns learner decisions as `ArenaTrajectory` rows, games numbered across matchups."""
     requests = []
     for matchup in matchups:
         if matchup.learner not in ("both", "player_a"):
@@ -495,9 +446,10 @@ def record_initial_setups(
             matchup.player_a, matchup.player_b, root=matchup.root, pairs=matchup.pairs,
             max_game_plies=max_game_plies,
         )
-        requests.append((request, (True, matchup.learner == "both"), privileged))
+        recorded = (True, *((matchup.learner == "both",) * (PLAYER_COUNT - 1)))
+        requests.append((request, recorded))
     return _play_evaluation(
-        _evaluation_matchups(requests, models),
+        _evaluation_matchups(requests, models, record_choices=record_choices),
         start_states=None,
         catalog_path=catalog_path,
         concurrent_games=concurrent,
@@ -506,13 +458,12 @@ def record_initial_setups(
 
 
 __all__ = [
-    "CUDA_CONCURRENT_GAMES",
-    "DEFAULT_CONCURRENT_GAMES",
     "InitialSetupMatchup",
     "RecordedMatchup",
     "play_initial_setup_matchups",
     "play_initial_setups",
     "record_initial_setups",
+    "resolve_execution",
     "run_arena",
     "run_evaluation_arena",
     "run_timed_arena",

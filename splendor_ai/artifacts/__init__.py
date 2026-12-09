@@ -1,4 +1,3 @@
-"""Durable artifact plumbing shared by every capability: canonical identities, scalar
-decoders, artifact kinds, atomic publication and Parquet parts."""
+"""Durable artifact plumbing shared by every capability."""
 
 __all__: list[str] = []

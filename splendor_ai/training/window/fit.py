@@ -1,26 +1,16 @@
-"""Fit an EAT network on a window of evidence stores, from a checkpoint or from scratch.
+"""Fit an EAT network on a window of evidence stores (spec: `FIT_FIELDS`).
 
-A fit is one JSON specification (`FIT_FIELDS`). Each training source names an evidence store,
-its policy target (`"qpi"`, the stored generator-anchored target, or an `.npy` of anchored labels
-over its candidates, `labels.anchored_policy`), its value target (the search weight of
-`labels.value_targets`, or an `.npy` of `[D, 3]` WDL targets such as a teacher's) and optional
-per-decision policy weights. The supervised engine fits these distributions with AdamW,
-gradient clipping at 1 and linear warmup into cosine decay over the fit's steps. On
-CUDA the training step runs the model's packed entry compiled (`compile`, default on).
-Pass `k` visits the window rows in the order `default_rng([order_seed, k])`; the last pass is
-cut at the step budget. With `ema` the fit keeps an exponential moving average of the weights,
-saved as `<name>@ema.pt`. Every `eval_steps` the fit scores its monitor sets and saves its whole
-state, so an interrupted fit resumes there with the same batches.
-
-Outputs under `output`: `<name>.pt` (and `@ema`) as `sml-eat-checkpoint-v5`, `fit-<name>.json`
-(settings, training history and monitor curve) and `<net>-<set>.npz` scores (`wdl [D, 3]`,
-`policy [M]`) of every `score` set.
+Pass `k` reads rows in `default_rng([order_seed, k])` order; every `eval_steps` saves the full
+state, so a resumed fit sees the same batches. `auxiliary_decay` `{"from": f, "floor": r}`
+half-cosines aux weights (not `world`) to `r`×. Writes `<name>.pt`/`@ema.pt`
+(`sml-eat-checkpoint-v5`), `fit-<name>.json` and `<net>-<set>.npz` scores.
 """
 from __future__ import annotations
 
 import json
 import math
 import time
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -29,23 +19,33 @@ import torch
 
 from splendor_ai.artifacts.scalars import finite, positive_int, uint
 from splendor_ai.eat.model import build_eat_model, save_eat_checkpoint
+from splendor_ai.preparation.evidence.labels import fast_rows
 from splendor_ai.preparation.evidence.store import EvidenceStore
+from splendor_ai.training.auxiliary import HEADS, EatAuxiliaryHeads
 from splendor_ai.training.checkpoint import load_eat_model
 from splendor_ai.training.engine import SupervisedLearner
 from splendor_ai.training.network import EatTrainingNetwork
+from splendor_ai.training.optimization import resolve_optimizer_config
+from splendor_ai.training.runtime import evaluation_autocast
 from splendor_ai.training.window.data import Source, Window, WindowBatches
-from splendor_ai.training.window.metrics import decision_rows
-from splendor_ai.training.window.scoring import predict, score
+from splendor_ai.training.window.scoring import monitor_models, score
 
 FIT_FIELDS = {
     "name": None, "init": None, "parameter_seed": 0, "order_seed": None, "train": None,
     "subset": None, "steps": None, "batch": 1024, "learning_rate": 5e-4, "weight_decay": 1e-4,
     "warmup": 0.02, "minimum_lr": 0.05, "value_weight": 1.0, "ema": 0.0, "amp": "bf16",
     "eval_steps": 2254, "monitor": [], "score": [], "output": None, "stability": False,
-    "limit": None, "threads": 2, "compile": True,
+    "limit": None, "threads": 2, "compile": True, "auxiliary": None, "auxiliary_decay": None,
+    "optimizer": None,
+    "auxiliary_warmup": 0,
+    "warm_shrink": 0.0,
 }
 SOURCE_FIELDS = {"store": None, "policy": "qpi", "search_weight": 0.75, "value": None,
-                 "policy_weight": None}
+                 "policy_weight": None, "value_weight": None, "auxiliary": None}
+_OPTIONAL = ("subset", "limit", "order_seed", "auxiliary", "auxiliary_decay", "optimizer")
+_RATIO_STEP = 500
+# fp16 + scaler: GPUs without bf16 (T4).
+_PRECISION = {"none": "float32", "bf16": "bfloat16-mixed", "fp16": "float16-mixed"}
 
 
 def resolve(spec: dict[str, Any]) -> dict[str, Any]:
@@ -53,7 +53,7 @@ def resolve(spec: dict[str, Any]) -> dict[str, Any]:
     if unknown:
         raise ValueError(f"unknown fit fields {sorted(unknown)}")
     resolved = {**FIT_FIELDS, **spec}
-    missing = [k for k, v in resolved.items() if v is None and k not in ("subset", "limit", "order_seed")]
+    missing = [k for k, v in resolved.items() if v is None and k not in _OPTIONAL]
     if missing:
         raise ValueError(f"fit fields {missing} are required")
     if resolved["order_seed"] is None:
@@ -68,6 +68,7 @@ def resolve(spec: dict[str, Any]) -> dict[str, Any]:
         positive_int(resolved["limit"], "limit")
     for key in ("order_seed", "parameter_seed"):
         uint(resolved[key], 64, key)
+    uint(resolved["auxiliary_warmup"], 32, "auxiliary_warmup")
     finite(resolved["learning_rate"], "learning_rate", positive=True)
     finite(resolved["weight_decay"], "weight_decay", nonnegative=True)
     finite(resolved["value_weight"], "value_weight", nonnegative=True)
@@ -77,22 +78,37 @@ def resolve(spec: dict[str, Any]) -> dict[str, Any]:
     for source in resolved["train"]:
         if not 0 <= finite(source["search_weight"], "search_weight") <= 1:
             raise ValueError("search_weight must lie in [0,1]")
+        if (source["auxiliary"] is None) != (resolved["auxiliary"] is None):
+            raise ValueError("auxiliary heads need auxiliary targets on every training source, and only then")
+    decay = resolved["auxiliary_decay"]
+    if decay is not None and (resolved["auxiliary"] is None or set(decay) != {"from", "floor"} or any(
+            not 0 <= finite(decay[key], f"auxiliary_decay.{key}") <= 1 for key in decay) or decay["from"] == 1):
+        raise ValueError("auxiliary_decay is {from, floor} in [0,1] (from < 1) beside auxiliary heads")
     if resolved["ema"] == 1:
         raise ValueError("EMA decay must lie in [0,1)")
-    if resolved["amp"] not in ("none", "bf16"):
-        raise ValueError("amp is none or bf16")
+    if not 0 <= finite(resolved["warm_shrink"], "warm_shrink") < 1:
+        raise ValueError("warm_shrink must lie in [0,1)")
+    if resolved["amp"] not in _PRECISION:
+        raise ValueError(f"amp is one of {sorted(_PRECISION)}")
+    resolved["optimizer"] = resolve_optimizer_config(resolved["optimizer"])
     return resolved
 
 
-def build_initial(init: dict[str, Any], seed: int):
+def build_initial(init: dict[str, Any], seed: int, warm_shrink: float = 0.0):
     if set(init) == {"config"}:
         return build_eat_model(init["config"], seed)
     if set(init) == {"checkpoint"}:
-        return load_eat_model(init["checkpoint"])
+        model = load_eat_model(init["checkpoint"])
+        if warm_shrink > 0.0:
+            fresh = build_eat_model(model.config, seed)
+            with torch.no_grad():
+                for param, fresh_param in zip(model.parameters(), fresh.parameters(), strict=True):
+                    param.lerp_(fresh_param.to(device=param.device, dtype=param.dtype), warm_shrink)
+        return model
     raise ValueError("init requires an EAT config or checkpoint")
 
 
-def _source(item: dict[str, Any], limit: int | None) -> Source:
+def _source(item: dict[str, Any], limit: int | None, heads: dict[str, float] | None) -> Source:
     store = EvidenceStore(item["store"], limit)
 
     def column(path, shape):
@@ -104,61 +120,162 @@ def _source(item: dict[str, Any], limit: int | None) -> Source:
         return array
 
     policy = store.qpi if item["policy"] == "qpi" else column(item["policy"], (int(store.offsets[-1]),))
-    weight = None if item["policy_weight"] is None else column(item["policy_weight"], (len(store),))
+    weights = {name: None if item[name] is None else column(item[name], (len(store),))
+               for name in ("policy_weight", "value_weight")}
+    if weights["policy_weight"] is None and fast_rows(store).any():
+        # A fast turn's visits are not a policy target.
+        raise ValueError(f"{item['store']}: a playout-capped store needs policy_weight")
     values = None if item["value"] is None else column(item["value"], (len(store), 3))
-    return Source(store, values, policy, weight, item["search_weight"])
-
-
-def monitor_row(model, monitors, device) -> dict[str, float]:
-    row = {}
-    for name, store in monitors:
-        wdl, policy = predict(model, store, device)
-        rows = decision_rows(store, wdl, policy)
-        main = store.main()
-        row[f"{name}_value_mnat"] = float(rows["value"][main].mean())
-        row[f"{name}_value_mnat_all"] = float(rows["value"].mean())
-        row[f"{name}_policy_ce"] = float(rows["policy_ce"][main].mean())
-        for key in ("kl", "nll", "tail"):
-            if key in rows:
-                row[f"{name}_{key}"] = float(rows[key][main].mean())
-    return row
+    auxiliary = None
+    if item["auxiliary"] is not None:
+        auxiliary = {}
+        for file in dict.fromkeys(file for head in heads for file in HEADS[head]):
+            array = np.load(Path(item["auxiliary"]) / f"{file}.npy", mmap_mode="r")
+            if limit is not None:
+                array = array[:len(store)]
+            if len(array) != len(store):
+                raise ValueError(f"{item['auxiliary']}/{file}.npy does not align with {item['store']}")
+            auxiliary[f"aux_{file}"] = array
+    return Source(store, values, policy, weights["policy_weight"], weights["value_weight"],
+                  item["search_weight"], auxiliary)
 
 
 class _WindowLearner(SupervisedLearner):
-    """Window recipe: decode, observe, average, and publish. Updates belong to the engine."""
+    """Window recipe; updates belong to the engine."""
 
     def __init__(self, spec, batches, monitors, restarted=False):
         device = batches.window.device
-        model = build_initial(spec["init"], spec["parameter_seed"])
-        packed = (torch.compile(model.forward_packed, dynamic=True, fullgraph=True)
-                  if spec["compile"] and device.type == "cuda" else None)
+        model = build_initial(spec["init"], spec["parameter_seed"], spec["warm_shrink"])
+        state_only_world = model.value_pool_heads is None and model.action_context_heads is None
+        heads = (None if spec["auxiliary"] is None
+                 else EatAuxiliaryHeads(model.config["width"], spec["auxiliary"], state_only_world=state_only_world))
+        packed = world_forward = None
+        if spec["compile"] and device.type == "cuda":
+            full_batch = spec["batch"]
+
+            def forward(**inputs):
+                return model.forward_packed(**inputs, rows=heads is not None)
+
+            compiled = torch.compile(forward, dynamic=True, fullgraph=True)
+
+            def packed(**inputs):
+                # Avoid a 35-77s Inductor recompilation on the single short tail batch of pass 1.
+                if inputs["action_masks"].shape[0] != full_batch:
+                    return forward(**inputs)
+                return compiled(**inputs)
+
+            if heads is not None and ("world" in heads.weights or "world_td" in heads.weights):
+                # In-graph WDL selection: no output gradient for other rows (and skip policy when state-only).
+                if state_only_world:
+                    def world_value(**inputs):
+                        return model.value_packed(**inputs)
+                else:
+                    def world_value(**inputs):
+                        return model.forward_packed(**inputs)[1]
+                world_forward = torch.compile(world_value, dynamic=True, fullgraph=True)
         objective = {"search_value_mix": None, "value_loss_weight": spec["value_weight"]}
+        scale = 0.5 if restarted else 1.0
+        opt_cfg = None
+        if spec["optimizer"] is not None:
+            opt_cfg = dict(spec["optimizer"])
+            if "muon_lr" in opt_cfg:
+                opt_cfg["muon_lr"] = opt_cfg["muon_lr"] * scale
         optimization = {
-            "adamw": {"learning_rate": spec["learning_rate"] / (2 if restarted else 1),
+            "adamw": {"learning_rate": spec["learning_rate"] * scale,
                       "weight_decay": spec["weight_decay"], "betas": (0.9, 0.999), "eps": 1e-8},
-            "precision": "bfloat16-mixed" if spec["amp"] == "bf16" else "float32",
+            "optimizer": opt_cfg,
+            "precision": _PRECISION[spec["amp"]],
             "gradient_accumulation": 1, "gradient_clipping": {"max_norm": 1.0},
             "schedule": {"warmup_steps": max(1, round(spec["warmup"] * spec["steps"])),
                          "minimum_lr_ratio": spec["minimum_lr"]},
         }
-        super().__init__(EatTrainingNetwork(model, packed), objective, optimization, spec["steps"],
+        super().__init__(EatTrainingNetwork(model, packed, heads, world_forward), objective, optimization, spec["steps"],
                          device, ema_decay=spec["ema"])
+        if (packed is not None and spec["amp"] == "bf16" and torch.cuda.get_device_capability(device) == (8, 9)
+                and hasattr(torch.library, "triton_op") and find_spec("triton") is not None):
+            from splendor_ai.eat._short_attention import attention
+
+            for block in model.state_blocks:
+                block.attention.short_kernel = attention
+            model.policy_cross_attention.short_kernel = attention
+        self.auxiliary = heads
         self.spec, self.batches, self.monitors = spec, batches, monitors
+        self._monitor_cache = [
+            (name, store, Window([Source(store)], device), store.main())
+            for name, store in monitors
+        ]
         self.restarted, self.retry = restarted, False
         self.history, self.curve = [], []
-        self.register_buffer("running", torch.zeros(2))
+        self.written_scores = set()
+        monitor_sets, score_sets = spec["monitor"], spec["score"]
+        # A repeated name means ordered overwrites. Share only unambiguous publications.
+        self.shared_scores = (
+            tuple(item["name"] for item in monitor_sets if item in score_sets)
+            if all(len({item["name"] for item in sets}) == len(sets) for sets in (monitor_sets, score_sets))
+            else ()
+        )
+        self.loss_keys = ("policy_loss", "value_loss",
+                          *(f"aux_{k}_loss" for k in HEADS if k in (spec["auxiliary"] or {})))
+        self.register_buffer("running", torch.zeros(len(self.loss_keys)))
         self.started = time.monotonic()
 
     def transfer_batch_to_device(self, batch, device, dataloader_idx):
-        # Move only the packed codes and decode on device, just before network.prepare.
         return self.batches.window.feed(batch)
 
     def observe_losses(self, losses, batch_size):
-        self.running += torch.stack([losses[key].detach() for key in ("policy_loss", "value_loss")])
+        self.running += torch.stack([losses[key].detach() for key in self.loss_keys])
+
+    def gradient_ratios(self, batch) -> dict[str, float]:
+        """Aux heads' weighted trunk-gradient norms over the policy-value objective's."""
+        model, network = self.model, self.network
+        trunk = [p for module in (model.entity_embedding, model.state_blocks, model.candidate_embedding)
+                 for p in module.parameters()]
+        with evaluation_autocast({"optimization": self.optimization}, self.device.type):
+            eager = EatTrainingNetwork(model, None, self.auxiliary)
+            policy, wdl, state, masks, candidates, hidden = eager.rows(batch)
+            losses = network.losses(batch, self.objective, use_search_value=True, outputs=(policy, wdl))
+            detached, self.auxiliary.detached = self.auxiliary.detached, False  # the ratio once the heads are attached
+            heads = {k: self.auxiliary.weight(k) * v for k, v in self.auxiliary.losses(
+                state, masks, candidates, hidden, batch, eager.world_value).items()}
+            self.auxiliary.detached = detached
+            main = losses["loss"]
+        if len(heads.keys() - {"world", "world_td"}) > 1:
+            heads["total"] = sum(v for k, v in heads.items() if k not in {"world", "world_td"})
+
+        def norm(loss):
+            grads = torch.autograd.grad(loss, trunk, retain_graph=True, allow_unused=True)
+            return torch.sqrt(sum((g.float() ** 2).sum() for g in grads if g is not None))
+
+        reference = norm(main)
+        return {k: float(norm(v) / reference) for k, v in heads.items()}
+
+    def on_train_batch_start(self, batch, batch_idx):
+        if self.auxiliary is not None:
+            self.auxiliary.detached = self.global_step < self.spec["auxiliary_warmup"]
+        decay = self.spec["auxiliary_decay"]
+        if decay is not None:
+            late = max(0.0, (self.global_step / self.total_steps - decay["from"]) / (1 - decay["from"]))
+            self.auxiliary.scale = decay["floor"] + (1 - decay["floor"]) * (1 + math.cos(math.pi * late)) / 2
+
+    def _monitor_models(
+        self, targets: list[tuple[str, str, torch.nn.Module, dict[str, Path]]]
+    ) -> dict[str, float]:
+        row: dict[str, float] = {}
+        for name, store, window, main in self._monitor_cache:
+            entries = [(model, archives.get(name)) for _, _, model, archives in targets]
+            results = monitor_models(entries, store, self.device, window=window, main=main)
+            for (prefix, label, _, archives), metrics in zip(targets, results, strict=True):
+                row.update({f"{prefix}{name}_{key}": value for key, value in metrics.items()})
+                if name in archives:
+                    self.written_scores.add((label, name))
+        return row
 
     def on_train_start(self):
         if not self.curve:
-            self.curve.append({"step": 0, "seconds": 0.0} | monitor_row(self.model, self.monitors, self.device))
+            self.curve.append(
+                {"step": 0, "seconds": 0.0}
+                | self._monitor_models([("", self.spec["name"], self.model, {})])
+            )
             self.model.train()
             print(json.dumps(self.curve[-1]), flush=True)
 
@@ -166,10 +283,14 @@ class _WindowLearner(SupervisedLearner):
         step = self.global_step
         seconds = time.monotonic() - self.started
         if step % 500 == 0 or step == self.total_steps:
-            policy, value = (self.running / ((step - 1) % 500 + 1)).tolist()
+            means = (self.running / ((step - 1) % 500 + 1)).tolist()
+            policy, value = means[:2]
             self.running.zero_()
             self.history.append({"step": step, "policy": policy, "value": value,
+                                 **{key.removesuffix("_loss"): v for key, v in zip(self.loss_keys[2:], means[2:])},
                                  "lr": self.lr_schedulers().get_last_lr()[0], "seconds": seconds})
+            if self.auxiliary is not None and step == _RATIO_STEP:
+                self.history[-1]["aux_ratio"] = self.gradient_ratios(batch)
             print(json.dumps(self.history[-1]), flush=True)
             finite = math.isfinite(policy + value)
             unstable = not finite or (step == 2000 and policy > self.history[0]["policy"])
@@ -180,9 +301,17 @@ class _WindowLearner(SupervisedLearner):
                 raise FloatingPointError(f"non-finite training loss at step {step}")
         if step % self.spec["eval_steps"] == 0 or step == self.total_steps:
             row = {"step": step, "passes": step / self.batches.per_pass, "seconds": seconds}
-            row.update(monitor_row(self.model, self.monitors, self.device))
-            if self.average is not None:
-                row.update({f"ema_{k}": v for k, v in monitor_row(self.average, self.monitors, self.device).items()})
+            if self.auxiliary is not None:
+                row["aux_ratio"] = self.gradient_ratios(batch)
+            targets = []
+            for prefix, label, model in (("", self.spec["name"], self.model),
+                                         ("ema_", self.spec["name"] + "@ema", self.average)):
+                if model is None:
+                    continue
+                archives = ({key: Path(self.spec["output"]) / f"{label}-{key}.npz" for key in self.shared_scores}
+                            if step == self.total_steps else {})
+                targets.append((prefix, label, model, archives))
+            row.update(self._monitor_models(targets))
             self.curve.append(row)
             print(json.dumps(row), flush=True)
             self.model.train()
@@ -221,7 +350,7 @@ def run(spec: dict[str, Any], device: str = "cuda") -> dict[str, Any]:
     def stores(key):
         return [(s["name"], EvidenceStore(s["store"], s.get("limit"))) for s in spec[key]]
 
-    window = Window([_source(item, spec["limit"]) for item in spec["train"]], device)
+    window = Window([_source(item, spec["limit"], spec["auxiliary"]) for item in spec["train"]], device)
     rows = (np.arange(len(window)) if spec["subset"] is None else np.sort(np.load(spec["subset"])))
     if rows.ndim != 1 or rows.dtype.kind not in "ui" or np.any(rows < 0):
         raise ValueError("subset must contain non-negative decision indices")
@@ -255,7 +384,8 @@ def run(spec: dict[str, Any], device: str = "cuda") -> dict[str, Any]:
         if net is not None:
             save_eat_checkpoint(output / f"{label}.pt", net)
             if scored:
-                score(net.to(device), scored, output, label, device)
+                pending = [(key, store) for key, store in scored if (label, key) not in learner.written_scores]
+                score(net.to(device), pending, output, label, device)
                 net.cpu()
     report = {"name": name, "spec": spec, "parameters": sum(p.numel() for p in learner.model.parameters()),
               "config": learner.model.config, "fit_decisions": len(rows), "window_decisions": len(window),

@@ -1,5 +1,3 @@
-"""Launch decisions for literal Runpod CLI invocations; no provider calls."""
-
 from __future__ import annotations
 
 import importlib.util

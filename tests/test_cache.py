@@ -79,7 +79,7 @@ def test_split_supplied_uint64_addresses_preserve_order_and_multiplicity() -> No
         "kind": "supplied_states",
         "artifact": {"kind": "sml-start-state-set-v2", "payload_sha256": "a" * 64},
     }
-    # Pinned against the complete canonical-JSON SHA-256 address, not the batch implementation.
+    # Pinned to the canonical-JSON SHA-256 address.
     coordinates = np.array([[0, 9, 10], [2**63, 2**64 - 1, 9]], dtype=np.uint64)
     np.testing.assert_array_equal(
         assign_groups(split, None, source, coordinates), [[2, 0, 1], [0, 0, 0]]
@@ -136,8 +136,7 @@ def test_prepare_cache_preserves_alignment_and_batches_ragged_rows(
         dtype=np.float32,
     )
     assert np.array_equal(cache_column(cache, "policy_targets"), source_targets)
-    # Native dense rows are the oracle, not a different read of the same cache.
-    # Repeat and reorder decisions from different extraction chunks.
+    # Native dense rows are the oracle.
     selected = np.array([len(counts) - 1, 0, len(counts) - 1])
     native, _ = extract_feature_columns(
         read_decisions(source.decision_parts).take(selected), CATALOG, 120
@@ -204,8 +203,6 @@ def test_prepare_cache_preserves_alignment_and_batches_ragged_rows(
     )
     expected_masks = np.arange(width, dtype=np.int64)[None, :] < batch_counts[:, None]
     assert np.array_equal(batch["action_masks"], expected_masks)
-    # candidate_pad_index is the whole packing contract: it must place every
-    # packed row on the padded grid the model's logits and targets live on.
     placed_candidates = np.zeros_like(expected_candidates).reshape(-1, CANDIDATE_WIDTH)
     placed_candidates[batch["candidate_pad_index"]] = batch["candidate_action_tokens"]
     placed_references = np.full_like(expected_references, -1).reshape(
@@ -223,8 +220,7 @@ def test_prepare_cache_preserves_alignment_and_batches_ragged_rows(
 
 
 def _expected_padded_policy_targets(cache, row_indices: np.ndarray) -> np.ndarray:
-    """The padded policy-target grid, built straight from candidate_offsets and the
-    flat cache arrays -- independent of PreparedCache.batch and the expansion."""
+    """Independent of PreparedCache.batch and the expansion."""
     offsets = cache_column(cache, "candidate_offsets")
     counts = (offsets[row_indices + 1] - offsets[row_indices]).astype(np.int64)
     padded = np.zeros(
@@ -253,7 +249,6 @@ def _assert_packed_batch_places_every_candidate(cache, row_indices: np.ndarray) 
     )
     expected = _expected_padded_policy_targets(cache, row_indices)
     assert expanded["policy_targets"].numpy().tobytes() == expected.tobytes()
-    # Packed rows stay packed; only the targets take the padded layout.
     assert expanded["candidate_action_tokens"].shape[0] == len(
         batch["candidate_pad_index"]
     )
@@ -324,12 +319,7 @@ def test_packed_batch_single_row_batch(tmp_path: Path) -> None:
 def test_policy_target_expansion_rejects_packed_columns_that_disagree(
     mismatched_field: str,
 ) -> None:
-    """A decision row with zero candidates can never reach the expansion: cache
-    validation (open_prepared_cache) rejects any row whose candidate_offsets diff is
-    <= 0 with "prepared cache candidate offsets are invalid", so PreparedCache.batch
-    never emits a row with no candidates and action_masks is never all-False for a
-    row. What remains reachable is a packed column disagreeing with the padded
-    positions, which this exercises directly on a hand-built batch.
+    """open_prepared_cache rejects zero-candidate rows; only this mismatch is reachable.
     """
     packed = {
         "candidate_action_tokens": torch.zeros(
@@ -444,14 +434,13 @@ def test_multi_source_cache_streams_bounded_chunks_and_discards_failed_output(
             failing_cache_root,
             catalog_path=CATALOG,
         )
-    # Neither a partial segment nor a window survives the failure.
     assert [item for item in failing_cache_root.rglob("*") if item.is_file()] == []
 
 
 def test_routed_sources_sharing_start_provenance_are_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two teachers over the same start states are the same games in both splits."""
+    """Same starts mean the same games in both splits."""
     train_request = source_request(group_count=2)
     holdout_request = source_request(group_count=2)
     holdout_request["matchups"][0]["teacher_a"] = teacher(depth=3)
@@ -487,7 +476,7 @@ def test_routed_sources_sharing_start_provenance_are_rejected(
     starts, codes = cache_column(leaked, "start_coordinate"), cache_column(leaked, "split")
     assert set(starts[codes == 0].tolist()) & set(starts[codes == 2].tolist())
 
-    # The leaked cache has this preparation's own key, so reuse must not return it.
+    # The leaked cache has this preparation's key; reuse must skip it.
     with pytest.raises(ValueError, match="more than one split"):
         prepare_training_cache(
             [train.root, holdout.root], split, tmp_path / "cache", catalog_path=CATALOG
@@ -520,8 +509,6 @@ def test_cache_reuse_and_rebuild_keep_key_and_semantics(tmp_path: Path) -> None:
 def test_sliding_window_extracts_only_its_new_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A window sharing sources with a prepared one reuses their segments untouched and
-    extracts only the sources it adds, with the rows a fresh preparation gives."""
     sources = []
     for offset in range(3):
         request = source_request()
@@ -662,9 +649,7 @@ def test_group_level_eligibility_drops_the_whole_group(
     source = open_supervised_source(published.root)
     reasons = source.episodes["terminal_reason"].to_pylist()
     winners = source.episodes["winner_seat"].to_pylist()
-    # Group 0's orientation-1 episode times out; its seat-swapped twin (orientation
-    # 0) is still ordinary-terminal, but group-level eligibility must drop the
-    # *entire* group 0, not just its non-terminal half.
+    # The timeout drops the whole group, terminal twin included.
     reasons[1] = 1
     winners[1] = None
     episodes = source.episodes.set_column(
@@ -910,7 +895,7 @@ def _identity_triples(cache) -> set[tuple[int, int, int]]:
 @pytest.mark.parametrize("seed", [0, 9, 10, 2**64 - 1])
 @pytest.mark.parametrize("quota", [None, 0, 2, 4])
 def test_sampling_preserves_canonical_rank_membership(seed: int, quota: int | None) -> None:
-    # Pooled duplicates exercise stable ties; boundary values exercise decimal addresses.
+    # Duplicates exercise stable ties; boundaries exercise decimal addresses.
     identities = [
         (coordinate, orientation, ordinal)
         for coordinate in (0, 9, 10, 2**64 - 1)
@@ -950,7 +935,7 @@ def test_sampling_preserves_canonical_rank_membership(seed: int, quota: int | No
         set(eligible) - anchors,
         key=lambda i: (rank("row", identities[i]), identities[i], i),
     )
-    # Strided, read-only columns must reach native code without scalar conversion.
+    # Strided read-only columns reach native code without scalar conversion.
     columns = [
         np.asarray([row[field] for row in identities for _ in range(2)], dtype=dtype)[::2]
         for field, dtype in enumerate((np.uint64, np.uint8, np.uint32))
@@ -998,9 +983,7 @@ def test_sampling_nests_groups_anchors_and_fill_by_construction(tmp_path: Path) 
             catalog_path=CATALOG,
         )
 
-    # 1) group_quota nesting: with no row_budget every row of a retained group is
-    # kept, and group ranking never depends on the quota, so a smaller quota's
-    # retained groups (and therefore rows) are an exact subset of a larger quota's.
+    # 1) A smaller quota's groups subset a larger's.
     small_quota, large_quota = 2, 5
     small_groups = cache_for("small-groups", small_quota, None)
     large_groups = cache_for("large-groups", large_quota, None)
@@ -1011,17 +994,13 @@ def test_sampling_nests_groups_anchors_and_fill_by_construction(tmp_path: Path) 
     assert small_starts <= large_starts
     assert _identity_triples(small_groups) <= _identity_triples(large_groups)
 
-    # 2) anchors are stable across group_quota: a game's anchor depends only on
-    # (seed, game identity), never on how many *other* groups are also retained.
-    # row_budget == 2 * group_quota forces zero fill, isolating the anchor rows.
+    # 2) Anchors depend only on (seed, game); no fill.
     small_anchors = cache_for("small-anchors", small_quota, 2 * small_quota)
     large_anchors = cache_for("large-anchors", large_quota, 2 * large_quota)
     assert len(_identity_triples(small_anchors)) == 2 * small_quota
     assert _identity_triples(small_anchors) <= _identity_triples(large_anchors)
 
-    # 3) fill nesting at a *fixed* group_quota: the fill candidate pool (non-anchor
-    # rows of the retained groups) never depends on row_budget, so a smaller
-    # budget's rows are a strict prefix of a larger budget's.
+    # 3) At fixed quota, a smaller budget's rows prefix a larger budget's.
     fixed_quota = 3
     anchor_count = 2 * fixed_quota
     unrestricted = cache_for("unrestricted", fixed_quota, None)
@@ -1075,7 +1054,7 @@ def test_sampling_guarantees_at_least_one_row_per_retained_game(tmp_path: Path) 
         source_request(group_count=8), tmp_path / "source", catalog_path=CATALOG
     )
     group_quota = 5
-    row_budget = 2 * group_quota  # exactly one anchor row per game, zero fill
+    row_budget = 2 * group_quota
     cache = prepare_training_cache(
         [source.root],
         TRAIN_ONLY,

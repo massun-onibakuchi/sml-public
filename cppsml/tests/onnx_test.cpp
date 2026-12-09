@@ -27,8 +27,7 @@ TEST(OnnxTest, ConvertsWdlAndRejectsInvalidRuntimeInputs) {
 }
 
 TEST(OnnxTest, PlansLeastCostBoundedCandidateChunks) {
-    // Splitting width 1 from the 100s saves 199 padded cells for one 36-cell call; the
-    // equal 1000s share a call within the limit; 2000 cannot join them.
+    // Splitting width 1 off saves 199 cells > 36-cell call; 2000 cannot join the 1000s.
     const std::vector<std::size_t> widths{2000, 1, 100, 1000, 100, 1000};
     const cppsml::internal::EvaluationChunkPolicy policy{36, 2048};
     const std::vector<std::vector<std::size_t>> expected{
@@ -39,7 +38,6 @@ TEST(OnnxTest, PlansLeastCostBoundedCandidateChunks) {
     };
     EXPECT_EQ(cppsml::internal::plan_evaluation_chunks(widths, policy), expected);
 
-    // Near-equal widths pad less than a call costs, so they stay in one call.
     const std::vector<std::size_t> close{30, 28, 29};
     const std::vector<std::vector<std::size_t>> merged{{1, 2, 0}};
     EXPECT_EQ(cppsml::internal::plan_evaluation_chunks(close, policy), merged);

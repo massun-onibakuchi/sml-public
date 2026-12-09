@@ -1,18 +1,20 @@
-"""Atomic publication of stage outputs: whole directories and replaceable files."""
+"""Atomic publication of stage outputs."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 
 @contextmanager
 def atomic_output(path: str | Path, label: str) -> Iterator[Path]:
-    """Yield a scratch directory renamed onto ``path`` only once the body succeeds."""
+    """Scratch directory renamed onto ``path`` only on success."""
     destination = Path(path).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"{label} destination already exists: {destination}")
@@ -29,16 +31,32 @@ def atomic_output(path: str | Path, label: str) -> Iterator[Path]:
         raise
 
 
-def replace_file(path: str | Path, data: bytes) -> None:
-    """Write ``data`` to a hidden sibling and rename it onto ``path``: a reader sees the
-    previous file or the new one, never a partial write."""
+@contextmanager
+def replacement_path(path: str | Path) -> Iterator[Path]:
+    """Stage a file on its destination filesystem; only a successful writer replaces it."""
     destination = Path(path)
-    temporary = destination.with_name(f".{destination.name}.tmp")
-    try:
-        temporary.write_bytes(data)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=f".{destination.name}.") as scratch:
+        temporary = Path(scratch) / destination.name
+        yield temporary
         os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
-__all__ = ["atomic_output", "replace_file"]
+def replace_file(path: str | Path, data: bytes) -> None:
+    with replacement_path(path) as temporary:
+        temporary.write_bytes(data)
+
+
+def replace_json(
+    path: str | Path,
+    value: Any,
+    *,
+    indent: int | None = 2,
+    sort_keys: bool = False,
+) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(value, indent=indent, sort_keys=sort_keys, allow_nan=False) + "\n"
+    replace_file(destination, text.encode("utf-8"))
+
+
+__all__ = ["atomic_output", "replace_file", "replace_json", "replacement_path"]

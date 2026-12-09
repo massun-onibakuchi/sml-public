@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print a derived catalog of active experiment reports."""
+"""List active experiment reports."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def _cell(value: Any) -> str:
     if value is None:
         return "—"
     if isinstance(value, list):
-        value = ", ".join(value)
+        value = ", ".join(value) or "none"
     return " ".join(str(value).split()).replace("|", "\\|")
 
 
@@ -25,7 +25,7 @@ def print_table(records: list[dict[str, Any]]) -> None:
         ("Report", "file"),
         ("Status", "status"),
         ("Outcome", "outcome"),
-        ("Relevance", "relevance"),
+        ("Distilled", "distilled_findings"),
         ("Question", "question"),
         ("Conclusion", "conclusion"),
         ("Scope", "scope"),

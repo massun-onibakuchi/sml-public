@@ -1,7 +1,5 @@
-"""Runpod monitor: arms on the Runpod CLI; probes `runpodctl pod list --all`.
-
-Stopped Pods can still bill for storage, so include them. Lifecycle: `resource_monitor`.
-"""
+"""Runpod CLI activity arms `runpodctl pod list --all`: stopped Pods may still incur storage
+charges."""
 
 from __future__ import annotations
 

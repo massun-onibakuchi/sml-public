@@ -1,10 +1,8 @@
-/* The board's color catalog: every color the 2D board, the 3D table and the catalog page
-   draw is one of these tokens. docs/specs/board-colors.md is the guideline; colors.html
-   renders it with measured contrast. Change a color here, never at a use site. */
+/* Every board, table and catalog color is one of these tokens (docs/specs/board-colors.md). Change colors here, never
+   at a use site. */
 :root {
   color-scheme: dark;
 
-  /* Room: the space around the table, darkest first. */
   --ink-0: #0d1016;
   --ink-1: #151a22;
   --ink-2: #1f2631;
@@ -12,45 +10,40 @@
   --line: #313b4a;
   --text: #e8ecf2;
   --text-muted: #9ba6b6;
-  /* Depth: dark edges on any fill, the backdrop behind dialogs, drop shadows. */
   --edge: rgb(0 0 0 / 0.4);
   --scrim: rgb(0 0 0 / 0.65);
   --shadow: rgb(0 0 0 / 0.55);
 
-  /* Brand: LAPIS ultramarine and pyrite. */
   --lapis-900: #10204f;
   --lapis-700: #2350c4;
   --lapis-500: #3a6ff0;
   --lapis-300: #8fb4ff;
   --pyrite: #d8b25c;
 
-  /* Signals: what the player may do, has chosen, must watch, or did wrong. */
   --accent: #6aa8ff;
   --ok: #45d08f;
   --caution: #f2b84b;
   --danger: #ff6b6b;
-  /* Signal grounds: a signal's tinted background under --text. */
+  /* Tinted backgrounds under --text. */
   --ok-ground: #1b4a34;
   --caution-ground: #5a4213;
   --danger-ground: #4a1f24;
   --info-ground: #1a3350;
   --done-ground: #44295a;
 
-  /* Table: velvet under a warm key light and a cool lapis fill. */
   --felt: #17202e;
   --felt-lit: #26344c;
   --felt-rim: #0a0d13;
   --light-key: #fff0d8;
   --light-fill: #9db8ff;
 
-  /* Paper: card faces, noble tiles and their ink; card backs are --lapis-900 and --pyrite. */
+  /* Card backs use --lapis-900 and --pyrite. */
   --parchment: #f1e8d5;
   --parchment-shade: #d9ccb0;
   --noble-face: #ead9b5;
   --paper-ink: #1c1a17;
 
-  /* Gems, in the game's color order. Each has its chip color, a highlight and a shade for
-     depth, the ink that reads on the chip, and a light tint for card faces. */
+  /* Gems in game color order: chip, highlight, shade, ink on chip, card tint. */
   --gem-white: #eef1f6;
   --gem-white-hi: #ffffff;
   --gem-white-lo: #aab4c3;

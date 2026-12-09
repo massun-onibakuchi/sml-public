@@ -1,7 +1,7 @@
 #include "cppsml/episode/state_sampler.hpp"
 #include "splendor/catalog.hpp"
 #include "splendor/detail/episode.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 
 #include <gtest/gtest.h>

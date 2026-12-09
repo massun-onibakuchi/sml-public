@@ -1,10 +1,8 @@
 """Warm native frozen-EAT PUCT replay for two-seat MAIN decisions with choices.
 
-Build once with build(directory), open each published actor once with actor(...), then
-search observations at any budget. Coordinates, not batch-local indices, address the
-random streams. Timing excludes input decoding, opening ONNX and reducing results.
-All per-row summaries are in engine candidate order. Gap is infinite when the runner-up
-has no visits. The study controls warmup, sampling, candidate support and inference.
+Coordinates, not batch-local indices, address the random streams. Timing excludes
+decoding, ONNX loading and reduction. Per-row summaries are in engine candidate order;
+gap is infinite when the runner-up has no visits.
 """
 from __future__ import annotations
 

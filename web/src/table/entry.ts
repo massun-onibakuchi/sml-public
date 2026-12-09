@@ -1,11 +1,7 @@
 import "./table.css";
+import type { PreferencesView } from "../worker/store.ts";
 import { board, type TableView } from "./model.ts";
 import { Effects } from "./sound.ts";
-
-interface TablePreferences {
-  table: "3d" | "2d";
-  effects: boolean;
-}
 
 const sheet = Object.assign(document.createElement("link"), { rel: "stylesheet", href: new URL("table3d.css", import.meta.url).href });
 document.head.append(sheet);
@@ -13,13 +9,9 @@ document.head.append(sheet);
 const effects = new Effects();
 let view: TableView | null = null;
 let mounting: Promise<void> | null = null;
-// Every switch is a new request; a 3D table that finishes loading under a later request (the
-// player switched back to 2D meanwhile) is discarded, not installed.
-let request = 0;
-let mountRequest = 0;
+let wants3d = false;
 
-// WebGL 2 without a major performance caveat: software rendering would slow the device the
-// search runs on, so it gets the 2D table.
+// Software rendering would slow the device the search runs on.
 function capable(): string | null {
   const probe = document.createElement("canvas");
   const context = probe.getContext("webgl2", { failIfMajorPerformanceCaveat: true });
@@ -28,39 +20,41 @@ function capable(): string | null {
   return null;
 }
 
-async function preferences(): Promise<TablePreferences> {
-  const stored = await board.api("/api/preferences");
-  const table = stored && typeof stored === "object" && "table" in stored && stored.table === "2d" ? "2d" : "3d";
-  const sound = stored && typeof stored === "object" && "effects" in stored ? stored.effects !== false : true;
-  return { table, effects: sound };
-}
-
 async function show3d(): Promise<void> {
-  request += 1;
+  wants3d = true;
   if (view) return;
-  mountRequest = request;
   if (mounting) return mounting;
   const reason = capable();
   if (reason) {
+    wants3d = false;
     board.toast(`Showing the 2D board: ${reason}.`, "info");
     return;
   }
   mounting = (async () => {
     try {
-      // Loaded on first use, not imported: three.js (most of the 3D table's bytes) then never
-      // downloads for players on the 2D board or devices that cannot draw 3D.
+      // Dynamic import: three.js never downloads for the 2D board.
       const { Table3d } = await import("./table.ts");
       const table = await Table3d.create(board.boardTable.host(), effects, "pieces.glb", () => {
         board.toast("The graphics context was lost; showing the 2D board.", "info");
         hide3d();
       });
-      if (mountRequest !== request) {
+      if (!wants3d) {
         table.dispose();
         return;
       }
-      view = table;
-      board.boardTable.install(table);
+      view = {
+        render: (model) => table.render(model),
+        dispose() {
+          view = null;
+          wants3d = false;
+          table.dispose();
+          syncSwitch();
+        },
+      };
+      board.boardTable.install(view);
     } catch (error) {
+      if (view) hide3d();
+      else wants3d = false;
       console.error(error);
       board.toast(`Showing the 2D board: the 3D table failed to start (${error instanceof Error ? error.message : error}).`, "info");
     } finally {
@@ -72,11 +66,8 @@ async function show3d(): Promise<void> {
 }
 
 function hide3d(): void {
-  request += 1;
-  if (!view) return;
-  board.boardTable.remove(view);
-  view = null;
-  syncSwitch();
+  wants3d = false;
+  if (view) board.boardTable.remove(view);
 }
 
 const CUBE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
@@ -104,9 +95,7 @@ function installSwitches(): void {
   sound.setAttribute("aria-label", "Sound and vibration");
   settings.before(dimension);
   dimension.addEventListener("click", () => {
-    // While the 3D table loads, the switch follows what the player last asked for.
-    const showing = mounting ? mountRequest === request : view !== null;
-    const next = showing ? "2d" : "3d";
+    const next = wants3d ? "2d" : "3d";
     void board.api("/api/preferences", { table: next }).catch((error: unknown) => console.error(error));
     if (next === "3d") void show3d();
     else hide3d();
@@ -122,7 +111,7 @@ function installSwitches(): void {
 
 async function main(): Promise<void> {
   installSwitches();
-  const chosen = await preferences();
+  const chosen = await board.api("/api/preferences") as PreferencesView;
   effects.enabled = chosen.effects;
   syncSwitch();
   if (chosen.table === "3d") await show3d();

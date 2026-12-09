@@ -1,9 +1,7 @@
-"""Restart browser logs natively, as the localhost board restarts its own.
+"""Restart browser logs natively, as the localhost board does.
 
 `uv run python web/tests/verify_match_log.py [--setup SETUP] LOG...`
-replays each `sml-match-log-v1` log with `splendor_play.Match.restore`, verifying native
-game facts and the result while regenerating presentation. Prints one JSON line per
-log; exits non-zero on the first that does not restart.
+Prints one JSON line per log; exits non-zero on the first that does not restart.
 """
 
 from __future__ import annotations
@@ -29,7 +27,7 @@ def main() -> None:
     parser.add_argument("--setup", default=str(DEFAULT_SETUP))
     parser.add_argument("logs", nargs="+")
     args = parser.parse_args()
-    setup = open_board_setup(args.setup)
+    setup = open_board_setup(args.setup, "browser")
     catalog = Catalog(STANDARD_CATALOG)
     runtime = str(runtime_library())
     for path in args.logs:

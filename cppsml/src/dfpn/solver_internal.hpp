@@ -11,8 +11,8 @@
 #include <unordered_set>
 #include <vector>
 
-// Depth-first proof-number search for a sure win (docs/specs/sure-win-proof.md): the
-// prover's decisions are OR nodes, every other decision and every observed draw AND nodes.
+// Df-pn sure-win search (docs/specs/sure-win-proof.md): prover decisions OR, others and draws
+// AND.
 namespace cppsml::internal {
 
 struct ProofKeyHash {
@@ -23,10 +23,7 @@ struct ProofKeyHash {
 
 enum class ProofStatus : std::uint8_t { Proven, Disproven, Unknown };
 
-// One proof query: the prover and its knowledge, the ply its horizon of completed turns
-// counts from, and the most generated nodes it may spend.
-// `bounds`, `estimates` and `terms` exist for ablations: without bounds the search is
-// plain DFPN over the same game, and every setting decides the same answers.
+// Ablation switches; every setting decides the same answers.
 struct ProofQuery {
     std::uint8_t prover{};
     ProverKnowledge knowledge{ProverKnowledge::OwnView};
@@ -36,21 +33,17 @@ struct ProofQuery {
     bool bounds{true};
     bool estimates{true};
     BoundTerms terms{};
-    // Solve the least horizon of every shorter ending window first (horizon deepening).
     bool deepening{true};
-    // Generate one choice per last-round class at a take-safe decision.
     bool classes{true};
 };
 
 struct ProofOutcome {
     ProofStatus status{ProofStatus::Unknown};
-    // A proven root decision of the prover: its proof choice.
     std::optional<TurnChoice> choice;
     std::uint64_t nodes{};
 };
 
-// The explicit proof prefix ends at each secured plan's exact observation. Its suffix
-// is an executable policy, not a table of every decision it could reach.
+// Proof prefix ends at each secured plan's observation; the suffix is an executable policy.
 struct ProofCertificate {
     std::uint8_t prover{};
     ProverKnowledge knowledge{};
@@ -64,8 +57,7 @@ struct ProofCertificate {
     std::vector<PlanCut> plans;
     bool has_closing_rule{};
 
-    // Detached roots need not follow the preceding invocation. Accept a plan step only
-    // on an observation actually reachable from its cut under that plan.
+    // Accepts a plan step only on an observation reachable from its cut under that plan.
     std::optional<TurnChoice> choice(const ProofNode& target, ProofGame& game) const;
 };
 
@@ -75,11 +67,10 @@ public:
     ProofSolver(std::uint32_t max_game_plies, const Catalog& catalog);
     ProofSolver(std::uint32_t, Catalog&&) = delete;
 
-    // Searches from `root`, a node of the query's knowledge. The table starts empty, so the
-    // outcome is a function of the root and the query.
+    // Table starts empty: the outcome depends only on root and query.
     ProofOutcome solve(const ProofNode& root, const ProofQuery& query);
 
-    // The strategy of the last proven solve. Does not expand secured plans.
+    // Last proven solve's strategy; secured plans unexpanded.
     ProofCertificate certificate();
 
 private:
@@ -93,14 +84,12 @@ private:
     struct Level {
         std::vector<Child> children;
         std::size_t count{};
-        // Whether every child was generated, or one decided the node.
         bool complete{};
         std::vector<TurnChoice> choices;
         std::vector<std::uint16_t> cards;
-        // The choice each child follows: children skip choices of a class already generated.
         std::vector<std::uint16_t> indices;
         std::vector<std::uint32_t> classes;
-        std::optional<TurnChoice> reply;  // last decisive sibling action, an ordering hint
+        std::optional<TurnChoice> reply;  // ordering hint
     };
 
     std::uint32_t remaining(const ProofNode& node) const;
@@ -119,30 +108,25 @@ private:
     std::optional<ProofGame> game_;
     std::optional<ProofBounds> bounds_;
     ProofQuery query_;
-    // The last solve's root, which its certificate starts from.
     ProofNode root_;
     std::uint64_t nodes_{};
     bool exhausted_{};
     ProofTable table_;
     std::vector<Level> levels_;
-    // A restricted prover's covered choices at a node its bounds call won.
     std::vector<TurnChoice> playable_;
-    // Tags of nodes whose secured-plan searches failed under the current stamp and
-    // horizon, direct-mapped and lossy; allocated by the first query that plans.
+    // Failed secured-plan tags; direct-mapped, lossy.
     std::vector<std::uint64_t> unplanned_;
 };
 
-// The certificate's verdict over complete worlds, independent of the solver's merging,
-// generation and bounds: every world compatible with `root` (the prover's knowledge),
-// every legal reply there, every card of the world's deck; the prover plays the
-// certificate's choice for its observation at each of its decisions.
+// Independent verdict over every world compatible with `root`, every legal reply and every deck
+// card.
 enum class CertificateVerdict : std::uint8_t { Valid, Invalid, Incomplete };
 struct CertificateCheck {
     CertificateVerdict verdict{};
     std::string failure;
     std::uint64_t worlds{};
     std::uint64_t nodes{};
-    // Exact only after a complete, valid world traversal.
+    // Exact only after a complete, valid traversal.
     std::optional<std::uint32_t> longest_win;
 };
 CertificateCheck check_certificate(
@@ -152,13 +136,37 @@ CertificateCheck check_certificate(
     const Catalog& catalog,
     std::uint64_t node_limit);
 
-// Plain AND/OR evaluation of the proof game: no table, bounds, estimates or lazy cuts.
-// Null when `node_limit` generated nodes do not suffice.
+// Plain AND/OR evaluation; null when `node_limit` nodes do not suffice.
 std::optional<bool> exhaustive_win(
     ProofGame& game,
     const ProofNode& root,
     std::uint32_t start_ply,
     std::uint32_t horizon_turns,
     std::uint64_t node_limit);
+
+enum class SureWinStatus : std::uint8_t {
+    WinProven,
+    NoForcedWin,
+    Unknown,
+};
+
+struct SureWinResult {
+    SureWinStatus status{SureWinStatus::Unknown};
+    std::optional<TurnChoice> choice;
+    std::uint64_t nodes{};
+};
+
+SureWinResult prove_sure_win(
+    const PlayerView& view,
+    const SureWinQuery& query,
+    std::uint32_t max_game_plies,
+    const Catalog& catalog);
+
+LosingChoiceResult prove_losing_choice(
+    const PlayerView& view,
+    const TurnChoice& choice,
+    const SureWinQuery& query,
+    std::uint32_t max_game_plies,
+    const Catalog& catalog);
 
 }  // namespace cppsml::internal

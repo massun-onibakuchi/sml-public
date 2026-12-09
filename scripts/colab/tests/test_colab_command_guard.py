@@ -1,5 +1,3 @@
-"""Tests for the repository hook that blocks unsafe raw Colab commands."""
-
 from __future__ import annotations
 
 import importlib.util

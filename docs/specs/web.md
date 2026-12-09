@@ -36,13 +36,15 @@ controls stay in Advanced settings.
 
 ## Model and search
 
-Each agent seat drives the same cooperative native search. The driver yields pending
-decisions and receives logits over their legal choices and seat-indexed utilities. Stop
-drains pending leaves until the root is ready; an evaluation failure discards the tree.
-For a per-turn AI move, the match need not wait for that drain. At the native clock's
-deadline, play the latest completed selection for this decision. If even the first
-selection is unavailable, play the first legal choice without a search report. An
-already submitted evaluation can finish, but it cannot change the move.
+Each agent seat drives the same cooperative native search as localhost
+([agent search](versus.md#agent-search)), under its family's operator. The driver yields
+pending rows, its belief's hypotheses of other seats' choices first and then search leaves,
+and receives logits over their legal choices and seat-indexed utilities.
+Stop drains pending leaves until the root is ready only if a result is still needed.
+A superseded job requests no more evaluations; an evaluation failure discards the tree.
+At the per-turn deadline, play the latest selection published for this decision before
+the deadline. If none is available, play the first legal choice without a search report.
+An already submitted evaluation can finish, but it cannot change the move.
 
 - **EAT:** pack the pending leaves for one asynchronous ONNX Runtime Web call and decode
   its scores under the graph's [policy law](model-training.md#policy-law), using the same
@@ -51,7 +53,7 @@ already submitted evaluation can finish, but it cannot change the move.
   rounds inside WebAssembly. No rows, logits or utilities cross into JavaScript. Return
   periodically to service worker commands without ending the search.
 
-Stage every actor in the [shared setup](versus.md#actors). Before loading a selected
+Stage the actors of both [browser targets](versus.md#actors). Before loading a selected
 actor, verify the byte count and SHA-256 of its graph or of **both** weights files.
 Seats playing one actor on the same backend share the loaded model, never the tree.
 Logs name the original published payload, not its runtime, label or staged paths.
@@ -88,7 +90,8 @@ Keep the board outside the inference worker and retain cooperative command handl
 do not consume every reported core or replicate the search tree to obtain parallelism.
 
 Automatic EAT backend selection uses the CPU: WebGPU speed varies by device. The backend
-preference applies to the next match; its conditions record leaf batches by model family.
+preference applies to the next match and chooses the default AI seat (the browser WebGPU
+target's when WebGPU is preferred); its conditions record leaf batches by model family.
 EAT backends share the actor identity: evaluations agree within float32 tolerance and searches differ only by
 leaf batch. Custom Game defaults to pondering and analysis off. Quick Game is
 [assisted](versus.md#views).

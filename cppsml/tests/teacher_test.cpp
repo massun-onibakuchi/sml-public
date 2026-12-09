@@ -27,8 +27,7 @@ void expect_distribution(const std::vector<float>& target, const std::size_t siz
     }));
 }
 
-// A turn start whose actor can buy a scoring card or take tokens, the opponent one point
-// behind that card's prestige.
+// Actor can buy a scoring card or take tokens; opponent one point behind its prestige.
 splendor::State mixed_prestige_truncation_state(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies) {
@@ -59,12 +58,12 @@ splendor::State mixed_prestige_truncation_state(
             const std::vector<TurnChoice> choices = main_choices(state, max_game_plies, catalog);
             const bool has_scoring_buy = std::any_of(
                 choices.begin(), choices.end(), [&](const TurnChoice& choice) {
-                    return choice.primary.family == PrimaryFamily::BuyVisible
-                        && choice.primary.target_card_id == card_id;
+                    return choice.family() == PrimaryFamily::BuyVisible
+                        && choice.target_card_id() == card_id;
                 });
             const bool has_take = std::any_of(
                 choices.begin(), choices.end(), [](const TurnChoice& choice) {
-                    return choice.primary.family == PrimaryFamily::Take;
+                    return choice.family() == PrimaryFamily::Take;
                 });
             if (has_scoring_buy && has_take) return state;
         }
@@ -72,7 +71,6 @@ splendor::State mixed_prestige_truncation_state(
     throw std::logic_error("failed to construct max-ply teacher fixture");
 }
 
-// The terminal step of a turn that ends the game whatever its draw and cleanup.
 splendor::TurnStep ending_turn(
     const splendor::Decision& decision,
     const splendor::TurnChoice& choice,
@@ -116,7 +114,6 @@ TEST(TeacherTest, ProducesValidPolicyTargets) {
     invalid.max_depth_plies = 1;
     ASSERT_TRUE(!validate_rule_policy(invalid)) << "invalid teacher depth";
 
-    // Ten held tokens: a visible reservation's gold overflows into a CLEANUP of returns.
     State overflowing = main.state;
     for (std::size_t color = 0; color < kGemColorCount; ++color) {
         overflowing.players[overflowing.current_player].tokens[color] = 2;
@@ -125,7 +122,7 @@ TEST(TeacherTest, ProducesValidPolicyTargets) {
     const Decision root{overflowing, DecisionPhase::Main};
     const std::vector<TurnChoice> mains = main_choices(overflowing, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_NE(reserve, mains.end());
     const MainOutcome outcome = apply_main(root, *reserve, max_game_plies, catalog);
@@ -161,8 +158,7 @@ TEST(TeacherTest, ProducesValidPolicyTargets) {
     ASSERT_TRUE(saw_leading_prestige && saw_trailing_prestige)
         << "fixture spans outcomes that old max-ply adjudication distinguished";
 
-    // Every successor here is a winnerless max-ply terminal, so search refinement has
-    // no value to add and every refinement width MUST agree.
+    // Winnerless max-ply successors: every refinement width MUST agree.
     TeacherConfig wide_teacher;
     wide_teacher.root_top_k = static_cast<std::uint32_t>(truncation_choices.size());
     TeacherConfig narrow_teacher;

@@ -96,17 +96,10 @@ class _IntervalPublisher(L.Callback):
             or step % self.interval != 0
         ):
             return
+        pl_module.record_progress(batch_idx)
         if trainer.is_last_batch and self.defer_epoch_checkpoint:
-            pl_module.progress_epoch = int(trainer.current_epoch) + 1
-            pl_module.progress_next_batch = 0
             self.pending_epoch_step = step
             return
-        if trainer.is_last_batch:
-            pl_module.progress_epoch = int(trainer.current_epoch) + 1
-            pl_module.progress_next_batch = 0
-        else:
-            pl_module.progress_epoch = int(trainer.current_epoch)
-            pl_module.progress_next_batch = batch_idx + 1
         self._publish(trainer, pl_module, step)
 
     def on_validation_end(
@@ -121,16 +114,13 @@ class _IntervalPublisher(L.Callback):
 
 
 class _SelectionPublisher(L.Callback):
-    """Carry the strictly best validation state inside each resume checkpoint."""
+    """Carries the strictly best validation state in each resume checkpoint."""
 
     def __init__(self) -> None:
         self.best_loss: float | None = None
         self.best_checkpoint: bytes | None = None
         self.best_progress: Mapping[str, Any] | None = None
-        # Every selection metric this run observed, in order. Kept so that a run
-        # which selects nothing can say why -- "no finite selectable validation
-        # state" is otherwise indistinguishable between "validation never ran"
-        # and "every validation loss diverged", and the two have opposite fixes.
+        # Distinguishes "validation never ran" from "every loss diverged".
         self.observed_losses: list[float] = []
 
     @property
@@ -222,10 +212,6 @@ def _source_mapping_text(resolved_run: Mapping[str, Any]) -> str:
     )
     return "\n".join(rows)
 
-
-# There is deliberately no torch.compile path: compiling this model under bf16 autocast
-# on an A100 produced non-finite selection metrics in six of six attempts, while the
-# uncompiled run completed selection (2026-08-28 group-scaling experiment receipts).
 
 def _train(
     resolved: Mapping[str, Any],
@@ -445,8 +431,7 @@ def train_fresh(
     checkpoint_selection: Literal["validation_loss", "external"] = "validation_loss",
     catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
-    """Fit fresh parameters; an NNUE model's parameter sharing reads the catalog at
-    `catalog_path`."""
+    """NNUE parameter sharing reads the catalog."""
     if resolved_run["initialization"]["kind"] != "fresh":
         raise ValueError("train_fresh requires fresh initialization")
     return _train(
@@ -479,8 +464,7 @@ def train_warm_start(
     checkpoint_selection: Literal["validation_loss", "external"] = "validation_loss",
     catalog_path: str | Path = STANDARD_CATALOG,
 ) -> LearnerCheckpoint:
-    """Fit from a parent's parameters: a learner checkpoint's trained AdamW state carries
-    over, a weights file (a PPO actor) starts fresh moments."""
+    """A weights-file parent starts fresh AdamW moments."""
     parent = (
         open_model_checkpoint(checkpoint)
         if isinstance(checkpoint, (str, Path))

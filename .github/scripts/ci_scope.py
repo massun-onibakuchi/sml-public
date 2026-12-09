@@ -1,4 +1,4 @@
-"""Conservative CI routing; commit messages never affect coverage."""
+"""Commit messages never affect CI coverage."""
 import json
 import os
 from pathlib import Path
@@ -21,7 +21,6 @@ def scope(paths):
         elif path.endswith(".py") and not path.startswith(".github/") and path != "setup.py":
             python = True
         else:
-            # Dependencies, bindings, build/workflow config, data, and unknown files.
             native = python = lint = True
     return {"native": native, "python": python, "lint": lint}
 
@@ -37,7 +36,7 @@ def changed_paths(event, event_name):
         revisions = [event["before"], event["after"]]
     else:
         return None
-    # Include both sides of renames, deletions, and every file (no API pagination cap).
+    # Local diff includes deletions and both rename paths without API pagination limits.
     data = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", *revisions])
     return data.decode("utf-8").rstrip("\0").split("\0") if data else []
 

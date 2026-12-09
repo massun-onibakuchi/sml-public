@@ -1,18 +1,15 @@
 #include "solver_internal.hpp"
+#include "cppsml/common/public_state.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
-// Independent evidence for the solver: a certificate checked over complete worlds with the
-// engine's authoritative choices and decks, and an exhaustive AND/OR evaluation.
+// Independent evidence: certificate check over complete worlds with engine choices and decks,
+// and exhaustive AND/OR evaluation.
 namespace cppsml::internal {
 namespace {
-
-ProofNodeKind decision_kind(const Decision& decision) {
-    return decision.phase == DecisionPhase::Main ? ProofNodeKind::Main : ProofNodeKind::Cleanup;
-}
 
 class WorldChecker {
 public:
@@ -27,13 +24,12 @@ public:
           catalog_(catalog),
           node_limit_(node_limit) {}
 
-    // Whether the certificate wins every play from the complete world `world`.
     bool check(const Decision& world) {
         if (++check_.nodes > node_limit_) {
             incomplete_ = true;
             return true;
         }
-        ProofNode node{decision_kind(world), world, std::nullopt, 0, std::nullopt};
+        ProofNode node = decision_node(world);
         const ProofKey key = proof_key(node);
         if (passed_.contains(key)) return true;
         if (world.state.game_ply - certificate_.start_ply >= certificate_.horizon_turns) {
@@ -60,7 +56,7 @@ public:
         return true;
     }
 
-    // Only an exhaustive, valid traversal measures the exact worst duration.
+    // Exact worst duration only from an exhaustive, valid traversal.
     CertificateCheck result() {
         if (check_.failure.empty()) {
             check_.verdict = incomplete_ ? CertificateVerdict::Incomplete : CertificateVerdict::Valid;
@@ -95,7 +91,7 @@ private:
         return won(*step.terminal, step.decision.state);
     }
 
-    // Every card of the world's own deck: a complete world's unknown set is its deck.
+    // A complete world's unknown set is its deck.
     bool play(const Decision& world, const TurnChoice& choice) {
         if (world.phase == DecisionPhase::Cleanup) {
             return settle(apply_cleanup(world, choice, max_game_plies_, catalog_));
@@ -121,14 +117,14 @@ private:
     std::unordered_set<ProofKey, ProofKeyHash> passed_;
 };
 
-// Calls `visit` with every complete world of `state`: each injective, tier-matched
-// assignment of the unknown cards to the reserves whose identity `state` lacks.
+// Each injective, tier-matched assignment of unknown cards to reserves whose identity `state`
+// lacks.
 template <typename Visit>
 bool each_world(State& state, const Catalog& catalog, const std::size_t seat, const std::size_t slot,
                 Visit&& visit) {
     if (seat == kPlayerCount) return visit(state);
     if (slot == kReserveSlotsPerPlayer) return each_world(state, catalog, seat + 1, 0, visit);
-    std::optional<Reserve>& reserve = state.players[seat].reserves[slot];
+    auto& reserve = state.players[seat].reserves[slot];
     if (!reserve || reserve->card_id) return each_world(state, catalog, seat, slot + 1, visit);
     const auto unknown = state.unknown_card_ids;
     for (const std::uint16_t card : unknown) {
@@ -207,6 +203,85 @@ std::optional<bool> exhaustive_win(
     const bool wins = search.wins(root);
     if (search.exhausted) return std::nullopt;
     return wins;
+}
+
+SureWinResult prove_sure_win(
+    const PlayerView& view,
+    const SureWinQuery& query,
+    const std::uint32_t max_game_plies,
+    const Catalog& catalog) {
+    if (const ValidationResult result = validate_sure_win_query(query); !result) {
+        throw std::invalid_argument("invalid sure-win query: " + result.message);
+    }
+    const Decision& decision = view.decision();
+    require_player_count(decision.state);
+    Decision world = decision;
+    for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
+        fill_concealed(world.state, seat, catalog);
+    }
+    if (const ValidationResult result = validate_decision(world, max_game_plies, catalog); !result) {
+        throw std::invalid_argument("invalid sure-win decision: " + result.message);
+    }
+    ProofSolver solver(max_game_plies, catalog);
+    const auto outcome = solver.solve(decision_node(decision), {
+        .prover = view.observer(),
+        .start_ply = decision.state.game_ply,
+        .horizon_turns = query.horizon_turns,
+        .node_budget = query.node_budget,
+    });
+    SureWinResult result;
+    result.nodes = outcome.nodes;
+    switch (outcome.status) {
+        case ProofStatus::Proven:
+            result.status = SureWinStatus::WinProven;
+            result.choice = outcome.choice;
+            break;
+        case ProofStatus::Disproven:
+            result.status = SureWinStatus::NoForcedWin;
+            break;
+        case ProofStatus::Unknown:
+            result.status = SureWinStatus::Unknown;
+            break;
+    }
+    return result;
+}
+
+LosingChoiceResult prove_losing_choice(
+    const PlayerView& view,
+    const TurnChoice& choice,
+    const SureWinQuery& query,
+    const std::uint32_t max_game_plies,
+    const Catalog& catalog) {
+    if (const ValidationResult result = validate_sure_win_query(query); !result) {
+        throw std::invalid_argument("invalid sure-win query: " + result.message);
+    }
+    if (!view.acting()) throw std::invalid_argument("a proof choice needs the acting seat's view");
+    const Decision& decision = view.decision();
+    ProofSolver solver(max_game_plies, catalog);
+    const auto total_budget = std::uint64_t{query.node_budget} * (kPlayerCount - 1);
+    Decision shared = decision;
+    conceal_all(shared.state);
+    const ProofNode root = decision_node(std::move(shared));
+    ProofNode after;
+    LosingChoiceResult result;
+    for (std::uint8_t seat = 0; seat < kPlayerCount && result.nodes < total_budget; ++seat) {
+        if (seat == decision.state.current_player) continue;
+        const ProofGame game(seat, ProverKnowledge::Public, max_game_plies, catalog);
+        game.after_choice(root, choice, after);
+        const auto outcome = solver.solve(after, {
+            .prover = seat,
+            .knowledge = ProverKnowledge::Public,
+            .start_ply = decision.state.game_ply,
+            .horizon_turns = query.horizon_turns,
+            .node_budget = std::min<std::uint64_t>(query.node_budget, total_budget - result.nodes),
+        });
+        result.nodes += outcome.nodes;
+        if (outcome.status == ProofStatus::Proven) {
+            result.losing = true;
+            break;
+        }
+    }
+    return result;
 }
 
 }  // namespace cppsml::internal

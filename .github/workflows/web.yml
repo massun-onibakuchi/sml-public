@@ -1,6 +1,3 @@
-# Browser build: the WebAssembly engine and site checks run when inputs change.
-# Browser E2E is expensive and runs only through an explicit workflow_dispatch opt-in.
-# Independent of the native and Python checks.
 name: web
 
 on:

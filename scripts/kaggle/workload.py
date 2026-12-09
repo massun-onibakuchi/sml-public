@@ -1,15 +1,5 @@
-"""Kaggle saved-run entrypoint: build the bundled source trees, then run the bundled entry.
-
-The attached dataset's `source.bundle` holds `trees/<name>/` source trees, `inputs/<name>/`
-input artifacts, `entry.py` and `run.json` (see `prepare.py`). The entry runs in the first
-tree with `SML_TREES` (JSON name -> tree), `SML_INPUTS` (JSON name -> bundled or attached
-input path) and `SML_OUTPUT` (a directory under /kaggle/working, saved with the run) set.
-For a Python entry, one environment is synced from the first tree's lock, every tree's
-extension is built in place, and a runtime probe verifies the provider. The first tree is
-on `PYTHONPATH`; an entry comparing revisions runs each tree's work in a child process
-with that tree as its working directory and `PYTHONPATH`. A native entry runs with the
-host Python and owns its toolchain and builds.
-"""
+"""Run the bundled entry in the first tree. SML_TREES and SML_INPUTS map names to host paths;
+SML_OUTPUT is saved with the run. Native entries own their toolchains."""
 
 from __future__ import annotations
 
@@ -22,12 +12,9 @@ import sys
 import tarfile
 
 
-# The seed-law tag every tree's game wheel is built with (pyproject.toml,
-# tool.uv.extra-build-variables); ignored by revisions that build the game from cppsml/.
+# Game-wheel seed tag for pyproject.toml's tool.uv.extra-build-variables; cppsml/ builds ignore it.
 SEED_NAMESPACE = "sml-native-seed-derivation-v1"
 
-# Runs inside the synced environment with a tree on PYTHONPATH; any failure stops the
-# run before the entry starts. The record is saved for downloaded verification.
 PROBE = r'''
 import json
 from pathlib import Path
@@ -77,7 +64,6 @@ def extract_bundle(bundle: Path, destination: Path) -> None:
         for member in members:
             if not (member.isfile() or member.isdir()):
                 raise ValueError(f"source bundle member is not a regular file: {member.name}")
-        # The data filter confines absolute names and rejects escaping paths.
         archive.extractall(destination, members=members, filter="data")
 
 
@@ -90,7 +76,7 @@ def isolated_environment(environ: dict[str, str], work_root: Path) -> dict[str, 
         and name not in {"VIRTUAL_ENV", "CONDA_PREFIX"}
     }
     environment["PYTHONNOUSERSITE"] = "1"
-    # Python, build and install state stays outside /kaggle/working so it is not saved.
+    # Keep Python, build and install state outside saved /kaggle/working.
     environment["UV_CACHE_DIR"] = str(work_root / "cache")
     environment["UV_PYTHON_INSTALL_DIR"] = str(work_root / "python")
     environment["UV_PROJECT_ENVIRONMENT"] = str(work_root / "venv")
@@ -116,18 +102,15 @@ def _build_python(
         "--group", "native", "--extra", "export",
     ]
     if device != "cpu":
-        # PyTorch CUDA 12 wheels (the default PyPI build targets a newer driver) and the
-        # strict-FP32 TensorRT stack of the native inference backend.
+        # Default PyPI PyTorch targets a newer driver; native inference needs strict-FP32 TensorRT.
         sync += ["--extra", "cuda12", "--extra", "tensorrt"]
     else:
         sync += ["--extra", "onnxruntime"]
     subprocess.run(sync, cwd=first, env=environment, check=True)
     python = str(work_root / "venv/bin/python")
     for tree in trees.values():
-        # Each revision gets its own game wheel beside the in-place AI extension.
-        # PYTHONPATH=<tree> then selects that revision's rules as well as its AI code.
-        # The game distribution is the `extern/splendor-game` submodule, or `cppsml/` in
-        # revisions from before it became its own repository.
+        # Colocate each game wheel with its AI extension so PYTHONPATH selects matching rules and
+        # AI.
         game = next(
             (tree / path for path in ("extern/splendor-game", "cppsml")
              if (tree / path / "pyproject.toml").is_file()),
@@ -153,6 +136,33 @@ def _build_python(
     return python
 
 
+def _describe_input_root(input_root: Path, *, limit: int = 32) -> str:
+    if not input_root.exists():
+        return f"{input_root} does not exist"
+    entries: list[str] = []
+    for path in sorted(input_root.rglob("*")):
+        relative = path.relative_to(input_root)
+        if len(relative.parts) <= 4:
+            entries.append(relative.as_posix())
+            if len(entries) >= limit:
+                entries.append("...")
+                break
+    return ", ".join(entries) if entries else "(empty)"
+
+
+def _resolve_dataset_path(input_root: Path, relative: str) -> Path:
+    primary = input_root / relative
+    if primary.exists():
+        return primary
+    parts = Path(relative).parts
+    if len(parts) >= 3 and parts[0] == "datasets":
+        # Kaggle mounts datasets either under datasets/<owner>/<slug> or directly under <slug>.
+        fallback = input_root.joinpath(parts[2], *parts[3:])
+        if fallback.exists():
+            return fallback
+    return primary
+
+
 def main(source_dataset: str) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-root", type=Path, default=Path("/kaggle/input"))
@@ -162,9 +172,12 @@ def main(source_dataset: str) -> None:
     input_root = args.input_root.resolve()
     work_root = args.work_root.resolve()
     output_root = args.output_root.resolve()
-    source_bundle = input_root / "datasets" / source_dataset / "source.bundle"
+    source_bundle = _resolve_dataset_path(input_root, f"datasets/{source_dataset}/source.bundle")
     if not source_bundle.is_file():
-        raise FileNotFoundError(f"staged source bundle not mounted at {source_bundle}")
+        raise FileNotFoundError(
+            f"staged source bundle not mounted at {source_bundle} "
+            f"(under {input_root}: {_describe_input_root(input_root)})"
+        )
     work_root.mkdir(parents=True, exist_ok=False)
     bundle = work_root / "bundle"
     extract_bundle(source_bundle, bundle)
@@ -173,9 +186,12 @@ def main(source_dataset: str) -> None:
     first = next(iter(trees.values()))
     inputs = {name: str(bundle / path) for name, path in run["inputs"].items()}
     for name, relative in run["attached_inputs"].items():
-        path = input_root / relative
+        path = _resolve_dataset_path(input_root, relative)
         if not (path.is_file() or path.is_dir()):
-            raise FileNotFoundError(f"attached input {name!r} not found at {path}")
+            raise FileNotFoundError(
+                f"attached input {name!r} not found at {path} "
+                f"(under {input_root}: {_describe_input_root(input_root)})"
+            )
         inputs[name] = str(path)
 
     output_root.mkdir(parents=True, exist_ok=False)

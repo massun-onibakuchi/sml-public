@@ -4,31 +4,48 @@
 #include "cppsml/common/contracts.hpp"
 #include "splendor/detail/turn.hpp"
 #include "cppsml/common/game.hpp"
+#include "cppsml/common/softmax.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
-// Expanding an information entry: the entry's view and choices, its exact outcomes and
-// resolution, its evaluation from the memo, and installing a supplied evaluation.
 namespace cppsml::internal {
+namespace {
+
+// Checked once, before the tree or memo owns it. Single-allocation control block + floats.
+SharedLogits checked_policy(const std::vector<float>& logits, const std::size_t choices) {
+    if (logits.size() != choices) {
+        throw std::invalid_argument("evaluator returned an invalid search result");
+    }
+    if (std::any_of(logits.begin(), logits.end(), [](float x) { return !std::isfinite(x); })) {
+        throw std::invalid_argument("policy logits must be finite");
+    }
+    auto buffer = std::make_shared_for_overwrite<float[]>(choices);
+    std::memcpy(buffer.get(), logits.data(), choices * sizeof(float));
+    return SharedLogits{std::move(buffer), static_cast<std::uint32_t>(choices)};
+}
+
+void check_utility(const SeatUtilities& utility, const std::uint8_t seats) {
+    for (std::size_t seat = 0; seat < utility.size(); ++seat) {
+        const float value = utility[seat];
+        if (seat < seats ? !(value >= -1.0F && value <= 1.0F) : value != 0.0F) {
+            throw std::invalid_argument("evaluator returned an invalid search result");
+        }
+    }
+}
+
+}  // namespace
 
 const Utility& leaf_utility(const InfoEntry& entry) {
     return entry.resolved ? entry.resolved->utility : entry.evaluator_utility;
 }
 
-// Expands the `layer` entry of `node` for the type its actor holds in the simulation's
-// world: by its resolution, from the memo, or by leaving its view pending in the
-// simulation's leaf. Every evaluation is asked for utilities alone, so a deferring
-// evaluator scores an entry's choices only once a descent selects among them (`primed`).
-// The invocation's `root` is installed at once and readied (`ready_root`), even when
-// resolved: its result reports its evaluator priors and value. An entry the memo
-// completes below the root is held in the leaf like one awaiting evaluation, its outcome
-// known, and installed when the round settles: within a round a memo hit is then
-// indistinguishable from an evaluation, so no simulation's path depends on what earlier
-// invocations happened to evaluate. Returns whether the entry is installed (the root:
-// ready). Every view reaching here belongs to the validated root, a transition's
-// successor of a legal choice, or a world drawn from one: valid by construction.
+// By resolution, from the memo, or left pending; evaluations ask for utilities only. The root
+// is installed and readied at once, even resolved. Below-root memo hits are held until the
+// round settles, so no path depends on earlier invocations. Returns whether installed (root:
+// ready).
 bool SearchWorkerImpl::expand(
     PublicNode& node, Simulation& simulation, const Layer layer, const bool root) {
     const std::uint8_t actor = node.actor();
@@ -40,52 +57,81 @@ bool SearchWorkerImpl::expand(
     const bool may_end = state.game_ply + 1 >= max_game_plies_
         || (closes_round(state) && (state.endgame_triggered
             || state.players[actor].prestige + max_turn_prestige_ >= kTargetPrestige));
-    if (root || !state_only_value_ || may_end || (proof && proof->entry_node_budget != 0)) {
+    if (root || may_end || (proof && proof->entry_node_budget != 0)) {
         materialize_choices(*entry);
         if (may_end) mark_resolved(*entry);
     }
     if (root) {
-        node.entries_of(type).at(layer) = std::move(entry);
+        node.entry_at(type, layer).set_expanded(std::move(entry));
         return ready_root(simulation);
     }
     prove_entry(*entry);
     if (entry->resolved) {
         simulation.outcome = entry->resolved->utility;
-        node.entries_of(type).at(layer) = std::move(entry);
+        node.entry_at(type, layer).set_expanded(std::move(entry));
         return true;
     }
-    const ViewKey key(view);
-    if (complete_from_memo(*entry, key)) {
-        simulation.outcome = leaf_utility(*entry);
-        simulation.leaf = PendingLeaf{
-            std::move(entry), &node, type, layer, std::nullopt, key, EvaluationNeed::Utility};
-        return false;
+    // World utility, memoized under the world; priors still read the actor view.
+    const bool world = world_valued(simulation, actor);
+    Decision revealed;
+    if (world) {
+        const auto* puct = std::get_if<PuctSearchConfig>(&config());
+        const bool clear_other_concealed = puct && puct->world_leaves == WorldLeaves::OwnKnown;
+        world_view(node.decision, simulation.world, revealed, clear_other_concealed);
     }
-    simulation.leaf = PendingLeaf{
-        std::move(entry), &node, type, layer,
-        observe(view, actor), key,
-        EvaluationNeed::Utility};
+    const ViewKey key(world ? revealed : view);
+    const bool hit = complete_from_memo(*entry, key);
+    if (hit) simulation.outcome = leaf_utility(*entry);
+    InfoEntry* const target_entry = entry.get();
+    auto& leaf = simulation.leaf.emplace(PendingLeaf{
+        std::move(entry), target_entry, &node, type, layer, std::nullopt, key,
+        EvaluationNeed::Utility, world});
+    if (!hit) leaf.view = world ? reveal(std::move(revealed)) : observe(view, actor);
+    if (world) {
+        leaf.entry->logits.reset();
+        if (prefetch_world_policy_ && !memo_.find(ViewKey(view))) {
+            leaf.actor_row = std::make_unique<PlayerView>(observe(view, actor));
+        }
+    }
+    if (!state_only_value_ && (!hit || leaf.actor_row) && leaf.entry->choices.empty()) {
+        detail::legal_choices(view, catalog_, leaf.entry->choices);
+    }
     return false;
 }
 
-// Whether the root seat's installed root entry holds an evaluation and its priors, which
-// this invocation's result reports. A fresh root holds neither; a reused one may have been
-// resolved below an earlier root, so never evaluated, or evaluated as a leaf whose priors
-// were deferred. Completes what it lacks from the memo, or leaves the first thing it still
-// lacks pending in the root simulation's leaf, keeping inherited statistics either way.
+// Root simulation: actor lacks a root-seat card (`Own`), or the root leaf lacks the world's
+// other cards (`All`). Model simulations keep actor views.
+bool SearchWorkerImpl::world_valued(const Simulation& simulation, const std::uint8_t actor) const {
+    const auto* puct = std::get_if<PuctSearchConfig>(&config());
+    if (!puct || puct->world_leaves == WorldLeaves::None || simulation.model) return false;
+    if (actor != root_seat_) return holds_fixed(simulation.world);
+    return puct->world_leaves == WorldLeaves::All
+        && std::any_of(simulation.world.begin(), simulation.world.end(),
+                       [actor](const HiddenCard& hidden) { return hidden.seat != actor; });
+}
+
+// Completes the root's reported evaluation and priors from the memo, or leaves the first gap
+// pending.
 bool SearchWorkerImpl::ready_root(Simulation& simulation) {
     const SeatType type = seat_type(secrets_, root_seat_);
-    InfoEntry& entry = *std::get<Expanded>(tree_->entries_of(type).root);
+    InfoEntry& entry = *tree_->entry_at(type, Layer::Root).expanded();
     if (entry.evaluated && entry.has_priors()) return true;
     const ViewKey key(*entry.view);
-    if (!entry.evaluated && complete_from_memo(entry, key) && entry.has_priors()) return true;
+    if (!entry.evaluated) {
+        complete_from_memo(entry, key);
+    } else if (const auto* actor = memo_.find(key)) {
+        entry.logits = actor->logits;
+    }
+    if (entry.logits) {
+        complete_priors(entry);
+        return true;
+    }
     simulation.leaf = PendingLeaf{
-        nullptr, tree_.get(), type, Layer::Root, observe(*entry.view, root_seat_), key,
+        nullptr, &entry, tree_.get(), type, Layer::Root, observe(*entry.view, root_seat_), key,
         entry.evaluated ? EvaluationNeed::Policy : EvaluationNeed::Utility};
     return false;
 }
 
-// Pooled entries may come from another node or information layer.
 std::unique_ptr<InfoEntry> SearchWorkerImpl::new_entry(const PublicNode& node, const SeatType& type) {
     auto entry = entry_pool().take(node.decision.phase);
     entry->view = &node.decision;
@@ -108,17 +154,17 @@ std::unique_ptr<InfoEntry> SearchWorkerImpl::new_entry(const PublicNode& node, c
     return entry;
 }
 
-// Inflate an unresolved frontier only on first selection or promotion to the root.
-// Its exact checks did not resolve it and its edges have never been visited.
+// Inflate a frontier only on first selection or promotion to the root.
 InfoEntry* SearchWorkerImpl::promote(EntrySlot& slot, PublicNode& node, const SeatType& type) {
     auto entry = new_entry(node, type);
     materialize_choices(*entry);
-    const auto& value = std::get<Frontier>(slot);
-    std::copy(value.begin(), value.end(), entry->evaluator_utility.begin());
-    entry->evaluator_value = value[node.actor()];
-    entry->evaluated = true;
+    complete_value(*entry, slot.frontier());
+    if (slot.is_policy_frontier()) {
+        entry->logits = slot.take_logits();
+        complete_priors(*entry);
+    }
     InfoEntry* result = entry.get();
-    slot = std::move(entry);
+    slot.set_expanded(std::move(entry));
     return result;
 }
 
@@ -127,18 +173,18 @@ void SearchWorkerImpl::materialize_choices(InfoEntry& entry) {
     entry.edges.reset(entry.choices.size());
 }
 
-// Completes `entry` from the memo exactly as the memoized utility-only evaluation did:
-// its utilities, and its logits when the evaluator returned them unasked. False when the
-// memo holds no evaluation of the view.
+// Logits too if returned unasked. False on miss.
 bool SearchWorkerImpl::complete_from_memo(InfoEntry& entry, const ViewKey& key) {
     const MemoizedEvaluation* found = memo_.find(key);
     if (!found) return false;
     complete_value(entry, found->utility);
-    if (found->logits) {
-        entry.logits = found->logits;
-        complete_priors(entry);
-    }
+    entry.logits = found->logits;
     return true;
+}
+
+std::span<const float> SearchWorkerImpl::recalled_policy(const PlayerView& view) const {
+    const MemoizedEvaluation* found = memo_.find(ViewKey(view.decision()));
+    return found && found->logits ? found->logits.span() : std::span<const float>{};
 }
 
 void SearchWorkerImpl::complete_value(
@@ -149,7 +195,7 @@ void SearchWorkerImpl::complete_value(
 }
 
 void SearchWorkerImpl::complete_priors(InfoEntry& entry) const {
-    softmax(*entry.logits, entry.priors);
+    softmax(entry.logits.span(), entry.priors);
     const auto* puct = std::get_if<PuctSearchConfig>(&config());
     double temperature = puct ? puct->prior_temperature : 1.0;
     if (puct && puct->prior_opening
@@ -157,13 +203,11 @@ void SearchWorkerImpl::complete_priors(InfoEntry& entry) const {
         temperature = puct->prior_opening->temperature;
     }
     if (temperature != 1.0) {
-        // The node's own public ply makes this invariant under re-rooting.
-        softmax(*entry.logits, entry.tempered_priors, temperature);
+        // Node's public ply: invariant under re-rooting.
+        softmax(entry.logits.span(), entry.tempered_priors, temperature);
     }
 }
 
-// The exact terminal utilities of `action` when its turn ends the game regardless of the
-// draw, from the entry's own view.
 std::optional<Utility> SearchWorkerImpl::exact_outcome(
     const InfoEntry& entry, const std::size_t action) const {
     const std::optional<std::array<double, kMaxPlayers>> seats =
@@ -172,10 +216,7 @@ std::optional<Utility> SearchWorkerImpl::exact_outcome(
     return to_utility(*seats);
 }
 
-// The exact outcome of `action`, checked once. Before the cap only the round's closing seat
-// can end the game, by completing a triggered round or by reaching the target; a choice
-// whose card and best visible noble leave the actor below the target in an untriggered
-// round continues without a transition.
+// Before the cap only the closing seat can end the game.
 std::optional<Utility> SearchWorkerImpl::immediate_outcome(
     InfoEntry& entry, const std::size_t action) const {
     const State& state = entry.view->state;
@@ -193,13 +234,13 @@ std::optional<Utility> SearchWorkerImpl::immediate_outcome(
                         std::max<std::uint32_t>(noble_prestige, catalog_.noble(*id).prestige);
                 }
             }
-            const Primary& primary = choice.primary;
-            const bool buys = primary.family == PrimaryFamily::BuyVisible
-                || primary.family == PrimaryFamily::BuyReserved;
+            const PrimaryFamily family = choice.family();
+            const bool buys = family == PrimaryFamily::BuyVisible
+                || family == PrimaryFamily::BuyReserved;
             reachable += noble_prestige
-                + (buys ? catalog_.card(*primary.target_card_id).prestige : 0U);
-        } else if (choice.noble_slot) {
-            reachable += catalog_.noble(*state.noble_ids[*choice.noble_slot]).prestige;
+                + (buys ? catalog_.card(*choice.target_card_id()).prestige : 0U);
+        } else if (const auto noble = choice.noble_slot()) {
+            reachable += catalog_.noble(*state.noble_ids[*noble]).prestige;
         }
         if (reachable < kTargetPrestige) return std::nullopt;
     }
@@ -212,9 +253,7 @@ std::optional<Utility> SearchWorkerImpl::immediate_outcome(
     return exact.utility;
 }
 
-// An entry is final when every choice ends the game: the closing seat completes a
-// triggered round, or the next ply reaches the cap. A final entry takes its best outcome;
-// any entry takes an immediate win, since no action beats one.
+// Final entries take their best outcome; any entry takes an immediate win.
 void SearchWorkerImpl::mark_resolved(InfoEntry& entry) const {
     const std::uint8_t actor = entry.actor();
     bool final = true;
@@ -236,34 +275,17 @@ void SearchWorkerImpl::mark_resolved(InfoEntry& entry) const {
     if (final) entry.resolved = best;
 }
 
-// Completes `simulation`'s pending leaf with a utility-only evaluation, its logits present
-// or deferred, and returns the utilities it backs up. A new entry below the root is held
-// in the leaf, like one the memo completed, until the round settles: a simulation the
-// round's later calls resume waits on it, as on any entry the round is still expanding.
+// New below-root entries are held until the round settles, like memo hits.
 const Utility& SearchWorkerImpl::install(Simulation& simulation, SearchEvaluation evaluation) {
     PendingLeaf& pending = *simulation.leaf;
     InfoEntry& entry = pending.target();
-    // Seated seats carry a utility in [-1, 1]; an unseated entry is zero.
-    const std::uint8_t seats = entry.view->state.player_count;
-    bool valid_utility = true;
-    for (std::size_t seat = 0; seat < kMaxPlayers; ++seat) {
-        const float value = evaluation.utility[seat];
-        valid_utility = valid_utility
-            && (seat < seats ? std::isfinite(value) && value >= -1.0F && value <= 1.0F
-                             : value == 0.0F);
-    }
-    const bool deferred = evaluation.policy_logits.empty();
-    if ((!deferred && evaluation.policy_logits.size() != entry.choices.size()) || !valid_utility) {
-        throw std::invalid_argument("evaluator returned an invalid search result");
-    }
-    // The memo and every entry that hits it share the unmodified eager policy. Each
-    // can outlive the other (re-root, eviction, pool reuse). Deferred leaves own none.
-    if (!deferred) {
-        entry.logits = std::make_shared<const std::vector<float>>(std::move(evaluation.policy_logits));
+    check_utility(evaluation.utility, entry.view->state.player_count);
+    if (!pending.world && !evaluation.policy_logits.empty()) {
+        entry.logits = checked_policy(evaluation.policy_logits, entry.choices.size());
     }
     memo_.insert(pending.key, entry.logits, evaluation.utility);
     complete_value(entry, std::span(evaluation.utility).first<kPlayerCount>());
-    if (!deferred) complete_priors(entry);
+    if (entry.logits && !pending.entry) complete_priors(entry);
     if (pending.entry) {
         pending.view.reset();
     } else {
@@ -272,17 +294,27 @@ const Utility& SearchWorkerImpl::install(Simulation& simulation, SearchEvaluatio
     return leaf_utility(entry);
 }
 
-// Completes the deferred priors `simulation`'s pending leaf requested for an installed
-// entry. A descent below the root resumes at that entry once every pending leaf is in.
+// Second row for the same leaf. Do not promote the policy yet: later descents must respect the
+// deferred-prior barrier.
+void SearchWorkerImpl::install_actor_row(PendingLeaf& leaf, SearchEvaluation evaluation) {
+    auto& entry = *leaf.entry;
+    check_utility(evaluation.utility, entry.view->state.player_count);
+    const SharedLogits logits = evaluation.policy_logits.empty() ? SharedLogits{}
+        : checked_policy(evaluation.policy_logits, entry.choices.size());
+    memo_.insert(ViewKey(*entry.view), logits, evaluation.utility);
+    leaf.actor_row.reset();
+}
+
 void SearchWorkerImpl::install_priors(Simulation& simulation, SearchEvaluation evaluation) {
     PendingLeaf& pending = *simulation.leaf;
     InfoEntry& entry = pending.target();
-    if (evaluation.policy_logits.size() != entry.choices.size()) {
-        throw std::invalid_argument("evaluator returned an invalid search result");
-    }
-    entry.logits = std::make_shared<const std::vector<float>>(std::move(evaluation.policy_logits));
-    complete_priors(entry);
-    PublicNode* const node = pending.node;
+    entry.logits = checked_policy(evaluation.policy_logits, entry.choices.size());
+    finish_priors(simulation);
+}
+
+void SearchWorkerImpl::finish_priors(Simulation& simulation) {
+    complete_priors(simulation.leaf->target());
+    PublicNode* const node = simulation.leaf->node;
     simulation.leaf.reset();
     if (stage_ != Stage::Root) simulation.awaits_priors = node;
 }

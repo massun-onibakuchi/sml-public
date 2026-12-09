@@ -1,27 +1,7 @@
 #!/usr/bin/env python3
-"""Cloud Storage staging for Colab campaign inputs and evidence.
-
-Bulk bytes never traverse the Colab contents API. That path rides the same
-runtime proxy token as `colab exec` and the same in-VM `colab-fileshim.py`
-process, so a transfer error is reported as terminal session loss and prunes
-the binding of a still-billing VM (`scripts/colab/session.py`), and a stateful
-fileshim can answer 500 for every upload until it is restarted. It also caps
-single transfers near 64 MiB, which turns bulk movement into an N-of-N
-application protocol with no server-side notion of completeness.
-
-Here the VM talks to `storage.googleapis.com` with a capability minted by this
-module, so transfers share no failure domain with the CLI, and a unit's bytes
-reach durable storage before the next unit starts.
-
-Staging and fetching use gcloud with the bucket-scoped service account. Capability
-signing uses the account's private key through the Cloud Storage library, entirely
-locally: neither object existence nor bucket metadata access is required. V4 URLs
-can remain valid for up to 7 days without an IAM Credentials signing call.
-
-Capability URIs printed by `grant-get`/`grant-put` are bearer secrets: anyone
-holding one can read or write that object until it expires. Callers keep them
-out of logs and off argv.
-"""
+"""Stage bulk bytes via Cloud Storage, not the contents API: contents transfers share the exec
+proxy and can invalidate a live VM binding. Keep signing credentials on the controller; grant
+the VM only exact-object bearer URLs."""
 
 from __future__ import annotations
 
@@ -30,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -38,19 +19,16 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Sequence
 
-_GCLOUD = os.environ.get("SML_GCLOUD", "/opt/homebrew/share/google-cloud-sdk/bin/gcloud")
 _BUCKET = os.environ.get("SML_GCS_BUCKET", "")
 _MAX_DURATION_SECONDS = 7 * 24 * 3600
 _KEY_FILE = os.environ.get(
-    "SML_GCS_KEY_FILE", str(Path.home() / ".config/sml/sml-example-bucket-gcs.json")
+    "SML_GCS_KEY_FILE", str(Path.home() / ".config/sml/gcs-service-account.json")
 )
 
 # V4 signed URLs expire after at most 7 days; the service rejects more.
 MAX_DURATION = "7d"
 
-# Object keys are the coordination contract between this module and the VM:
-# a capability can only be minted for a key known in advance, so keys are
-# derived, never discovered.
+# Derive keys on both hosts: signing requires the object key in advance.
 _KEY_PATTERN = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._/-]*\Z")
 
 _SHA256_METADATA = "sha256"
@@ -62,18 +40,12 @@ class TransportError(RuntimeError):
 
     def __init__(self, message: str, *, output: str = "") -> None:
         super().__init__(message)
-        self.output = output  # raw stderr/stdout, for callers that must classify the failure
+        self.output = output
 
 
 class ObjectKey(str):
-    """An object key that has passed validation.
-
-    Constructing one is the only way a key enters this module, so the
-    functions below sign, store, and report it without re-deriving the
-    guarantee. It is a `str` subclass so a validated key still reaches
-    gcloud argv and the JSON printed below byte-identical to the string it
-    parsed from.
-    """
+    """Validate once at construction; str preserves the original key byte-for-byte in gcloud argv
+    and JSON."""
 
     __slots__ = ()
 
@@ -86,10 +58,18 @@ class ObjectKey(str):
         return super().__new__(cls, key)
 
 
+def unit_output_key(campaign_id: str, unit_id: str) -> ObjectKey:
+    """Across hosts, presence proves completion; later plans restore work from this key."""
+    return ObjectKey(f"runs/{campaign_id}/{unit_id}/outputs.tar.gz")
+
+
+def unit_failure_key(campaign_id: str, unit_id: str, attempt: int) -> ObjectKey:
+    """Attempt evidence, not a completion marker."""
+    return ObjectKey(f"runs/{campaign_id}/{unit_id}/failures/{attempt}.tar.gz")
+
+
 @dataclass(frozen=True)
 class StagedObject:
-    """An object in the bucket and the digest of the bytes that produced it."""
-
     key: ObjectKey
     byte_count: int
     sha256: str
@@ -121,16 +101,31 @@ class Capability:
         }
 
 
-# gcloud may transiently lose the active service account; retry the specific diagnostic
-# so an authentication lapse does not release a live allocation.
+# Retry this transient account diagnostic to avoid releasing a live allocation.
 _ACCOUNT_LAPSE = "to select an already authenticated account to use"
 _LAPSE_DELAYS = (2.0, 5.0, 15.0, 30.0)
 
 
+def _gcloud() -> str:
+    configured = os.environ.get("SML_GCLOUD")
+    if configured is not None:
+        executable = shutil.which(os.path.expanduser(configured)) if configured else None
+        if executable is None:
+            raise TransportError(f"SML_GCLOUD={configured!r} is not executable; set it to the gcloud executable")
+        return executable
+    for candidate in ("gcloud", str(Path.home() / "google-cloud-sdk/bin/gcloud")):
+        if executable := shutil.which(candidate):
+            return executable
+    raise TransportError("gcloud not found; install the Google Cloud CLI and add it to PATH or set SML_GCLOUD")
+
+
 def _run(args: Sequence[str]) -> str:
+    if not _BUCKET:
+        raise TransportError("Set SML_GCS_BUCKET to your own storage bucket")
+    executable = _gcloud()
     for delay in (*_LAPSE_DELAYS, None):
         result = subprocess.run(
-            [_GCLOUD, "--quiet", *args],
+            [executable, "--quiet", *args],
             capture_output=True,
             text=True,
             stdin=subprocess.DEVNULL,
@@ -158,7 +153,6 @@ def _sha256(path: Path) -> str:
 
 
 def _sign(key: ObjectKey, verb: str, duration: str, headers: Sequence[str] = ()) -> Capability:
-    """Sign an exact object locally, including objects not published yet."""
     from google.cloud.storage import Client
     from google.oauth2 import service_account
 
@@ -168,6 +162,8 @@ def _sign(key: ObjectKey, verb: str, duration: str, headers: Sequence[str] = ())
     seconds = int(match[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
     if not 0 < seconds <= _MAX_DURATION_SECONDS:
         raise TransportError("capability duration must be positive and at most 7 days")
+    if not _BUCKET:
+        raise TransportError("Set SML_GCS_BUCKET to your own storage bucket")
     credentials = service_account.Credentials.from_service_account_file(_KEY_FILE)
     client = Client(project=credentials.project_id, credentials=credentials)
     url = client.bucket(_BUCKET).blob(key).generate_signed_url(
@@ -181,12 +177,9 @@ def _sign(key: ObjectKey, verb: str, duration: str, headers: Sequence[str] = ())
     return Capability(key=key, verb=verb, url=url, expires_seconds=seconds)
 
 
-def stage(local_path: str | Path, key: str) -> StagedObject:
-    """Upload one file and bind its digest to the object as metadata.
-
-    The digest travels with the bytes so `fetch` can verify against the
-    producer's claim rather than against a value carried out of band.
-    """
+def stage(local_path: str | Path, key: str, *, create_only: bool = False) -> StagedObject:
+    """Store the producer's digest as object metadata for fetch verification. create_only forbids
+    replacement."""
     source = Path(local_path)
     if not source.is_file():
         raise TransportError(f"{source} is not a file")
@@ -213,21 +206,22 @@ def stage(local_path: str | Path, key: str) -> StagedObject:
             str(source),
             f"gs://{_BUCKET}/{validated}",
             f"--custom-metadata={_SHA256_METADATA}={digest}",
+            *(["--if-generation-match=0"] if create_only else []),
         ]
     )
-    return StagedObject(key=validated, byte_count=source.stat().st_size, sha256=digest)
+    expected_size = source.stat().st_size
+    published = _describe(validated)
+    if published.get("byte_count") != str(expected_size) or published.get(_SHA256_METADATA) != digest:
+        raise TransportError(
+            f"gs://{_BUCKET}/{validated} was not verified after upload "
+            f"(expected {expected_size} bytes, sha256 {digest}; got {published or 'absent'})"
+        )
+    return StagedObject(key=validated, byte_count=expected_size, sha256=digest)
 
 
 def fetch(key: str, local_path: str | Path) -> StagedObject:
-    """Download one object, verifying whatever identity it carries.
-
-    `gcloud storage` already validates the download against the object's own
-    checksum; the producer's declared SHA-256 (from `stage`) is checked here
-    too because it binds the bytes to an artifact identity, not just a
-    successful transfer. A unit's own archive carries no such metadata (a
-    resumable capability cannot attach it — see its receipt from `job.py`
-    instead), so the absence is not an error.
-    """
+    """Beyond gcloud's transfer checksum, verify the producer's SHA-256 when present. Resumable
+    capabilities cannot attach it to unit archives; see the job.py receipt instead."""
     validated = ObjectKey(key)
     destination = Path(local_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -265,38 +259,25 @@ def _describe(key: ObjectKey) -> dict[str, str]:
 
 
 def describe(key: str) -> dict[str, str]:
-    """Object size and custom metadata, or an empty mapping only for a
-    confirmed not-found; any other failure (auth, billing, network)
-    propagates, since `exists()`/`fetch()` would otherwise treat it as
-    absence and re-run an already-published unit on paid hardware."""
+    """Return size and custom metadata; only confirmed absence returns an empty mapping. Propagate
+    other failures to avoid paid reruns."""
     return _describe(ObjectKey(key))
 
 
 def exists(key: str) -> bool:
-    """Whether the object is complete and readable.
-
-    A resumable upload publishes nothing until its final range commits, so
-    presence is proof of a finished transfer and is what makes a unit's work
-    skippable on resume.
-    """
+    """Presence permits skipping on resume: resumable uploads become readable only after final
+    commit."""
     return bool(describe(key))
 
 
 def grant_get(key: str, *, duration: str = MAX_DURATION) -> Capability:
-    """Capability to read one object."""
     return _sign(ObjectKey(key), "GET", duration)
 
 
 def grant_put(key: str, *, duration: str = MAX_DURATION) -> Capability:
-    """Capability to start one create-only resumable upload of one object.
-
-    `x-goog-if-generation-match: 0` is signed alongside `x-goog-resumable:
-    start`, which makes create-only a service-enforced property rather than
-    a runner convention: the service starts the session, then refuses the
-    finalizing range with `412` when the object already exists, leaving the
-    published bytes untouched. Both headers must be sent by the client,
-    because both are part of the signature.
-    """
+    """Clients must send both signed headers: x-goog-if-generation-match: 0 and x-goog-resumable:
+    start. If the object exists, the service accepts session creation but rejects finalization
+    with 412, preserving published bytes."""
     return _sign(
         ObjectKey(key),
         "POST",

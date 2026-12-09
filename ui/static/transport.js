@@ -1,7 +1,7 @@
 "use strict";
 
-// The board's link to the match: here the localhost server's JSON API. The browser-only
-// build (web/) replaces this file with one answering the same paths from a Web Worker.
+// The localhost server's JSON API; the browser build (web/) replaces this file with a Web
+// Worker transport.
 
 async function api(path, body) {
   const options = body === undefined ? {} : {
@@ -15,8 +15,7 @@ async function api(path, body) {
   return value;
 }
 
-// The match's replayable log as `seat` may see it, as text: `json` or `text`, with a
-// download file name.
+// `json` or `text` as `seat` may see it, with a download name.
 async function exportLog(kind, seat) {
   const response = await fetch(`${kind === "json" ? "/api/export.json" : "/api/export.txt"}?seat=${seat}`);
   if (!response.ok) throw new Error((await response.json()).error);

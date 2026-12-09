@@ -1,12 +1,7 @@
-"""Unit coverage for Colab retry, refusal and allocation-safety decisions.
-
-Injected CLI responses exercise local state transitions and failure handling;
-these tests do not verify the external Colab SDK or a live session.
-"""
+"""Injected CLI responses; no live SDK or session verification."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -16,19 +11,8 @@ from typing import Sequence
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-MODULE_PATH = ROOT / "scripts/colab/session.py"
-
-
-def _module():
-    spec = importlib.util.spec_from_file_location("colab_session", MODULE_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-session = _module()
+sys.path.insert(0, str(ROOT / "scripts/colab"))
+import session  # noqa: E402
 
 
 def _completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
@@ -36,9 +20,6 @@ def _completed(returncode: int, stdout: str = "", stderr: str = "") -> subproces
 
 
 class FakeRunner:
-    """Ordered call/response stub: each call must match the next expected
-    argv (or a raised exception is consumed instead of a response)."""
-
     def __init__(self, expectations: list[tuple[Sequence[str], object]]) -> None:
         self._expectations = list(expectations)
         self.calls: list[list[str]] = []
@@ -56,9 +37,18 @@ class FakeRunner:
         assert not self._expectations, f"expected further calls: {self._expectations}"
 
 
-# Control calls name this checkout's project, so a controller started elsewhere still
-# resolves the colab group.
-UV_COLAB = ["uv", "run", "--project", str(ROOT), "--group", "colab"]
+UV_COLAB = [
+    "uv",
+    "run",
+    "--isolated",
+    "--frozen",
+    "--project",
+    str(ROOT),
+    "--only-group",
+    "colab",
+    "--python",
+    "3.12",
+]
 CLI_PREFIX = [*UV_COLAB, "colab"]
 
 
@@ -233,6 +223,28 @@ def test_ensure_fails_when_expected_endpoint_is_gone() -> None:
         session.ensure("sml-paid", gpu="L4", endpoint=endpoint, script_runner=script_runner)
 
 
+def test_sessions_recognizes_authoritative_empty_after_pruning():
+    stdout = "[colab] Pruned 1 stale local session(s).\n[colab] No active sessions found on server.\n"
+    assert session.sessions(runner=FakeRunner([([*CLI_PREFIX, "sessions"], _completed(0, stdout))])) == []
+
+
+@pytest.mark.parametrize("stdout", ["", "No sessions", "[camp-a] gpu-a | Hardware: L4\ntruncated row"])
+def test_unrecognized_session_list_cannot_prove_absence(stdout):
+    call = ([*CLI_PREFIX, "sessions"], _completed(0, stdout))
+    with pytest.raises(RuntimeError, match="unrecognized colab sessions output"):
+        session.sessions(runner=FakeRunner([call]))
+    assert session._try_list(FakeRunner([call])) is None
+
+
+def test_update_banner_is_not_a_session_or_proof_of_absence():
+    banner = ("\n[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+              "[colab] Run 'colab update' to update.\n"
+              '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\n\n')
+    assert session.parse_session_listing(banner) is None
+    assert session.parse_session_listing(banner + "[colab] No active sessions found on server.") == []
+    assert session.parse_session_listing(banner + "[busy] gpu-a | Hardware: L4")[0].name == "busy"
+
+
 def test_sessions_parses_real_line_format_and_unknown_fields() -> None:
     listing = (
         "[sml-paid] gpu-a100 | Hardware: A100 | Shape: Standard | Variant: GPU | Zone: us-east1-b\n"
@@ -291,7 +303,6 @@ def test_a_failed_creation_is_named_for_its_campaign_before_the_next_creation(
         session.ensure("camp-a", gpu="L4", runner=failed)
     assert isolated_creation_state.exists()
 
-    # The failed `colab new` still produced an assignment, listed unnamed.
     monkeypatch.setattr(session, "creation_running", lambda name: False)
     bound: list[tuple[str, str]] = []
 

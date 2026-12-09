@@ -38,6 +38,36 @@ from tests.helpers import cache_column, three_way_split
 from tests.test_training import _run, _source_request
 
 
+@pytest.mark.parametrize("queries", [16, 27])
+def test_short_attention_preserves_masked_state_and_packed_query_gradients(queries):
+    if (not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9)
+            or not hasattr(torch.library, "triton_op")):
+        pytest.skip("requires the qualified Ada training backend")
+    from splendor_ai.eat._short_attention import attention
+
+    rng = torch.Generator(device="cuda").manual_seed(731)
+
+    def tensor(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng)
+
+    q = tensor(7, queries, 4, 32).requires_grad_()
+    k, v = tensor(7, 27, 2, 4, 32).unbind(2)
+    k, v = k.requires_grad_(), v.requires_grad_()
+    mask = torch.rand((7, 27), device="cuda", generator=rng) > .4
+    mask[0] = False
+    mask[:, 0] = True
+    actual = attention(q, k, v, mask)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        *(x.transpose(1, 2) for x in (q, k, v)), attn_mask=mask[:, None, None, :]).transpose(1, 2)
+    upstream = tensor(7, queries, 4, 64)[..., ::2]
+    got = torch.autograd.grad(actual, (q, k, v), upstream)
+    want = torch.autograd.grad(expected, (q, k, v), upstream)
+    for x, y in zip((actual, *got), (expected, *want), strict=True):
+        assert (x.float() - y.float()).norm() < .012 * y.float().norm()
+    for gradient in got[1:]:
+        assert not torch.count_nonzero(gradient[~mask])
+
+
 @pytest.fixture
 def eat_run(tmp_path: Path):
     source = generate_supervised_source(
@@ -136,12 +166,7 @@ def test_eat_dropout_resume_preserves_updates_and_terminal_validation(
 
 
 def test_eat_cache_batch_gathers_entity_references_per_candidate(eat_run):
-    """A batch's references stay aligned with its candidates and keep their nulls.
-
-    The candidate columns are gathered through a ragged index, so a reference that
-    was gathered per row, padded, or transposed would still typecheck while naming
-    an unrelated entity.
-    """
+    """Ragged gathers: wrong references would still typecheck."""
     _, cache = eat_run
     rows = cache.rows("train")[:4]
     batch = cache.batch(rows)
@@ -160,9 +185,7 @@ def test_eat_cache_batch_gathers_entity_references_per_candidate(eat_run):
     )
     assert np.any(references == -1)
     candidate_row = np.repeat(np.arange(len(rows)), batch["action_masks"].sum(axis=1))
-    # References name state grid slots, so the packed entity rows go back on that grid
-    # before the reference is checked: a row packed at the wrong slot would leave its
-    # reference naming an unrelated entity.
+    # References name grid slots, so unpack rows first.
     grid = np.zeros((len(rows) * ENTITY_COUNT, ENTITY_WIDTH), dtype=np.float32)
     occupied = np.zeros(len(rows) * ENTITY_COUNT, dtype=bool)
     grid[batch["entity_pad_index"]] = batch["entity_tokens"]
@@ -175,7 +198,6 @@ def test_eat_cache_batch_gathers_entity_references_per_candidate(eat_run):
         present = named >= 0
         owners = candidate_row[present]
         assert occupied[owners, named[present]].all()
-        # Every named row lies in one of the column's ranges and carries that range's kind.
         matched = np.zeros(int(present.sum()), dtype=bool)
         for (begin, end), kind in ranges:
             inside = (named[present] >= begin) & (named[present] < end)
@@ -184,7 +206,6 @@ def test_eat_cache_batch_gathers_entity_references_per_candidate(eat_run):
             if kind == "tier":
                 tier_targets[np.flatnonzero(present)[inside]] = True
         assert matched.all()
-    # Blind reservations target their tier summary rows.
     assert np.any(tier_targets)
 
 
@@ -198,7 +219,7 @@ def test_eat_fp16_empty_deck_tier_has_finite_loss_and_gradients(eat_run):
     tier_three = batch["pool_card_tokens"][:, TIER_COLUMN_BASE + 2] > 0.5
     assert batch["unknown_cards"][:, tier_three].any()
     batch["unknown_cards"] = batch["unknown_cards"] & ~tier_three
-    # Exercise fp16's inability to represent the -1e9 mask, without requiring CUDA.
+    # fp16 cannot represent the -1e9 mask; no CUDA needed.
     with torch.autocast("cpu", dtype=torch.float16):
         policy, wdl = learner.network.outputs(batch)
         loss = learner.network.losses(
@@ -321,3 +342,72 @@ def test_eat_cuda_clipping_and_validation(eat_run, tmp_path: Path, precision: st
         )
     ).Reload()
     assert np.isfinite(events.Scalars("validation/loss")[-1].value)
+
+
+def test_world_batch_equals_the_native_privileged_view() -> None:
+    """Reserve rows compare as a set (routing only)."""
+    import json
+    import random
+
+    from splendor_game import Catalog
+
+    from splendor_ai.bindings import PLAYER_COUNT, STANDARD_CATALOG
+    from splendor_ai.bindings._cppsml import AnalysisEpisode
+    from splendor_ai.eat.layout import RESERVE_ROW_BASE, RESERVE_SLOTS_PER_PLAYER
+    from splendor_ai.training.world import world_batch
+
+    def packed(rows: list[dict]) -> dict[str, torch.Tensor]:
+        width = max(len(r["candidate_action_tokens"]) for r in rows)
+        masks = np.stack([r["entity_masks"] for r in rows])
+        counts = [len(r["candidate_action_tokens"]) for r in rows]
+        batch = {
+            "entity_tokens": np.concatenate([r["entity_tokens"][r["entity_masks"]] for r in rows]),
+            "entity_pad_index": np.flatnonzero(masks.reshape(-1)),
+            "unknown_cards": np.stack([r["unknown_cards"] for r in rows]),
+            "pool_card_tokens": rows[0]["pool_card_tokens"],
+            "decision_context": np.stack([r["decision_context"] for r in rows]),
+            "candidate_pad_index": np.concatenate([i * width + np.arange(n) for i, n in enumerate(counts)]),
+            "action_masks": np.arange(width)[None, :] < np.asarray(counts)[:, None],
+            **{name: np.concatenate([r[name] for r in rows])
+               for name in ("candidate_action_tokens", "entity_reference_indices", "eligible_nobles")},
+        }
+        return {name: torch.from_numpy(value) for name, value in batch.items()}
+
+    def grid(inputs: dict[str, torch.Tensor], decisions: int) -> np.ndarray:
+        tokens = torch.zeros(decisions * ENTITY_COUNT, ENTITY_WIDTH)
+        tokens[inputs["entity_pad_index"]] = inputs["entity_tokens"]
+        return tokens.reshape(decisions, ENTITY_COUNT, ENTITY_WIDTH).numpy()
+
+    episode = AnalysisEpisode(Catalog(STANDARD_CATALOG), PLAYER_COUNT, 120, 11, 12)
+    chooser = random.Random(11)
+    seen, privileged, concealed = [], [], []
+    while not episode.is_terminal() and len(seen) < 24:
+        keys = episode.choices()
+        actor = episode.current_player()
+        reserves = json.loads(episode.observe(1 - actor))["players"][1 - actor]["reserves"]
+        ids = sorted(r["card_id"] for r in reserves if r is not None and r["concealed"])
+        if len(keys) > 1:
+            seen.append(episode.features())
+            privileged.append(episode.privileged_features())
+            concealed.append(ids + [-1] * (RESERVE_SLOTS_PER_PLAYER - len(ids)))
+        blind = [key for key in keys if "|reserve_blind|" in key]
+        episode.select(blind[0] if blind and chooser.random() < 0.5 else chooser.choice(keys))
+    batch = packed(seen) | {"aux_concealed": torch.tensor(concealed)}
+    inputs, index = world_batch(batch)
+    kept = [i for i, ids in enumerate(concealed) if ids[0] >= 0]
+    assert index.tolist() == kept and len(kept) >= 4
+    assert max(sum(card >= 0 for card in ids) for ids in concealed) >= 2
+
+    world = grid(inputs, len(kept))
+    reserve = slice(RESERVE_ROW_BASE + RESERVE_SLOTS_PER_PLAYER, RESERVE_ROW_BASE + 2 * RESERVE_SLOTS_PER_PLAYER)
+    for row, decision in enumerate(kept):
+        expected = privileged[decision]
+        assert np.array_equal(inputs["unknown_cards"][row].numpy(), expected["unknown_cards"])
+        built, native = world[row].copy(), expected["entity_tokens"].copy()
+        assert sorted(map(tuple, built[reserve])) == sorted(map(tuple, native[reserve]))
+        built[reserve] = native[reserve] = 0.0
+        assert np.array_equal(built, native)
+    members = np.isin(batch["candidate_pad_index"].numpy() // batch["action_masks"].shape[1], kept)
+    assert np.array_equal(inputs["candidate_action_tokens"].numpy(), batch["candidate_action_tokens"].numpy()[members])
+    assert inputs["action_masks"].sum().item() == int(members.sum()) == len(inputs["candidate_pad_index"])
+    assert world_batch(batch | {"aux_concealed": torch.full_like(batch["aux_concealed"], -1)}) is None

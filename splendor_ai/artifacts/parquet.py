@@ -1,4 +1,4 @@
-"""Streaming publication of artifact Parquet parts and their descriptors."""
+"""Streaming publication of artifact Parquet parts."""
 
 from __future__ import annotations
 
@@ -10,13 +10,11 @@ import pyarrow.parquet as pq
 
 from splendor_ai.artifacts.identity import sha256_file
 
-# Rows per Parquet row group, which bounds the decoded rows a sink holds: generators stream
-# rows while they run, and readers stream the same number of rows per batch.
+# Rows per row group: bounds a sink's decoded rows and readers' batches.
 _ROW_GROUP_ROWS = 1 << 14
 
 
 class _ParquetSink:
-    """Collect arriving batches into fixed-size row groups of one Parquet part."""
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -41,8 +39,7 @@ class _ParquetSink:
             self._pending_rows = remainder.num_rows
 
     def _flush(self, rows: pa.Table) -> None:
-        # Parquet pages follow the written table's chunking, so combining keeps a
-        # part's bytes independent of how many windows contributed its rows.
+        # Combining makes part bytes independent of window count.
         self._writer.write_table(rows.combine_chunks(), _ROW_GROUP_ROWS)
 
     def close(self) -> None:
@@ -59,7 +56,6 @@ def write_parquet_streaming(
     reader_windows: Iterable[tuple[pa.RecordBatchReader, ...]],
     paths: tuple[Path, ...],
 ) -> tuple[int, ...]:
-    """Write one or more reader windows to fixed Parquet parts."""
     sinks = tuple(_ParquetSink(path) for path in paths)
     for readers in reader_windows:
         for sink, reader in zip(sinks, readers, strict=True):

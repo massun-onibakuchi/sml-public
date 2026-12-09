@@ -1,16 +1,18 @@
 #pragma once
 
+#include "splendor/seed.hpp"
+
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
-// Search's in-invocation randomness (docs/specs/search.md, "Seeds and reuse"): each draw
-// domain has one key per invocation, `derive64(decision_seed, domain)`, and every draw of
-// that domain is the Philox4x32-10 block of its address under that key. Addressing is a
-// pure function, so no draw depends on another simulation's draws, on scheduling, thread
-// or batch; within one simulation each draw takes the next shared ordinal.
+// In-invocation randomness (docs/specs/search.md, "Seeds and reuse"): per-domain key
+// `derive64(decision_seed, domain)`; each draw is the Philox4x32-10 block of its address,
+// independent of scheduling or batching.
 namespace cppsml::internal {
 
-// Philox4x32-10 (Salmon, Moraes, Dror and Shaw, SC'11), as Random123 defines it.
+// As Random123 defines it.
 inline std::array<std::uint32_t, 4> philox4x32_10(
     std::array<std::uint32_t, 4> counter, std::array<std::uint32_t, 2> key) noexcept {
     constexpr std::uint64_t kMultiplier0 = 0xD2511F53U;
@@ -33,8 +35,7 @@ inline std::array<std::uint32_t, 4> philox4x32_10(
     return counter;
 }
 
-// The draw at address `(first, second)` under `key`: Philox4x32-10 of the counter
-// `(first.lo, first.hi, second.lo, second.hi)` and the key `(key.lo, key.hi)`, its first two
+// Counter `(first.lo, first.hi, second.lo, second.hi)`, key `(key.lo, key.hi)`; first two
 // output words joined high word first.
 inline std::uint64_t addressed_draw(
     const std::uint64_t key, const std::uint64_t first, const std::uint64_t second) noexcept {
@@ -45,8 +46,7 @@ inline std::uint64_t addressed_draw(
     return (std::uint64_t{block[0]} << 32U) | block[1];
 }
 
-// One simulation's draws in one domain: each takes the simulation's next within-simulation
-// draw ordinal, which every domain of the simulation shares.
+// The within-simulation draw ordinal is shared by all domains.
 struct DrawCursor {
     std::uint64_t key;
     std::uint64_t address;
@@ -54,5 +54,11 @@ struct DrawCursor {
 
     std::uint64_t next() const noexcept { return addressed_draw(key, address, (*ordinal)++); }
 };
+
+// `count` > 0.
+inline std::size_t uniform_index(const std::size_t count, const std::uint64_t word) noexcept {
+    return std::min<std::size_t>(
+        count - 1, static_cast<std::size_t>(static_cast<double>(count) * splendor::u01(word)));
+}
 
 }  // namespace cppsml::internal

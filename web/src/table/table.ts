@@ -1,8 +1,4 @@
-// The 3D table: draws the board's table model with three.js and answers touch with motion,
-// sound and the board's own callbacks. Pieces keep their identity between models, so a move
-// is seen travelling: chips fly between bank and hands, cards slide from the market, refills
-// flip off their deck and nobles walk to their host. Each frame is drawn only while
-// something moves (stage.ts).
+// The 3D table: pieces keep identity between models, so moves animate.
 
 import { Euler, Group, Quaternion, Vector3, type BufferGeometry, type Mesh, type MeshBasicMaterial } from "three";
 import { Faces } from "./faces.ts";
@@ -35,7 +31,6 @@ interface Piece {
   setCount: ((count: number) => void) | null;
 }
 
-// A card's place in the coming model.
 interface CardPlace {
   card: Card | null;
   tier: number;
@@ -48,12 +43,10 @@ interface CardPlace {
 
 const FLIP = new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), Math.PI);
 const HALO_OPACITY = 0.85;
-// Scratch rotations for composing transforms each frame.
 const lean = new Euler();
 const leanQuaternion = new Quaternion();
 
-// Identifiable cards travel by ID; an anonymous back stays with its slot, or
-// with its tier and rank when viewed from a hand with no public slot numbers.
+// Known cards key by ID; a hidden back by slot, or by tier and rank when slots are private.
 const reserveKeys = (seat: Seat): string[] => {
   const hidden = new Map<number, number>();
   return seat.reserves.map((reserve) => {
@@ -86,7 +79,6 @@ export class Table3d implements TableView {
   private readonly stacks = new Map<string, Piece[]>();
   private readonly moving = new Set<Piece>();
   private readonly proxies: Proxies;
-  // Which piece answers each proxy's touch, and the chips now previewing a price.
   private readonly targets = new Map<string, Piece>();
   private previewing: Piece[] = [];
   private readonly cues = new Set<Cue>();
@@ -120,8 +112,7 @@ export class Table3d implements TableView {
     this.reducedQuery.addEventListener("change", this.reduce);
   }
 
-  // Builds the table in `host`; throws when WebGL or the pieces are unavailable.
-  // `onLost` hears a lost GPU context, which this view does not recover from.
+  // A lost GPU context is not recovered.
   static async create(host: HTMLElement, effects: Effects, piecesUrl: string, onLost: () => void): Promise<Table3d> {
     const canvas = document.createElement("canvas");
     canvas.className = "table-canvas";
@@ -160,10 +151,9 @@ export class Table3d implements TableView {
     const reshaped = !previous || previous.seats.length !== model.seats.length
       || previous.shownSeat !== model.shownSeat || previous.nobles.length !== model.nobles.length;
     const shape = this.shapeOf(model);
-    // A zone that grew (a longer column) widens the view: glide there, pieces stay put.
     const regrown = !reshaped && shape.columns.some((count, seat) => count !== this.shape?.columns[seat]);
     if (reshaped || regrown) this.relayout(model, regrown && !this.reducedQuery.matches);
-    // One step or a few (an agent's move and cleanup can arrive together) travel; jumps cut.
+    // A few steps animate; jumps cut.
     const animate = previous !== null && !reshaped && !this.reducedQuery.matches && Math.abs(model.position - previous.position) <= 3;
     this.apply(model, animate);
     if (previous && previous.winners.length === 0 && model.winners.length > 0) this.effects.play("win", 0.3);
@@ -210,14 +200,12 @@ export class Table3d implements TableView {
     this.resize(glide);
   }
 
-  // Reduced motion, asked for mid-motion: the camera and every piece cut to their places.
   private readonly reduce = () => {
     if (!this.reducedQuery.matches) return;
     this.stage.cut();
     this.stage.invalidate();
   };
 
-  // The screen crossed the phone breakpoint: a new frame of reference, so pieces cut to it.
   private readonly rearrange = () => {
     if (!this.model) return;
     this.relayout(this.model);
@@ -263,7 +251,6 @@ export class Table3d implements TableView {
     this.kit.dispose(piece.root);
   }
 
-  // Sends a piece to `rest`: a flight when animating and it moves, else straight there.
   private settle(piece: Piece, rest: Placement, animate: boolean, options: { arc?: number; duration?: number; delay?: number } = {}): boolean {
     if (samePlacement(piece.rest, rest)) return false;
     piece.rest = rest;
@@ -358,7 +345,6 @@ export class Table3d implements TableView {
   private syncCards(model: TableModel, animate: boolean): void {
     const layout = this.layout!;
     const places = this.cardPlaces(model);
-    // Hidden cards that leave a hand this step: a revealed card starts where its back was.
     const vanished = new Map<number, Placement>();
     for (const [key, piece] of this.pieces) {
       if (piece.kind !== "card" || places.has(key)) continue;
@@ -374,7 +360,6 @@ export class Table3d implements TableView {
       if (!piece) {
         const made = this.kit.card(place.card, place.tier);
         const revealed = place.seat !== null ? vanished.get(place.seat) : undefined;
-        // A new card comes off its deck face down, unless it was a known back in a hand.
         const deck = placement({ ...layout.deck(place.tier), y: 0.5 }, place.card !== null);
         const start = animate ? (revealed ?? deck) : rest;
         piece = this.makePiece("card", made, start);
@@ -440,8 +425,7 @@ export class Table3d implements TableView {
     });
   }
 
-  // Chips are interchangeable: a stack keeps its own chips, and a move flies the top chips of
-  // stacks that shrink to the tops of stacks that grow.
+  // Shrinking stacks fly their top chips to growing ones.
   private syncChips(model: TableModel, animate: boolean): void {
     const layout = this.layout!;
     const wanted = new Map<string, number>();
@@ -467,9 +451,7 @@ export class Table3d implements TableView {
       for (const chip of outgoing) this.discard(chip);
     });
 
-    // Rest places: stacked, except the draft's pending chips, which hover over the shown
-    // seat's stack of their color: chips given back lift out of it (danger), chips taken
-    // fly over from the bank and wait above it (ok) until the move is confirmed.
+    // Pending chips hover over the shown seat's stack until confirmed.
     const shown = model.seats[model.shownSeat];
     const shownZone = layout.zone(model.shownSeat);
     let travelled = 0;
@@ -485,7 +467,6 @@ export class Table3d implements TableView {
         const lifted = k >= settled;
         let pose: Pose;
         if (lifted) {
-          // Taken chips wait above any chips of the same color being given back.
           const level = (seat ? 0 : shown.giving[color]) + k - settled;
           pose = { ...hover, y: hover.y + hoverHeight(shown.tokens[color] - shown.giving[color], level) * hover.scale };
         } else {
@@ -496,18 +477,14 @@ export class Table3d implements TableView {
         const far = chip.rest.position.distanceToSquared(rest.position) > 2;
         if (this.settle(chip, rest, animate, far ? { delay: travelled * 0.05, duration: 0.55, arc: 1.0 } : { duration: 0.22, arc: 0.12 })) {
           if (far) travelled += 1;
-          // A player's own pick already sounded on touch; chips landing in a stack clack.
           if (far && !lifted) this.cues.add("land");
         }
         this.signal(chip, "chip", lifted ? (seat ? "danger" : "ok") : null);
       });
-      // The stack's own signal rings its bottom chip: pickable for a take or a return.
       const pickable = seat ? seat.returning && settled > 0 : model.bank[color].pickable;
       if (settled > 0) this.signal(stack[0], "chip", pickable ? "accent" : null);
       const top = stack[settled - 1];
       if (top) this.targets.set(seat ? `chips:${seat.seat}:${color}` : `bank:${color}`, top);
-      // The highest pending chip answers the touch that undoes one: a taken chip put back, a
-      // returned one kept.
       if (pending > 0) this.targets.set(seat ? `giving:${color}` : `taking:${color}`, stack[stack.length - 1]);
     }
   }
@@ -523,7 +500,6 @@ export class Table3d implements TableView {
   private playCues(): void {
     let delay = 0;
     for (const cue of this.cues) {
-      // A landing sounds when chips arrive, not when they leave.
       this.effects.play(cue, cue === "land" ? 0.5 : delay);
       delay += 0.04;
     }
@@ -532,7 +508,6 @@ export class Table3d implements TableView {
   // Animation --------------------------------------------------------------------------------
 
   private step(dt: number): boolean {
-    // With reduced motion, every change lands in the frame that shows it.
     if (this.reducedQuery.matches) {
       for (const piece of this.moving) {
         piece.flight = null;
@@ -568,7 +543,6 @@ export class Table3d implements TableView {
     return this.moving.size > 0;
   }
 
-  // The drawn transform: the resting or travelling placement plus touch response.
   private compose(piece: Piece): void {
     const { root, shown } = piece;
     const flat = piece.kind !== "chip";
@@ -577,7 +551,6 @@ export class Table3d implements TableView {
     root.position.y += lift * shown.scale;
     if (piece.shake > 0) root.position.x += Math.sin(piece.shake * 60) * 0.06 * (piece.shake / 0.35);
     root.quaternion.copy(shown.quaternion);
-    // A lifted card leans toward the viewer; a touched one dips toward the finger.
     lean.set((flat ? piece.lift.value * 0.42 : 0) + piece.tiltX.value, 0, piece.tiltZ.value);
     root.quaternion.multiply(leanQuaternion.setFromEuler(lean));
     root.scale.setScalar(shown.scale * (1 + piece.hover.value * 0.03 - piece.press.value * 0.04));
@@ -608,7 +581,6 @@ export class Table3d implements TableView {
       this.preview(key ? this.proxies.payments.get(key) ?? null : null);
       this.touch(event, (piece) => { piece.hover.target = 1; });
     });
-    // The card menu's payment under the pointer or focus, or null once it leaves.
     root.addEventListener("board-preview", (event) => this.preview((event as CustomEvent<number[] | null>).detail));
     root.addEventListener("focusout", (event) => this.touch(event, (piece) => {
       this.preview(null);
@@ -620,7 +592,6 @@ export class Table3d implements TableView {
     });
     root.addEventListener("pointerup", (event) => this.touch(event, (piece) => { piece.press.target = 0; }));
     root.addEventListener("pointercancel", (event) => this.touch(event, (piece) => { piece.press.target = 0; }));
-    // A flat piece dips toward the pointer, like a card pressed at that point.
     root.addEventListener("pointermove", (event) => {
       if (event.pointerType === "touch" || this.reducedQuery.matches) return;
       const key = this.overlay.keyOf(event.target);
@@ -642,7 +613,7 @@ export class Table3d implements TableView {
       this.effects.play("reject");
       this.effects.buzz(25);
     });
-    // A drag on the bare felt turns the view a little (mouse and pen; touch scrolls the page).
+    // Mouse and pen only; touch scrolls the page.
     this.canvas.addEventListener("pointerdown", (event) => {
       this.effects.unlock();
       if (event.pointerType === "touch" || event.button !== 0) return;
@@ -670,8 +641,7 @@ export class Table3d implements TableView {
     this.wake(piece);
   }
 
-  // Touching a card the player can buy, or one of its menu's payments, lifts the chips that
-  // payment costs from their stacks, so the price is felt before it is paid; null puts them back.
+  // Lifts the chips a payment would spend.
   private preview(payment: number[] | null): void {
     for (const chip of this.previewing) {
       chip.lift.target = 0;
@@ -691,7 +661,6 @@ export class Table3d implements TableView {
     });
   }
 
-  // A proxy's click: the board's callback, with a pick sound unless the board refused.
   private act(key: string, node: HTMLElement): void {
     const act = this.proxies.acts.get(key);
     if (!act) return;

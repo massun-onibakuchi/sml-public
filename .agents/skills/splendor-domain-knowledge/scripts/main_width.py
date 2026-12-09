@@ -1,7 +1,7 @@
 # /// script
 # dependencies = ["numpy>=2"]
 # ///
-"""Evaluate the finite MAIN certificate using only the skill's standard catalog."""
+"""Evaluate the finite MAIN certificate using only the standard skill catalog."""
 
 from collections import Counter
 from functools import cache
@@ -46,7 +46,7 @@ def take_bounds(supply, hand):
 
 
 def card_totals(weights, tiers):
-    """Both reserve regimes, for one or many weight vectors at once."""
+    """Both reserve regimes; accepts batched weights."""
     rows = [np.sort(weights[..., tier], axis=-1) for tier in tiers]
     market = sum(row[..., -4:].sum(axis=-1) for row in rows)
     extras = np.sort(np.concatenate([row[..., -7:-4] for row in rows], axis=-1), axis=-1)
@@ -67,7 +67,6 @@ def census():
     size = cost_box.sum(axis=1)
     bonuses = np.indices((8,) * 5, dtype=np.int8).reshape(5, -1).T
     purchases = bonuses.sum(axis=1)
-    # Map (common bonus vector, card) to the index of its discounted cost.
     grid = np.zeros((8,) * 5, dtype=np.int16)
     grid[tuple(cost_box.T)] = np.arange(len(cost_box))
     discounted = np.maximum(0, np.array(costs, dtype=np.int8) - bonuses[:, None, :])
@@ -88,7 +87,7 @@ def census():
         for h in box([supply] * 5):
             for g in range(min(5, 10 - sum(h)) + 1):
                 hands += 1
-                # Only take counting, not the fixed catalog, admits arbitrary color permutations.
+                # Take counts permit arbitrary color permutations; the fixed catalog does not.
                 branch = take_bounds(supply, (*sorted(h), g))
                 tree = tuple(map(max, tree, branch))
                 p = payments(h, g)

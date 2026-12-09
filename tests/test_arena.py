@@ -137,7 +137,7 @@ def test_denial_profile_is_explicit_and_closed(profile: str) -> None:
     [
         ({"minimum_visits": 0, "additional_simulations": 0}, "minimum_visits"),
         ({"minimum_visits": 1, "additional_simulations": 0, "extra": 1}, "fields"),
-        # 65537 * 65535 is exactly 2**32 - 1; one more forced visit per choice overflows.
+        # 65537 * 65535 = 2**32 - 1; one more visit per choice overflows.
         ({"minimum_visits": 65537, "additional_simulations": 1}, "uint32"),
     ],
 )
@@ -298,7 +298,7 @@ def test_rule_player_games_replay_from_their_recorded_choices() -> None:
     request = {
         "max_game_plies": 120,
         "start_source": {"kind": "initial_setup"},
-        # Uniform choices reserve with a full hand and claim nobles: CLEANUP keys are exposed.
+        # Uniform play exposes CLEANUP decisions.
         "player_a": {"contract": "sml-uniform-random-policy-v2"},
         "player_b": {"contract": "sml-point-rush-policy-v2", "output_temperature": 1.0},
         "arena_root": 27,
@@ -310,7 +310,6 @@ def test_rule_player_games_replay_from_their_recorded_choices() -> None:
     for pair in value["pairs"]:
         for game in pair["games"]:
             assert game["choice_log_probabilities"] == [None] * len(game["choices"])
-            # Rule players are asked every exposed decision: each recorded choice is one.
             assert len(game["choices"]) == sum(
                 work["main_decisions"] + work["cleanup_decisions"]
                 for work in game["work"].values()

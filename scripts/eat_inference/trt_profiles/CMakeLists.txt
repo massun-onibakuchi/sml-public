@@ -1,4 +1,3 @@
-# Study executable only: installed inference and its engine caches stay untouched.
 cmake_minimum_required(VERSION 3.20)
 project(trt_profiles LANGUAGES C CXX)
 set(CPPSML_BUILD_TESTS OFF CACHE BOOL "" FORCE)

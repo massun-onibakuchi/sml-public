@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <new>
 
-// Exercise the linked WASM libc++ ABI, not just the counter. Allocations can
-// escape an async driver's call, be freed by a different seat, or outlive it.
+// Exercises the linked libc++ ABI: allocations can escape a driver's call, be freed by another
+// seat, or outlive it.
 int main() {
     sml_web::SearchHeap first;
     void* survivor;

@@ -13,19 +13,17 @@
 #include <stdexcept>
 #include <string>
 
-// The root seat's own entry: its exploration, allocation, selection, target and value.
 namespace cppsml::internal {
 
-// A fixed-budget PUCT invocation counts the root entry's inherited visits toward its
-// budget, so a reused root runs only the simulations its predecessor left; Gumbel's
-// sequential halving allocates the invocation's own simulations and takes no credit. The
-// root's proofs come first: they may resolve it or exclude choices from play.
+// Fixed-budget PUCT credits inherited root visits; Gumbel does not. Root proofs run first.
 void SearchWorkerImpl::start_algorithm() {
+    // A memo-served first leaf policy must resume its descent, not finish a root request.
+    stage_ = Stage::Leaf;
     drop_root_simulation();
     prove_root();
     inherited_visits_ = 0;
     if (const auto* puct = std::get_if<PuctSearchConfig>(&config())) {
-        inherited_visits_ = root_->edges.selection_total();  // no simulations in flight
+        inherited_visits_ = root_->edges.selection_total();
         noise_visit_counts_.assign(root_->edges.size(), 0);
         if (cleanup_root_) {
             start_cleanup_allocation();
@@ -38,8 +36,7 @@ void SearchWorkerImpl::start_algorithm() {
     advance();
 }
 
-// Uniform root priors with no Dirichlet draw, and the budget its K choices imply, which
-// configuration validation bounds within uint32.
+// Uniform priors, no Dirichlet; budget fits uint32 by validation.
 void SearchWorkerImpl::start_cleanup_allocation() {
     const std::uint64_t count = root_->edges.size();
     budget_ = static_cast<std::uint32_t>(
@@ -47,10 +44,7 @@ void SearchWorkerImpl::start_cleanup_allocation() {
     selection_priors_.assign(count, 1.0 / static_cast<double>(count));
 }
 
-// The forced phase of an unresolved CLEANUP-allocation root visits the lowest-index
-// least-visited choice below `minimum_visits` aggregate visits, so a fresh root visits its
-// choices in canonical round robin and a reused root continues its inherited allocation.
-// A leaf batch's in-flight simulations count, so a round covers distinct choices.
+// Lowest-index least-visited choice below `minimum_visits`, in-flight included.
 std::optional<std::size_t> SearchWorkerImpl::next_cleanup_forced_action() const {
     if (!cleanup_root_ || root_->resolved) return std::nullopt;
     std::optional<std::size_t> least;
@@ -65,8 +59,7 @@ std::optional<std::size_t> SearchWorkerImpl::next_cleanup_forced_action() const 
     return least;
 }
 
-// The forced simulations an unresolved CLEANUP-allocation root still owes its choices in
-// play, which a fixed budget's credit never covers.
+// Owed forced simulations; fixed-budget credit never covers them.
 std::uint64_t SearchWorkerImpl::cleanup_coverage_deficit() const {
     if (!cleanup_root_ || root_->resolved) return 0;
     std::uint64_t deficit = 0;
@@ -82,8 +75,6 @@ void SearchWorkerImpl::start_gumbel(const GumbelSearchConfig& config) {
     const std::size_t count = root_->edges.size();
     std::size_t eligible = count;
     for (std::size_t action = 0; action < count; ++action) eligible -= excluded(action) ? 1 : 0;
-    // A resolved root considers only its resolved candidate; proven-losing choices are
-    // never considered.
     const std::size_t considered = root_->resolved
         ? 1
         : std::min<std::size_t>({eligible, config.max_considered_candidates, config.simulation_budget});
@@ -95,7 +86,7 @@ void SearchWorkerImpl::start_gumbel(const GumbelSearchConfig& config) {
     const std::uint64_t key = derive64(decision_seed_, "gumbel");
     for (std::size_t action = 0; action < count; ++action) {
         const double uniform = u01(addressed_draw(key, 0, action));
-        schedule_.z[action] = (*root_->logits)[action] - std::log(-std::log(uniform));
+        schedule_.z[action] = root_->logits[action] - std::log(-std::log(uniform));
     }
     if (root_->resolved) {
         ranking = {root_->resolved->action};
@@ -171,10 +162,8 @@ std::size_t SearchWorkerImpl::next_forced_action() {
     return action;
 }
 
-// A complete allocation ends its phase. Halving happens here, once the phase's final
-// backup has landed, so the retained set is ranked on the same statistics a synchronous
-// implementation would see -- and so the last phase still halves when its allocation
-// exactly spends the budget.
+// Halve only after the phase's final backup, so ranking matches a synchronous run and the last
+// phase still halves.
 void SearchWorkerImpl::close_completed_phase() {
     if (schedule_.exhaustive || schedule_.remainder) return;
     if (schedule_.repetition != schedule_.allocation) return;
@@ -192,8 +181,7 @@ void SearchWorkerImpl::close_completed_phase() {
 }
 
 void SearchWorkerImpl::finalize() {
-    // A resolved root's selection and value need no prior-weighted estimate, which a
-    // resolved candidate with an underflowed prior would leave undefined.
+    // Resolved: an underflowed prior would leave a prior-weighted estimate undefined.
     const std::size_t selected =
         root_->resolved ? root_->resolved->action : verify_selection(select_root_action());
     selected_choice_ = root_->choices[selected];
@@ -216,14 +204,12 @@ void SearchWorkerImpl::finalize() {
     }
 }
 
-// An unresolved root's selection; a choice excluded as proven losing is never selected.
 std::size_t SearchWorkerImpl::select_root_action() const {
     if (!cleanup_root_) return is_puct() ? select_puct_action() : select_gumbel_action();
     return greatest_index(visited_q(*root_, root_mask()));
 }
 
-// Should no eligible choice have a visit, the one the evaluator prefers (greatest logit)
-// is selected.
+// No visited eligible choice: greatest logit.
 std::size_t SearchWorkerImpl::select_puct_action() const {
     std::vector<std::uint64_t> counts = effective_puct_counts(*root_, noise_visit_counts_);
     if (excludes_losing_) {
@@ -235,7 +221,7 @@ std::size_t SearchWorkerImpl::select_puct_action() const {
                 continue;
             }
             visited = visited || counts[action] != 0;
-            if (!preferred || (*root_->logits)[action] > (*root_->logits)[*preferred]) preferred = action;
+            if (!preferred || root_->logits[action] > root_->logits[*preferred]) preferred = action;
         }
         if (!visited) return *preferred;
     }
@@ -245,8 +231,6 @@ std::size_t SearchWorkerImpl::select_puct_action() const {
     return sample_categorical(distribution, derive64(decision_seed_, "visit-selection"));
 }
 
-// The greatest halving score among active choices tied for most invocation-local visits;
-// with every active choice excluded, the greatest halving score among the rest.
 std::size_t SearchWorkerImpl::select_gumbel_action() const {
     const std::vector<double> scores = halving_scores(
         *root_, schedule_.z, std::get<GumbelSearchConfig>(config()).improvement_scale, root_mask());
@@ -266,13 +250,8 @@ std::size_t SearchWorkerImpl::select_gumbel_action() const {
     return *selected;
 }
 
-// A resolved root's target marks every candidate attaining its exact value, which
-// `policy_distribution` spreads evenly: each is optimal, the completed-Q transform would
-// otherwise credit every unvisited candidate with that value, and a canonical favourite
-// would teach an arbitrary order. A proven root teaches its certified choice, the one win
-// its proof establishes. An unresolved PUCT root teaches every root visit, noise-attributed
-// ones included; effective counts govern only behavior and the value. Excluded
-// proven-losing choices get no mass.
+// Resolved root: every candidate attaining its exact value, evenly. Proven root: its certified
+// win. Unresolved PUCT: all root visits, noise included. Excluded choices get no mass.
 std::vector<double> SearchWorkerImpl::root_target() const {
     if (root_->resolved) {
         std::vector<double> target(root_->edges.size());
@@ -300,7 +279,6 @@ std::vector<double> SearchWorkerImpl::root_target() const {
     for (std::size_t action = 0; action < root_->edges.size(); ++action) {
         visits.push_back(excluded(action) ? 0 : root_->edges[action].visits);
     }
-    // Excluded choices may hold every visit: the remaining choices then share the target.
     if (std::all_of(visits.begin(), visits.end(), [](const std::uint64_t count) { return count == 0; })) {
         for (std::size_t action = 0; action < visits.size(); ++action) {
             target.push_back(excluded(action) ? 0.0 : 1.0);
@@ -353,7 +331,6 @@ SearchResult SearchWorkerImpl::make_result(const std::size_t selected) const {
                 / root_->edges[action].visits;
             total += counts[action];
         }
-        // Excluded choices may hold every visit; the evaluator then values the root.
         result.root_value = total == 0 ? root_->evaluator_value
                                        : static_cast<float>(value / static_cast<double>(total));
     } else {

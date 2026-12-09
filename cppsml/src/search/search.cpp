@@ -53,6 +53,16 @@ ValidationResult validate_search_config(const SearchConfig& config) {
                 || !finite_positive(puct->prior_opening->temperature))) {
             return invalid("prior_opening requires a positive cutoff and temperature");
         }
+        if (const auto& calibration = puct->world_leaf_calibration) {
+            if (puct->world_leaves == WorldLeaves::None) {
+                return invalid("world_leaf_calibration requires world_leaves");
+            }
+            if (!std::isfinite(calibration->scale) || !std::isfinite(calibration->bias)
+                || !std::isfinite(calibration->two_plus_bias)
+                || !std::isfinite(calibration->progress_bias)) {
+                return invalid("world_leaf_calibration requires finite coefficients");
+            }
+        }
         if (!std::isfinite(puct->fpu_reduction)) return invalid("fpu_reduction must be finite");
         if (!std::isfinite(puct->move_selection.temperature)
             || puct->move_selection.temperature < 0.0) {
@@ -70,10 +80,10 @@ ValidationResult validate_search_config(const SearchConfig& config) {
                 || puct->root_noise->epsilon > 1.0)) {
             return invalid("root noise parameters are invalid");
         }
-        // A decision has at most `uint16` choices, so every allocation fits a uint32 budget.
         if (puct->cleanup && puct->cleanup->minimum_visits == 0) {
             return invalid("cleanup minimum_visits must be positive");
         }
+        // At most `uint16` choices, so this fits a uint32 budget.
         if (puct->cleanup
             && std::uint64_t{puct->cleanup->minimum_visits}
                         * std::numeric_limits<std::uint16_t>::max()
@@ -100,8 +110,7 @@ ValidationResult validate_open_ended_search(const SearchConfig& config) {
     if (!puct || puct->root_noise || !puct->reuse_tree) {
         return invalid("an open-ended search needs noise-free PUCT with tree reuse");
     }
-    // At most one model simulation per root simulation keeps the model count within the
-    // root count, whatever the open-ended run's length.
+    // Keeps the model count within the root count for any open-ended length.
     if (puct->model_simulations > puct->simulation_budget) {
         return invalid("an open-ended search runs at most one model simulation per root simulation");
     }
@@ -145,8 +154,16 @@ void SearchWorker::begin_open_ended(
     impl_->begin_open_ended(root, decision_seed, turn_ordinal, stop, root_visit_limit, limit);
 }
 
+void SearchWorker::set_belief(std::vector<ConcealedBelief> belief) {
+    impl_->set_belief(std::move(belief));
+}
+
 std::span<const SearchEvaluationInput> SearchWorker::pending() const {
     return impl_->pending();
+}
+
+std::span<const float> SearchWorker::recalled_policy(const PlayerView& view) const {
+    return impl_->recalled_policy(view);
 }
 
 void SearchWorker::supply(const std::span<SearchEvaluation> evaluations) {
@@ -169,7 +186,7 @@ std::uint64_t SearchWorker::calls() const { return impl_->calls(); }
 
 SearchEvaluationBatch::SearchEvaluationBatch(const std::size_t capacity) {
     workers_.reserve(capacity);
-    offsets_.reserve(capacity + 1);
+    offsets_.reserve(capacity);
     inputs_.reserve(capacity);
 }
 
@@ -177,11 +194,16 @@ void SearchEvaluationBatch::add_pending(SearchWorker& worker) {
     const std::span<const SearchEvaluationInput> pending = worker.pending();
     if (pending.empty()) return;
     workers_.push_back(&worker);
-    for (const SearchEvaluationInput& input : pending) inputs_.push_back(input);
-    offsets_.push_back(inputs_.size());
+    offsets_.push_back(add(pending));
 }
 
-bool SearchEvaluationBatch::empty() const { return workers_.empty(); }
+std::size_t SearchEvaluationBatch::add(const std::span<const SearchEvaluationInput> inputs) {
+    const auto begin = inputs_.size();
+    for (const auto& input : inputs) inputs_.push_back(input);
+    return begin;
+}
+
+bool SearchEvaluationBatch::empty() const { return inputs_.empty(); }
 
 void SearchEvaluationBatch::evaluate(SearchEvaluator& evaluator, TaskPool* pool) {
     if (empty()) return;
@@ -202,7 +224,7 @@ void SearchEvaluationBatch::supply(std::vector<SearchEvaluation> evaluations, Ta
     }
     const auto install = [&](const std::size_t worker) {
         workers_[worker]->supply(std::span<SearchEvaluation>(evaluations).subspan(
-            offsets_[worker], offsets_[worker + 1] - offsets_[worker]));
+            offsets_[worker], workers_[worker]->pending().size()));
     };
     if (pool) {
         pool->for_each(workers_.size(), install);
@@ -210,7 +232,7 @@ void SearchEvaluationBatch::supply(std::vector<SearchEvaluation> evaluations, Ta
         for (std::size_t worker = 0; worker < workers_.size(); ++worker) install(worker);
     }
     workers_.clear();
-    offsets_.resize(1);
+    offsets_.clear();
     inputs_.clear();
 }
 

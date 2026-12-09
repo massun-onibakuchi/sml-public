@@ -117,7 +117,7 @@ def _evaluate_eat_onnx_flat(
 ):
     if batch_size == 0 or candidate_width == 0:
         raise ValueError("EAT ONNX batch dimensions must be positive")
-    layout = dict(EAT_LAYOUT)
+    layout = _EAT_LAYOUT
     entities, width = layout["entity_count"], layout["entity_width"]
     expected = (
         (entity_tokens.shape[0], batch_size * entities * width, "entity_tokens"),
@@ -153,7 +153,6 @@ def _evaluate_eat_onnx_flat(
     cdef bytes library_bytes = runtime_library_path.encode("utf-8")
     cdef string native_graph = graph_bytes
     cdef string native_library = library_bytes
-    import numpy as np
     policy = np.empty((batch_size, candidate_width), dtype=np.float32)
     wdl = np.empty((batch_size, 3), dtype=np.float32)
     values = np.empty(batch_size, dtype=np.float32)

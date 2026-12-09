@@ -28,9 +28,9 @@ void erase_unknown(State& state, const std::uint16_t card) {
 }
 
 bool buys(const TurnChoice& choice) {
-    return choice.phase == DecisionPhase::Main
-        && (choice.primary.family == PrimaryFamily::BuyVisible
-            || choice.primary.family == PrimaryFamily::BuyReserved);
+    if (!choice.is_main()) return false;
+    const PrimaryFamily family = choice.family();
+    return family == PrimaryFamily::BuyVisible || family == PrimaryFamily::BuyReserved;
 }
 
 }  // namespace
@@ -87,14 +87,14 @@ LevelKey level_key(const ProofNode& node) {
 
     for (const auto& card : state.market_card_ids) key.bytes[at++] = card.value_or(kAbsent);
     for (const auto& p : seated(state)) {
-        // Bank = supply - hands; purchases = sum of bonuses, at every phase.
-        // 3 noble bits, 8 prestige, 5 x 7 bonuses (at most 90 cards), 6 x 3 tokens.
+        // 3 noble bits, 8 prestige, 5 x 7 bonuses, 6 x 3 tokens; bank and purchases are
+        // derivable.
         std::uint64_t counts = (static_cast<unsigned>(p.noble_count) << 8) | byte_of(p.prestige);
         for (const auto b : p.bonuses) counts = (counts << 7) | b;
         for (const auto t : p.tokens) counts = (counts << 3) | t;
         word(counts);
         for (const auto& r : p.reserves) {
-            // 0 empty, 1..3 unknown tier; otherwise ID fixes tier, but not visibility.
+            // 0 empty, 1..3 unknown tier, else ID and concealment.
             key.bytes[at++] = !r ? 0 : !r->card_id ? r->tier
                 : static_cast<std::uint8_t>(4 + 2 * *r->card_id + r->concealed);
         }
@@ -110,8 +110,8 @@ ProofKey proof_key(const ProofNode& node) {
 }
 
 std::uint64_t ProofKey::hash() const noexcept {
-    // Equality also checks the detached context. A common local key in another
-    // context may share a bucket but never a move.
+    // Equality also checks the detached context: same local key, different context, never
+    // shares a move.
     return local.hash();
 }
 
@@ -172,33 +172,29 @@ void ProofGame::choices(const ProofNode& node, std::vector<TurnChoice>& choices)
     if (node.kind == ProofNodeKind::Cleanup || knows_own_reserves(state, actor)) {
         detail::legal_choices(node.decision, *catalog_, choices);
     } else {
-        // Only a concealed purchase reads an identity, and a forced pass is legal exactly
-        // where no primary exists: one placeholder world generates every other choice.
+        // Only a concealed purchase reads an identity, and pass legality is world-independent
+        // here: one placeholder world serves.
         Decision world{state, DecisionPhase::Main};
         fill_concealed(world.state, actor, *catalog_);
         detail::legal_choices(world, *catalog_, choices);
         std::erase_if(choices, [&](const TurnChoice& choice) {
-            return choice.primary.family == PrimaryFamily::PassForced
-                || (choice.primary.family == PrimaryFamily::BuyReserved
-                    && !state.players[actor].reserves[*choice.primary.reserve_slot]->card_id);
+            const PrimaryFamily family = choice.family();
+            return family == PrimaryFamily::PassForced
+                || (family == PrimaryFamily::BuyReserved
+                    && !state.players[actor].reserves[*choice.reserve_slot()]->card_id);
         });
         if (choices.empty() && pass_legal(state)) {
-            TurnChoice pass;
-            pass.phase = DecisionPhase::Main;
-            pass.primary.family = PrimaryFamily::PassForced;
-            pass.eligible_nobles =
-                detail::eligible_noble_mask(state, *catalog_, state.players[actor].bonuses);
-            choices.push_back(std::move(pass));
+            choices.push_back(TurnChoice::pass_forced(
+                detail::eligible_noble_mask(state, *catalog_, state.players[actor].bonuses)));
         }
         if (actor != prover_) concealed_purchases(state, choices);
     }
     ordered(choices);
 }
 
-// With no public primary, a pass is legal in the worlds where every concealed reserve of
-// the actor is unaffordable. The other seat passes when some world allows it (its slots
-// of each tier fit among that tier's unaffordable unknown cards; other seats' slots take
-// the rest); the prover only when every world does, since it cannot tell them apart.
+// No public primary: a pass is legal where every concealed reserve is unaffordable. Another
+// seat passes if some world allows it; the prover only if every world does (it cannot tell them
+// apart).
 bool ProofGame::pass_legal(const State& state) const {
     const std::uint8_t actor = state.current_player;
     const PlayerState& player = state.players[actor];
@@ -221,15 +217,13 @@ bool ProofGame::pass_legal(const State& state) const {
     return true;
 }
 
-// Every purchase of another seat's concealed reserve under each identity the slot may
-// hold: any unknown card of its tier, since the other concealed cards can always take
-// the rest. Each is the engine's reserved purchase of that card: every payment, and the
-// nobles its bonus makes eligible.
+// Each identity the slot may hold: any unknown tier card (other concealed cards take the rest).
+// Every payment and eligible noble.
 void ProofGame::concealed_purchases(const State& state, std::vector<TurnChoice>& choices) {
     const std::uint8_t actor = state.current_player;
     const PlayerState& player = state.players[actor];
     for (std::size_t slot = 0; slot < player.reserves.size(); ++slot) {
-        const std::optional<Reserve>& reserve = player.reserves[slot];
+        const auto& reserve = player.reserves[slot];
         if (!reserve || reserve->card_id) continue;
         for (const std::uint16_t id : state.unknown_card_ids) {
             const Card& card = catalog_->card(id);
@@ -237,43 +231,36 @@ void ProofGame::concealed_purchases(const State& state, std::vector<TurnChoice>&
             detail::payment_variants(player, card, payments_);
             std::array<std::uint8_t, kGemColorCount> bonuses = player.bonuses;
             ++bonuses[static_cast<std::size_t>(card.bonus)];
+            const std::uint8_t eligible = detail::eligible_noble_mask(state, *catalog_, bonuses);
             for (const auto& payment : payments_) {
-                TurnChoice& choice = choices.emplace_back();
-                choice.phase = DecisionPhase::Main;
-                choice.primary.family = PrimaryFamily::BuyReserved;
-                choice.primary.source_tier = reserve->tier;
-                choice.primary.target_card_id = id;
-                choice.primary.payment = payment;
-                choice.primary.reserve_owner = actor;
-                choice.primary.reserve_slot = static_cast<std::uint8_t>(slot);
-                choice.eligible_nobles = detail::eligible_noble_mask(state, *catalog_, bonuses);
+                choices.push_back(TurnChoice::buy_reserved(
+                    reserve->tier, actor, static_cast<std::uint8_t>(slot), id, payment, eligible));
             }
         }
     }
 }
 
-// Purchases first, the most prestige (a reachable noble counted) first, then
-// reservations of the most valuable cards, then everything else; CLEANUP claims first.
-// Ties keep canonical order, so the order is a function of the choice set.
+// Purchases by prestige (reachable noble counted), reservations by value, rest; CLEANUP claims
+// first. Ties keep canonical order.
 void ProofGame::ordered(std::vector<TurnChoice>& choices) {
     order_.clear();
     for (std::size_t index = 0; index < choices.size(); ++index) {
         const TurnChoice& choice = choices[index];
         std::uint32_t rank = 0;
-        if (choice.phase == DecisionPhase::Cleanup) {
-            rank = choice.noble_slot ? 0 : 1;
+        if (choice.is_cleanup()) {
+            rank = choice.noble_slot() ? 0 : 1;
         } else {
-            const Primary& primary = choice.primary;
-            const std::uint32_t prestige =
-                primary.target_card_id ? catalog_->card(*primary.target_card_id).prestige : 0U;
+            const PrimaryFamily family = choice.family();
+            const auto card_id = choice.target_card_id();
+            const std::uint32_t prestige = card_id ? catalog_->card(*card_id).prestige : 0U;
             if (buys(choice)) {
-                rank = 16 - prestige - (choice.eligible_nobles == 0 ? 0U : 3U);
-            } else if (primary.family == PrimaryFamily::ReserveVisible) {
+                rank = 16 - prestige - (choice.eligible_nobles() == 0 ? 0U : 3U);
+            } else if (family == PrimaryFamily::ReserveVisible) {
                 rank = 32 - prestige;
-            } else if (primary.family == PrimaryFamily::ReserveBlind) {
+            } else if (family == PrimaryFamily::ReserveBlind) {
                 rank = 40;
             } else {
-                rank = 48 + static_cast<std::uint32_t>(primary.family);
+                rank = 48 + static_cast<std::uint32_t>(family);
             }
         }
         order_.emplace_back(rank, index);
@@ -289,6 +276,8 @@ void ProofGame::ordered(std::vector<TurnChoice>& choices) {
 void ProofGame::complete_step(TurnStep step, ProofNode& out) const {
     out.draw.reset();
     out.cleanup_count = 0;
+    out.forced_return.fill(0);
+    out.forced_noble.reset();
     out.terminal = step.terminal;
     out.decision = std::move(step.decision);
     if (step.terminal) {
@@ -304,15 +293,15 @@ void ProofGame::after_choice(const ProofNode& node, const TurnChoice& choice, Pr
         complete_step(apply_cleanup(node.decision, choice, max_game_plies_, *catalog_), out);
         return;
     }
-    // A concealed purchase names its card: apply it where the actor holds that card.
     std::optional<Decision> revealed;
-    const Primary& primary = choice.primary;
-    if (primary.family == PrimaryFamily::BuyReserved
-        && !node.decision.state.players[node.actor()].reserves[*primary.reserve_slot]->card_id) {
-        revealed = node.decision;
-        revealed->state.players[node.actor()].reserves[*primary.reserve_slot]->card_id =
-            primary.target_card_id;
-        erase_unknown(revealed->state, *primary.target_card_id);
+    if (choice.family() == PrimaryFamily::BuyReserved) {
+        const std::uint8_t slot = *choice.reserve_slot();
+        if (!node.decision.state.players[node.actor()].reserves[slot]->card_id) {
+            revealed = node.decision;
+            const std::uint16_t card = *choice.target_card_id();
+            revealed->state.players[node.actor()].reserves[slot]->card_id = card;
+            erase_unknown(revealed->state, card);
+        }
     }
     MainOutcome outcome =
         apply_main(revealed ? *revealed : node.decision, choice, max_game_plies_, *catalog_);
@@ -320,6 +309,9 @@ void ProofGame::after_choice(const ProofNode& node, const TurnChoice& choice, Pr
         out.kind = ProofNodeKind::Terminal;
         out.terminal = outcome.terminal;
         out.draw.reset();
+        out.cleanup_count = 0;
+        out.forced_return.fill(0);
+        out.forced_noble.reset();
         out.decision.phase = DecisionPhase::Main;
         out.decision.state = std::move(outcome.state);
         return;
@@ -331,7 +323,7 @@ void ProofGame::after_choice(const ProofNode& node, const TurnChoice& choice, Pr
     const bool observed = outcome.draw->kind == DrawKind::Refill
         || (outcome.draw->owner == prover_ && knowledge_ == ProverKnowledge::OwnView);
     if (!observed) {
-        // Every card yields the same observation once its identity is concealed again.
+        // Every card yields the same observation once re-concealed.
         const std::uint16_t card = outcome.outcome_card_ids.front();
         complete_step(resolve_main(std::move(outcome), card, max_game_plies_, *catalog_), out);
         return;
@@ -340,6 +332,8 @@ void ProofGame::after_choice(const ProofNode& node, const TurnChoice& choice, Pr
     out.terminal.reset();
     out.draw = outcome.draw;
     out.cleanup_count = outcome.cleanup_count;
+    out.forced_return = outcome.forced_return;
+    out.forced_noble = outcome.forced_noble;
     out.decision.phase = DecisionPhase::Main;
     out.decision.state = std::move(outcome.state);
 }
@@ -355,6 +349,8 @@ void ProofGame::after_outcome(const ProofNode& node, const std::uint16_t card, P
     outcome.state = node.decision.state;
     outcome.draw = node.draw;
     outcome.cleanup_count = node.cleanup_count;
+    outcome.forced_return = node.forced_return;
+    outcome.forced_noble = node.forced_noble;
     complete_step(resolve_main(std::move(outcome), card, max_game_plies_, *catalog_), out);
 }
 

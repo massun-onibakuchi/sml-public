@@ -27,7 +27,7 @@ void append_decimal(std::string& out, const std::uint64_t value) {
     out.append(digits.data(), result.ptr);
 }
 
-// Reuse address storage across rows; bytes are the canonical JSON of the v1 law.
+// Bytes: canonical JSON of `sml-cache-sampling-v1` addresses.
 class Addresses {
 public:
     explicit Addresses(const std::uint64_t seed) : seed_(std::to_string(seed)) {
@@ -158,7 +158,7 @@ void select_retained_rows(
     if (*row_budget < anchors.size()) {
         throw std::invalid_argument("split row_budget is below the number of retained games");
     }
-    // Mark anchors separately from other eligible rows without another row-sized buffer.
+    // Anchors marked 2, avoiding another row buffer.
     for (const auto& [game, anchor] : anchors) retain[anchor.index] = 2;
     const std::size_t fill_budget = static_cast<std::size_t>(*row_budget) - anchors.size();
     std::vector<RankedRow> fill;
@@ -173,7 +173,6 @@ void select_retained_rows(
     if (!fill_budget) return;
     const auto less = [&](const RankedRow& left, const RankedRow& right) {
         const auto a = left.index, b = right.index;
-        // Original index preserves the stable Python ordering of duplicate identities.
         return std::tie(left.rank, start_coordinate[a], orientation[a], decision_ordinal[a], a)
             < std::tie(right.rank, start_coordinate[b], orientation[b], decision_ordinal[b], b);
     };
@@ -200,8 +199,7 @@ void assign_split_groups(
         append_decimal(digits, start_coordinate[index]);
         splendor::Sha256 hash = address;
         const splendor::Sha256::Digest digest = hash.update(digits).update(suffix).finish();
-        // The digest as a big-endian integer modulo `total`, word by word: `total` stays
-        // below 2^34, so each step fits 64 bits.
+        // `total` < 2^34, so each step fits 64 bits.
         std::uint64_t remainder = 0;
         for (const std::uint32_t word : digest) {
             remainder = ((remainder << 16U) | (word >> 16U)) % total;

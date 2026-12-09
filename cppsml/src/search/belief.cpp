@@ -18,7 +18,6 @@ bool assigned(const Allocation& allocation, const std::uint8_t seat, const std::
     });
 }
 
-// The public unknown cards of `tier` no hidden identity holds yet, ascending.
 CardSet unassigned_pool(const State& state, const std::uint8_t tier,
                         const Allocation& allocation, const Catalog& catalog) {
     auto pool = world_deck(state.unknown_card_ids & catalog.card_ids_for_tier(tier), allocation);
@@ -26,10 +25,39 @@ CardSet unassigned_pool(const State& state, const std::uint8_t tier,
     return pool;
 }
 
-// Draws every concealed reserve `allocation` does not assign yet, in seat then slot order,
-// each with the cursor's next draw.
+// Proportional to weight, uniform when all weights are zero.
+std::uint16_t pick_card(const CardSet& pool, const std::array<float, kCardCount>* weight,
+                        const std::uint64_t word) {
+    if (weight) {
+        double total = 0.0;
+        for (const std::uint16_t card : pool) total += std::max(0.0F, (*weight)[card]);
+        if (total > 0.0) {
+            double cursor = u01(word) * total;
+            std::uint16_t last = pool.front();
+            for (const std::uint16_t card : pool) {
+                const double mass = std::max(0.0F, (*weight)[card]);
+                if (mass <= 0.0) continue;
+                last = card;
+                if (cursor < mass) return card;
+                cursor -= mass;
+            }
+            return last;  // rounding past the last weighted card
+        }
+    }
+    return pool[uniform_index(pool.size(), word)];
+}
+
+const std::array<float, kCardCount>* belief_of(
+    std::span<const ConcealedBelief> belief, const std::uint8_t seat, const std::uint8_t slot) {
+    for (const ConcealedBelief& entry : belief) {
+        if (entry.seat == seat && entry.slot == slot) return &entry.weight;
+    }
+    return nullptr;
+}
+
 void draw_unassigned(
     const State& state,
+    std::span<const ConcealedBelief> belief,
     const DrawCursor& draws,
     const Catalog& catalog,
     Allocation& allocation) {
@@ -39,10 +67,8 @@ void draw_unassigned(
             const auto& reserve = reserves[slot];
             if (!reserve || !reserve->concealed || assigned(allocation, seat, slot)) continue;
             const auto pool = unassigned_pool(state, reserve->tier, allocation, catalog);
-            const auto size = pool.size();
-            const std::size_t pick = std::min<std::size_t>(
-                size - 1, static_cast<std::size_t>(static_cast<double>(size) * u01(draws.next())));
-            allocation.push_back(HiddenCard{seat, slot, pool[pick], false});
+            const std::uint16_t card = pick_card(pool, belief_of(belief, seat, slot), draws.next());
+            allocation.push_back(HiddenCard{seat, slot, card, false});
         }
     }
 }
@@ -77,25 +103,26 @@ bool holds_fixed(const Allocation& allocation) {
 void draw_root_world(
     const Decision& public_decision,
     const Allocation& secrets,
+    const std::span<const ConcealedBelief> belief,
     const DrawCursor& draws,
     const Catalog& catalog,
     Allocation& allocation) {
     allocation = secrets;
-    draw_unassigned(public_decision.state, draws, catalog, allocation);
+    draw_unassigned(public_decision.state, belief, draws, catalog, allocation);
 }
 
 void draw_public_world(
     const Decision& public_decision,
     const std::uint8_t root_seat,
     const double quantile,
+    const std::span<const ConcealedBelief> belief,
     const DrawCursor& draws,
     const Catalog& catalog,
     Allocation& allocation) {
     allocation.clear();
     const State& state = public_decision.state;
     const auto& reserves = state.players[root_seat].reserves;
-    // The joint identity's index in the mixed-radix enumeration whose j-th digit picks the
-    // j-th concealed reserve's card among its tier's cards the earlier digits left.
+    // Mixed radix: digit j picks reserve j's card among the tier cards left by earlier digits.
     double count = 1.0;
     std::array<std::size_t, kReserveSlotsPerPlayer> radix{};
     std::array<std::uint8_t, kTierCount> taken{};
@@ -116,7 +143,7 @@ void draw_public_world(
         if (digit >= pool.size()) throw std::logic_error("a stratified identity is out of range");
         allocation.push_back(HiddenCard{root_seat, slot, pool[digit], false});
     }
-    draw_unassigned(state, draws, catalog, allocation);
+    draw_unassigned(state, belief, draws, catalog, allocation);
 }
 
 void seat_view(
@@ -130,6 +157,23 @@ void seat_view(
         if (card == kNoCard) continue;
         view.state.players[actor].reserves[slot]->card_id = card;
         view.state.unknown_card_ids.erase(card);
+    }
+}
+
+void world_view(
+    const Decision& public_decision,
+    const Allocation& allocation,
+    Decision& view,
+    const bool clear_other_concealed) {
+    view = public_decision;
+    const std::uint8_t actor = view.state.current_player;
+    for (const HiddenCard& hidden : allocation) {
+        auto& reserve = *view.state.players[hidden.seat].reserves[hidden.slot];
+        reserve.card_id = hidden.card;
+        if (clear_other_concealed && hidden.seat != actor) {
+            reserve.concealed = false;
+        }
+        view.state.unknown_card_ids.erase(hidden.card);
     }
 }
 

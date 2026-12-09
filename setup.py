@@ -14,6 +14,7 @@ from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
 
 import cmake
+import ninja
 import numpy
 import splendor_game
 
@@ -29,9 +30,10 @@ class NativeBuildExt(build_ext):
             "CC", "CXX", "CPPFLAGS", "CFLAGS", "CXXFLAGS", "ARCHFLAGS", "MACOSX_DEPLOYMENT_TARGET",
         )}
         identity = json.dumps([str(prefix), sys.executable, toolchain], sort_keys=True).encode()
-        build = ROOT / "build" / ("cppsml-python-" + hashlib.sha256(identity).hexdigest()[:12])
+        build = ROOT / "build" / ("cppsml-python-ninja-" + hashlib.sha256(identity).hexdigest()[:12])
         args = [
             "-S", str(ROOT / "cppsml"), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+            "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={Path(ninja.BIN_DIR) / 'ninja'}",
             "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DCPPSML_BUILD_TESTS=OFF",
             "-DCPPSML_USE_INSTALLED_GAME=ON", f"-DCMAKE_PREFIX_PATH={prefix}",
             f"-DCPPSML_PYTHON_SOURCE={Path(source).resolve()}",

@@ -3,11 +3,12 @@
 #include "splendor/seed.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/policy/action_law.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 #include "cppsml/common/partition.hpp"
 
 #include "cppsml/common/task_pool.hpp"
+#include "cppsml/search/belief_tracker.hpp"
 #include "cppsml/search/worker.hpp"
 
 #include <algorithm>
@@ -19,35 +20,32 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace cppsml {
 namespace {
 
-// One orientation episode, addressed exactly as it is when episodes run one at a time.
 struct Job {
     std::size_t index;
     std::size_t group_id() const { return index / kPlayerCount; }
     std::uint8_t orientation() const { return static_cast<std::uint8_t>(index % kPlayerCount); }
 };
 
-// One concurrently advanced episode, with private search worker, seeds, and tree.
-// Shared evaluator batch composition can still change per-row floating-point values.
+// Private worker, seeds and tree; shared batch composition can still change floats.
 struct Slot {
-    std::optional<Job> job;
+    std::optional<Job> job{};
     SearchWorker worker;
-    Decision decision;
-    detail::EpisodeSeeds seeds;
+    Decision decision{};
+    detail::EpisodeSeeds seeds{};
     std::uint32_t decision_ordinal{};
     bool searching{};
     bool full_search{true};
-    // The claimed episode's records so far, handed to the sink when it finishes.
-    std::vector<SelfPlayDecisionRecord> records;
+    std::vector<SelfPlayDecisionRecord> records{};
+    std::unique_ptr<BeliefTracker> tracker{};
+    std::span<const SearchEvaluationInput> tracker_rows{};
 };
 
-// The fast search of `full` under `cap`.
 PuctSearchConfig fast_search_config(const PuctSearchConfig& full, const PlayoutCap& cap) {
     PuctSearchConfig fast = full;
     fast.simulation_budget = cap.simulation_budget;
@@ -64,18 +62,20 @@ public:
         const std::uint32_t max_game_plies,
         const SearchConfig& search_config,
         const std::optional<PlayoutCap>& playout_cap,
+        const std::optional<SearchBeliefConfig>& belief,
         std::shared_ptr<SearchEvaluator> evaluator,
         const std::uint64_t execution_root,
         std::span<const EpisodeStart> starts,
         const std::size_t group_begin,
         const std::size_t group_end,
-        const std::uint16_t concurrent_games,
+        const SelfPlayExecution execution,
         TaskPool& pool,
         SelfPlayEpisodeSink& sink,
         const std::atomic<bool>& stop)
         : catalog_(catalog),
           max_game_plies_(max_game_plies),
           search_config_(search_config),
+          belief_(belief),
           evaluator_(std::move(evaluator)),
           execution_root_(execution_root),
           starts_(starts),
@@ -84,42 +84,45 @@ public:
           pool_(pool),
           sink_(sink),
           stop_(stop) {
+        worker_options_.defer_world_policy = execution.defer_world_policy;
         if (playout_cap) {
             full_search_probability_ = playout_cap->full_search_probability;
-            fast_search_ =
+            worker_options_.fast_search =
                 fast_search_config(std::get<PuctSearchConfig>(search_config_), *playout_cap);
         }
-        const std::size_t width = std::min<std::size_t>(concurrent_games, end_job_ - next_job_);
+        const std::size_t width = std::min<std::size_t>(execution.concurrent_games, end_job_ - next_job_);
         slots_.reserve(width);
         for (std::size_t slot = 0; slot < width; ++slot) {
-            slots_.push_back(Slot{
-                std::nullopt,
-                make_worker(),
-                Decision{},
-                {},
-                0,
-                false,
-                true,
-                {},
-            });
+            slots_.push_back(Slot{.worker = make_worker()});
         }
     }
 
-    // Plays every claimed episode to its end, or returns early once `stop` is set.
+    // Uncached tracker hypotheses ride the same request as leaves and are folded in first.
     void run() {
         SearchEvaluationBatch batch(slots_.size());
+        struct TrackerSpan { Slot* slot; std::size_t begin, size; };
+        std::vector<TrackerSpan> tracked;
         while (!stop_.load(std::memory_order_relaxed)) {
-            // Slots advance independently; only claims read the shared job order, so they
-            // run afterwards in slot order, exactly as one sequential pass would make them.
+            // Only claims read the shared job order, so they run afterwards in slot order.
             pool_.for_each(slots_.size(), [this](const std::size_t slot) {
                 advance_claimed(slots_[slot]);
             });
+            tracked.clear();
             for (Slot& slot : slots_) {
                 if (!slot.job) advance(slot);
-                batch.add_pending(slot.worker);
+                if (slot.tracker_rows.empty()) {
+                    batch.add_pending(slot.worker);
+                } else {
+                    tracked.push_back({&slot, batch.add(slot.tracker_rows), slot.tracker_rows.size()});
+                }
             }
             if (batch.empty()) break;
-            batch.evaluate(*evaluator_, &pool_);
+            std::vector<SearchEvaluation> evaluations = batch.request(*evaluator_);
+            for (const auto& [slot, begin, size] : tracked) {
+                slot->tracker->update(std::span(evaluations).subspan(begin, size));
+                slot->tracker_rows = {};
+            }
+            batch.supply(std::move(evaluations), &pool_);
         }
     }
 
@@ -127,9 +130,9 @@ private:
     const Catalog& catalog_;
     std::uint32_t max_game_plies_;
     const SearchConfig& search_config_;
-    // Set under a playout cap: the probability of a full turn, and the fast search.
+    std::optional<SearchBeliefConfig> belief_;
     double full_search_probability_{1.0};
-    std::optional<PuctSearchConfig> fast_search_;
+    SearchWorkerOptions worker_options_;
     std::shared_ptr<SearchEvaluator> evaluator_;
     std::uint64_t execution_root_;
     std::span<const EpisodeStart> starts_;
@@ -140,7 +143,6 @@ private:
     SelfPlayEpisodeSink& sink_;
     const std::atomic<bool>& stop_;
 
-    // Runs a slot forward until its search needs an evaluation or no episode remains.
     void advance(Slot& slot) {
         while (true) {
             if (!slot.job && !claim(slot)) return;
@@ -149,12 +151,10 @@ private:
         }
     }
 
-    // Runs a slot's claimed episode forward until its search needs an evaluation or the
-    // episode ends. Touches only the slot and its own job's records.
     void advance_claimed(Slot& slot) {
         while (slot.job) {
+            if (!slot.tracker_rows.empty()) return;
             if (!slot.searching) {
-                // A decision with one legal choice asks no policy and leaves no record.
                 std::vector<TurnChoice> choices;
                 if (const std::optional<TerminalFacts> terminal = detail::play_forced(
                         slot.decision, choices, slot.seeds, max_game_plies_, catalog_)) {
@@ -169,12 +169,15 @@ private:
         }
     }
 
-    // A playout-capped turn draws its class from the turn seed, so a turn's MAIN and
-    // CLEANUP share it; without a cap every search is full.
+    // MAIN and CLEANUP share the turn seed's class.
     void begin_search(Slot& slot) {
         const PlayerView root = observe_actor(slot.decision);
         const std::uint64_t decision_seed = slot.seeds.decision(slot.decision);
-        slot.full_search = !fast_search_
+        if (slot.tracker) {
+            slot.worker.set_belief(slot.tracker->belief(
+                slot.decision, slot.decision.state.current_player, belief_->floor));
+        }
+        slot.full_search = !worker_options_.fast_search
             || u01(derive64(slot.seeds.decision(slot.decision.state), "playout-cap"))
                 < full_search_probability_;
         if (slot.full_search) {
@@ -186,23 +189,38 @@ private:
 
     SearchWorker make_worker() const {
         return SearchWorker(
-            search_config_, max_game_plies_, catalog_, SearchUse::FullResult,
-            {.fast_search = fast_search_});
+            search_config_, max_game_plies_, catalog_, SearchUse::FullResult, worker_options_);
     }
 
     bool claim(Slot& slot) {
         if (next_job_ == end_job_) return false;
         const Job job{next_job_++};
         const auto& start = starts_[job.group_id()];
-        // A fresh worker per episode: no tree, statistics, or reuse state ever crosses games.
+        // Fresh worker per episode: no state crosses games.
         slot.worker = make_worker();
         slot.job = job;
         slot.seeds = internal::addressed_episode_seeds(
             execution_root_, "episode", start.coordinate, job.group_id(), job.orientation());
         slot.decision = Decision{start.state, DecisionPhase::Main};
         slot.decision_ordinal = 0;
+        slot.tracker_rows = {};
+        slot.tracker = belief_
+            ? std::make_unique<BeliefTracker>(
+                  catalog_, max_game_plies_, belief_->temperature, belief_->max_concealed)
+            : nullptr;
         slot.searching = false;
         slot.records.clear();
+        if (start.first_choice) {
+            // A fork plays its counterfactual unsearched and unrecorded; the next decision
+            // starts the rows.
+            const std::vector<TurnChoice> choices =
+                decision_choices(slot.decision, max_game_plies_, catalog_);
+            if (const std::optional<TerminalFacts> terminal = detail::play_choice(
+                    slot.decision, find_choice(choices, *start.first_choice), slot.seeds,
+                    max_game_plies_, catalog_)) {
+                finish(slot, *terminal);
+            }
+        }
         return true;
     }
 
@@ -246,20 +264,23 @@ private:
             std::move(result.mean_action_values),
         });
         ++slot.decision_ordinal;
+        if (slot.tracker) observe_choice(slot, result.selected_choice);
         if (const std::optional<TerminalFacts> terminal = detail::play_choice(
                 slot.decision, result.selected_choice, slot.seeds, max_game_plies_, catalog_)) {
             finish(slot, *terminal);
         }
     }
 
-    // The current decision's turn counted from the episode's start state.
     std::uint32_t turn_ordinal(const Slot& slot) const {
         return slot.decision.state.game_ply - starts_[slot.job->group_id()].state.game_ply;
     }
 
-    // An episode whose every decision was forced, possible from a supplied start near
-    // the cap, ends with no record. The terminal decision's ply follows the last turn.
-    // The sink receives the episode at once, so finished records never wait for others.
+    // The worker's model simulations already scored many of these exact actor views.
+    void observe_choice(Slot& slot, const TurnChoice& selected) {
+        slot.tracker_rows = slot.tracker->observe(slot.decision, selected, slot.worker);
+    }
+
+    // An all-forced episode ends with no record.
     void finish(Slot& slot, const TerminalFacts& terminal) {
         const Job job = *slot.job;
         const std::size_t count = slot.records.size();
@@ -277,6 +298,7 @@ private:
             terminal,
         };
         slot.job.reset();
+        slot.tracker_rows = {};
         sink_.finish(job.index, std::move(episode), std::move(slot.records));
         slot.records = {};
     }
@@ -351,27 +373,27 @@ SelfPlayRun::SelfPlayRun(
     const std::string& runtime_library_path,
     const SearchConfig& search_config,
     const std::optional<PlayoutCap>& playout_cap,
+    const std::optional<SearchBeliefConfig>& belief,
     const std::uint64_t execution_root,
     std::vector<EpisodeStart> starts,
-    const std::uint16_t concurrent_games,
-    const std::uint16_t parallel_workers)
+    const SelfPlayExecution execution)
     : catalog_(catalog),
       max_game_plies_(max_game_plies),
       generator_(std::move(generator)),
       runtime_library_path_(runtime_library_path),
       search_config_(search_config),
       playout_cap_(playout_cap),
+      belief_(belief),
       execution_root_(execution_root),
       starts_(std::move(starts)),
-      concurrent_games_(concurrent_games),
-      parallel_workers_(parallel_workers) {
+      execution_(execution) {
     if (starts_.empty() || starts_.size() > std::numeric_limits<std::size_t>::max() / kPlayerCount) {
         throw std::invalid_argument("self-play start count is invalid");
     }
-    if (concurrent_games == 0) {
+    if (execution.concurrent_games == 0) {
         throw std::invalid_argument("self-play concurrent_games must be positive");
     }
-    if (parallel_workers == 0) {
+    if (execution.parallel_workers == 0) {
         throw std::invalid_argument("self-play parallel_workers must be positive");
     }
     if (max_game_plies == 0) {
@@ -389,15 +411,14 @@ SelfPlayRun::SelfPlayRun(
             throw std::invalid_argument("invalid playout cap: " + result.message);
         }
     }
-    // An exclusive evaluator (a CUDA session serializes its Runs) is opened by each worker,
-    // which keeps its inference concurrent with the others'. Workers share any other
-    // evaluator: concurrent calls are safe and parallelism comes from the workers
-    // themselves. An exclusive worker's CPU phase (tree steps, features, backups) would
-    // otherwise run on one thread while its Run waits for it, so each such worker spreads
-    // that phase over its share of the hardware threads.
-    const std::size_t worker_count = std::min<std::size_t>(parallel_workers, starts_.size());
-    cuda_worker_threads_ =
-        std::max<std::size_t>(1, std::thread::hardware_concurrency() / worker_count);
+    if (belief) {
+        if (const ValidationResult result = validate_search_belief(*belief); !result) {
+            throw std::invalid_argument("invalid self-play belief: " + result.message);
+        }
+    }
+    // Each exclusive evaluator gets its share of the process CPU budget. Other sessions share.
+    const std::size_t worker_count = std::min<std::size_t>(execution.parallel_workers, starts_.size());
+    cuda_worker_threads_ = internal::threads_per_worker(worker_count);
     shared_generator_ = open_generator();
 }
 
@@ -410,7 +431,7 @@ void SelfPlayRun::run(SelfPlayEpisodeSink& sink, const std::atomic<bool>& stop) 
 
     internal::run_index_partitions(
         starts_.size(),
-        parallel_workers_,
+        execution_.parallel_workers,
         [&](const std::size_t worker,
             const std::size_t group_begin,
             const std::size_t group_end) {
@@ -425,12 +446,13 @@ void SelfPlayRun::run(SelfPlayEpisodeSink& sink, const std::atomic<bool>& stop) 
                 max_game_plies_,
                 search_config_,
                 playout_cap_,
+                belief_,
                 evaluator,
                 execution_root_,
                 starts_,
                 group_begin,
                 group_end,
-                concurrent_games_,
+                execution_,
                 pool,
                 sink,
                 stop);

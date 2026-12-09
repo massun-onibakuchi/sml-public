@@ -1,20 +1,20 @@
-"""Colab session monitor: arms on the Colab CLI or a session wrapper; probes `colab sessions`.
-
-An authoritative empty listing stays silent. Lifecycle and adapters: `resource_monitor`.
-"""
+"""Colab CLI or session-wrapper activity arms the `colab sessions` probe. An authoritative empty
+listing stays silent."""
 
 from __future__ import annotations
 
 import re
+import sys
 import tempfile
 from pathlib import Path
 
-from resource_monitor import Observation, ProviderCli, ResourceMonitor
+from resource_monitor import PROBE_FAILED, Observation, ProviderCli, ResourceMonitor
 from shell_invocations import invocations
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/colab"))
+from session_listing import parse_session_listing
+
 CLI = ProviderCli.group("colab", "colab", timeout_seconds=8)
-NO_ACTIVE_SESSIONS = "[colab] No active sessions found on server."
-# Repository wrappers that create or drive a paid assignment.
 _SESSION_SCRIPTS = ("scripts/colab/runner.py", "scripts/colab/session.py")
 _PYTHON = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
 
@@ -42,7 +42,6 @@ def _is_session_script(path: str) -> bool:
 
 
 def is_colab_activity(command: str) -> bool:
-    """Return whether a shell command invokes the Colab CLI or a session wrapper."""
     for tokens in invocations(command):
         executable = Path(tokens[0]).name
         if executable == "colab" or _is_session_script(tokens[0]):
@@ -55,20 +54,18 @@ def is_colab_activity(command: str) -> bool:
 
 
 def session_probe() -> Observation | None:
-    """Return the server listing (or why it failed); None when Colab reports no sessions."""
+    """None means Colab reported no sessions, not probe failure."""
     result = CLI.call("sessions")
     if isinstance(result, Observation):
         return result
-    if NO_ACTIVE_SESSIONS in result.stdout:
-        return None
+    records = parse_session_listing(result.stdout)
     listing = result.stdout.strip()
-    # Session rows read `[name] <assignment> | Hardware: …`; `[colab] …` rows are CLI notices.
-    keys = frozenset(
-        line.split(" | ", 1)[0]
-        for line in (raw.strip() for raw in listing.splitlines())
-        if line and not line.startswith("[colab]")
-    )
-    return Observation(f"`{CLI.display} sessions` lists:\n{listing}", keys or frozenset({listing}))
+    if records is None:
+        return Observation(f"`{CLI.display} sessions` returned unrecognized output:\n{listing}", frozenset({PROBE_FAILED}))
+    if not records:
+        return None
+    keys = frozenset(record.endpoint for record in records)
+    return Observation(f"`{CLI.display} sessions` lists:\n{listing}", keys)
 
 
 MONITOR = ResourceMonitor(

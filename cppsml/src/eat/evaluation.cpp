@@ -28,7 +28,7 @@ void EatExternalBatch::pack(const std::span<const SearchEvaluationInput> leaves,
         extract_produced_eat_features(leaves[i].view, leaves[i].choices, catalog, rows_[i]);
         row_pointers_[i] = &rows_[i];
     }
-    pack_eat_batch(row_pointers_, {}, *this, [](std::size_t) {});
+    pack_eat_batch(row_pointers_, {}, *this);
 }
 
 std::span<SearchEvaluation> EatExternalBatch::decode(

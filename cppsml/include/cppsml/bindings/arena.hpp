@@ -11,10 +11,8 @@
 
 namespace cppsml::bindings {
 
-// An entrant of `player` with the defaults of every other field: the bridge sets those
-// fields, never the player variant. `selection` is `greedy`, `stage_greedy` or `sampled`;
-// any other name is rejected. The exploration reference holds `null_share` when
-// `has_null_share`.
+// Other fields keep defaults. `selection`: `greedy`, `stage_greedy` or `sampled`. The
+// exploration reference holds `null_share` when `has_null_share`.
 ArenaEntrant make_rule_arena_entrant(const RulePolicy& policy);
 ArenaEntrant make_model_raw_arena_entrant(
     const ActorSource& actor,
@@ -23,28 +21,25 @@ ArenaEntrant make_model_raw_arena_entrant(
     bool has_null_share,
     double null_share,
     const std::optional<SearchProofConfig>& proof);
-ArenaEntrant make_model_search_arena_entrant(const ActorSource& actor, const SearchConfig& search);
+ArenaEntrant make_model_search_arena_entrant(
+    const ActorSource& actor, const SearchConfig& search, const std::optional<SearchBeliefConfig>& belief);
 
-// `validate_arena_player` of the entrant's player, and `validate_clocked_arena_player`
-// for a time-controlled matchup.
+// Clocked matchups also check `validate_clocked_arena_player`.
 ValidationResult validate_entrant(const ArenaEntrant& entrant);
 ValidationResult validate_clocked_entrant(const ArenaEntrant& entrant);
 
-// One matchup: its entrants play `start_count` starts in every seat rotation under
-// `arena_root`. A null `selected_state_stream` plays initial setups; otherwise the stream
-// supplies the `arena-start` selection from a population of `state_count` supplied
-// states. The rest is `ArenaMatchup`'s.
+// Null `selected_state_stream` plays initial setups; otherwise it supplies the `arena-start`
+// selection over `state_count` states.
 struct ArenaMatchupRequest {
     std::vector<ArenaEntrant> entrants;
     std::uint64_t arena_root{};
     std::uint64_t start_count{};
     void* selected_state_stream{};
     std::uint64_t state_count{};
-    bool privileged{};
     std::optional<ArenaClock> clock{};
+    bool record_choices{true};
 };
 
-// Plays every matchup in one `run_arenas_from_starts` run; results in matchup order.
 std::vector<std::vector<ArenaStartResult>> run_arenas(
     const std::string& catalog_path,
     std::uint32_t max_game_plies,
@@ -53,18 +48,12 @@ std::vector<std::vector<ArenaStartResult>> run_arenas(
     std::uint16_t concurrent_games,
     std::uint16_t parallel_workers);
 
-// `ArenaPlayerWork` field names, in the order `write_arena_games` writes them.
+// In `write_arena_games` order.
 std::vector<std::string> arena_work_fields();
 
 
-// One matchup's games as flat caller-owned columns, in start and rotation order (start
-// `s`'s game of rotation `r` at row `N * s + r` of an N-player matchup):
-// `count_arena_games` sizes the ragged choice columns, the caller allocates,
-// `write_arena_games` copies. `result` and `work` hold N entries per game by player,
-// `work` each player's fields in `arena_work_fields` order; physical-seat facts hold
-// `kPlayerCount` entries per game. `choice_offsets` holds `games + 1`
-// offsets into the choice columns; `key_offsets` holds `choices + 1` byte offsets into
-// `keys`. A choice without a behavior log-probability has `has_log_probability` 0.
+// `count_arena_games` sizes, caller allocates, `write_arena_games` copies. Row `N * s + r`;
+// `result`/`work` by player; `key_offsets` are byte offsets into `keys`.
 struct ArenaGameCounts {
     std::size_t choices{};
     std::size_t key_bytes{};
@@ -89,13 +78,8 @@ ArenaGameCounts count_arena_games(const std::vector<ArenaStartResult>& starts);
 void write_arena_games(
     const std::vector<ArenaStartResult>& starts, const ArenaGameColumns& columns);
 
-// The recorded rows of an arena run's matchups as one set of flat caller-owned columns, in
-// matchup, start, rotation and seat order (each trajectory's decisions in play order):
-// `count_arena_rows` sizes them, the caller allocates, `write_arena_rows` copies every
-// trajectory in once and releases it, so the run's rows are held about once at a time.
-// `game` numbers the run's games in that order, `N * (starts of earlier matchups +
-// start_index) + rotation` when every matchup seats N; `candidate_offsets` holds `decisions + 1` entries. Shapes follow
-// `ArenaTrajectory`; the privileged columns are written only when non-null.
+// `count_arena_rows` sizes, `write_arena_rows` copies and releases each trajectory. Order:
+// matchup, start, rotation, seat.
 struct ArenaRowCounts {
     std::size_t decisions{};
     std::size_t candidates{};
@@ -113,9 +97,6 @@ struct ArenaRowColumns {
     std::uint8_t* entity_masks{};
     std::uint8_t* unknown_cards{};
     float* decision_context{};
-    float* privileged_entity_tokens{};
-    std::uint8_t* privileged_entity_masks{};
-    std::uint8_t* privileged_unknown_cards{};
     std::int64_t* candidate_offsets{};
     float* candidate_action_tokens{};
     std::int64_t* entity_reference_indices{};
@@ -133,10 +114,7 @@ ArenaRowCounts count_arena_rows(const std::vector<std::vector<ArenaStartResult>>
 void write_arena_rows(
     std::vector<std::vector<ArenaStartResult>>& matchups, const ArenaRowColumns& columns);
 
-// The `stage_reference` of every decision of recorded row columns (`write_arena_rows`):
-// for the `decisions` decisions behind `candidate_offsets` (`decisions + 1` entries), each
-// candidate's log reference masses of its family, intent and parameter, written row-major
-// into `log_masses` (`[candidates, 3]`).
+// Row-major `[candidates, 3]`: family, intent, parameter.
 void write_stage_reference(
     std::size_t decisions,
     const std::int64_t* candidate_offsets,

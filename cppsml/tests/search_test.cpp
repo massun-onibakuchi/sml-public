@@ -8,6 +8,7 @@
 #include "splendor/detail/episode.hpp"
 #include "splendor/seed.hpp"
 #include "cppsml/common/game.hpp"
+#include "cppsml/common/task_pool.hpp"
 #include "search/draw_internal.hpp"
 #include "cppsml/search/worker.hpp"
 
@@ -22,6 +23,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <utility>
@@ -53,8 +55,7 @@ public:
             evaluation.utility =
                 cppsml::zero_sum_utility(input.view.state().current_player, value_);
             for (const splendor::TurnChoice& choice : input.choices) {
-                const bool preferred = choice.phase == splendor::DecisionPhase::Main
-                    && choice.primary.family == preferred_;
+                const bool preferred = choice.is_main() && choice.family() == preferred_;
                 evaluation.policy_logits.push_back(preferred ? 10.0F : other_logit_);
             }
             if (!aligned_) evaluation.policy_logits.pop_back();
@@ -76,6 +77,7 @@ private:
 
 class PeakedEvaluator final : public cppsml::SearchEvaluator {
 public:
+    explicit PeakedEvaluator(std::optional<splendor::PrimaryFamily> family = {}) : family_(family) {}
     std::vector<cppsml::SearchEvaluation> evaluate(
         const std::span<const cppsml::SearchEvaluationInput> inputs) override {
         std::vector<cppsml::SearchEvaluation> result;
@@ -84,19 +86,25 @@ public:
             cppsml::SearchEvaluation evaluation;
             evaluation.utility =
                 cppsml::zero_sum_utility(input.view.state().current_player, 0.1F);
-            for (std::size_t index = 0; index < input.choices.size(); ++index) {
-                evaluation.policy_logits.push_back(index == 0 ? 0.0F : -120.0F);
-            }
+            auto preferred = family_ ? std::find_if(input.choices.begin(), input.choices.end(),
+                [&](const auto& c) {
+                    return c.is_main() && c.family() == *family_;
+                }) : input.choices.begin();
+            if (preferred == input.choices.end()) preferred = input.choices.begin();
+            evaluation.policy_logits.assign(input.choices.size(), -120.0F);
+            if (!input.choices.empty()) evaluation.policy_logits[preferred - input.choices.begin()] = 0.0F;
             result.push_back(std::move(evaluation));
         }
         return result;
     }
 
     std::string identity() const override { return "peaked-evaluator-v1"; }
+
+private:
+    std::optional<splendor::PrimaryFamily> family_;
 };
 
-// Runs the native feature extractor on every evaluated decision, so search exercises
-// MAIN and CLEANUP observations exactly as the ONNX evaluator receives them.
+// Native features on every decision, as the ONNX evaluator receives them.
 class FeatureEvaluator final : public cppsml::SearchEvaluator {
 public:
     FeatureEvaluator(const std::uint32_t max_game_plies, splendor::Catalog catalog)
@@ -135,8 +143,7 @@ private:
     cppsml::EatFeatureRow features_;
 };
 
-// Pure functions of the input: a choice's logit from its key, the actor's utility
-// from its prestige and token lead.
+// Pure: logit from key, utility from prestige and token lead.
 class SplitEvaluator final : public cppsml::SearchEvaluator {
 public:
     explicit SplitEvaluator(const bool defers) : defers_(defers) {}
@@ -211,8 +218,7 @@ std::size_t selected_index(const cppsml::SearchResult& result) {
     return static_cast<std::size_t>(found - result.candidate_keys.begin());
 }
 
-// Plays `choice` at `decision` through its refill and any forced cleanup; returns the
-// terminal facts when the game ended.
+// Through refill and forced cleanup; terminal facts if the game ended.
 std::optional<splendor::TerminalFacts> play(
     splendor::Decision& decision,
     const splendor::TurnChoice& choice,
@@ -223,8 +229,7 @@ std::optional<splendor::TerminalFacts> play(
         decision, choice, splendor::detail::EpisodeSeeds(seed), max_game_plies, catalog);
 }
 
-// The actor's exact value of a MAIN choice through the public turn: its forced ending, or
-// its CLEANUP decision when some cleanup wins or every cleanup ends the game.
+// Exact actor value through the public turn, if any.
 std::optional<double> main_value(
     const splendor::Decision& decision,
     const splendor::TurnChoice& choice,
@@ -290,7 +295,7 @@ TEST(SearchTest, PriorTemperatureChangesAllocationAndMemoDoesNotRetemper) {
     const auto maximum = [](const auto& values) {
         return *std::max_element(values.begin(), values.end());
     };
-    // Reporting/model-policy priors remain the evaluator's law, not the search correction.
+    // Reported priors stay the evaluator's, not the search correction.
     EXPECT_EQ(cold.root_priors, baseline.root_priors);
     EXPECT_EQ(baseline.root_priors, hot.root_priors);
     EXPECT_GT(maximum(cold.visit_counts), maximum(hot.visit_counts));
@@ -318,9 +323,9 @@ TEST(SearchTest, OpeningPriorFollowsNodePlyAcrossReuseAndLateStarts) {
                     0.1F * static_cast<float>(token_count(state.players[state.current_player]) % 5));
                 for (std::size_t i = 0; i < input.choices.size(); ++i) {
                     const auto& choice = input.choices[i];
-                    // Keep worlds public, so the oracle does not also change hidden-policy sampling.
-                    float logit = choice.phase == DecisionPhase::Cleanup
-                            || choice.primary.family == PrimaryFamily::Take
+                    // Public worlds: the oracle must not change hidden-policy sampling.
+                    float logit = choice.is_cleanup()
+                            || choice.family() == PrimaryFamily::Take
                         ? static_cast<float>(2 * (i % 4)) : -1000.0F;
                     if (oracle_ && state.game_ply < 8) logit /= 2.0F;
                     row.policy_logits.push_back(logit);
@@ -349,7 +354,7 @@ TEST(SearchTest, OpeningPriorFollowsNodePlyAcrossReuseAndLateStarts) {
         ASSERT_FALSE(play(decision, actual.selected_choice, 99, 160, catalog));
     }
     EXPECT_TRUE(reused_after_boundary);
-    // A detached late start passes ordinal zero, but must not restart the opening.
+    // Ordinal zero on a detached late start must not restart the opening.
     config.reuse_tree = false;
     SearchSession late(config, std::make_shared<Evaluator>(false), 160, catalog);
     config.prior_opening.reset();
@@ -362,14 +367,11 @@ TEST(SearchTest, OpeningPriorFollowsNodePlyAcrossReuseAndLateStarts) {
     EXPECT_FALSE(validate_search_config(config));
 }
 
-// A discretionary cleanup is its own decision of the same actor below the chance node:
-// the tree evaluates CLEANUP observations, the perspective never flips inside a turn, and
-// a CLEANUP root returns a target over its cleanup keys.
 TEST(SearchTest, SearchesThroughChanceIntoTheSameActorsCleanup) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
-    // Ten held tokens: every visible reserve takes gold and owes a return after its refill.
+    // Ten tokens: every reserve takes gold and owes a return.
     State state = initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 5);
     PlayerState& actor = state.players[state.current_player];
     for (std::size_t color = 0; color < kGemColorCount; ++color) {
@@ -381,7 +383,7 @@ TEST(SearchTest, SearchesThroughChanceIntoTheSameActorsCleanup) {
         PuctSearchConfig{24, 1.5, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, true},
         evaluator, max_game_plies, catalog);
     const SearchResult main = session.run(observe_actor(main_of(state)), 31, 0);
-    EXPECT_EQ(main.selected_choice.primary.family, PrimaryFamily::ReserveVisible);
+    EXPECT_EQ(main.selected_choice.family(), PrimaryFamily::ReserveVisible);
     std::vector<Decision> cleanups;
     for (const Decision& seen : evaluator->seen) {
         if (seen.phase == DecisionPhase::Cleanup) cleanups.push_back(seen);
@@ -392,7 +394,7 @@ TEST(SearchTest, SearchesThroughChanceIntoTheSameActorsCleanup) {
         EXPECT_EQ(cleanup.state.game_ply, state.game_ply);
         EXPECT_EQ(token_count(cleanup.state.players[state.current_player]), 11U);
     }
-    // The CLEANUP value is the same actor's: 0.3 backs up unflipped to the reserve.
+    // Same actor: 0.3 backs up unflipped.
     EXPECT_NEAR(*main.mean_action_values[selected_index(main)], 0.3, 1e-6);
 
     Decision decision = main_of(state);
@@ -406,12 +408,9 @@ TEST(SearchTest, SearchesThroughChanceIntoTheSameActorsCleanup) {
     EXPECT_NEAR(target_sum(cleanup), 1.0, 1e-9);
 }
 
-// The CLEANUP allocation searches every choice regardless of the evaluator's prior: each is
-// visited, the selection follows Q, and the target keeps mass on every choice.
 TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     using namespace cppsml;
-    // Peaks the prior on the first choice; a decision's value, for its actor, grows with
-    // the white tokens the other seat holds, so the CLEANUP actor gains by returning white.
+    // Prior peaks on the first choice; value grows with the other seat's white tokens.
     class WhiteEvaluator final : public SearchEvaluator {
     public:
         std::vector<SearchEvaluation> evaluate(
@@ -443,7 +442,7 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     Decision decision = main_of(state);
     const std::vector<TurnChoice> mains = decision_choices(decision, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_NE(reserve, mains.end());
     ASSERT_FALSE(play(decision, *reserve, 7, max_game_plies, catalog));
@@ -452,7 +451,7 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     const std::size_t count = cleanups.size();
     const auto returns_white = static_cast<std::size_t>(
         std::find_if(cleanups.begin(), cleanups.end(), [](const TurnChoice& choice) {
-            return choice.returned[0] == 1;
+            return choice.returned(0) == 1;
         }) - cleanups.begin());
     ASSERT_LT(returns_white, count);
     ASSERT_NE(returns_white, 0U);  // the prior's favourite is another choice
@@ -463,16 +462,12 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
         config.cleanup = PuctCleanupAllocation{minimum, additional};
         return config;
     };
-    // One visit each is each choice's own evaluation, so the selection follows the values,
-    // with no noise draw, against the prior and at a positive move temperature.
     SearchSession one_each(allocation(1, 0), std::make_shared<WhiteEvaluator>(),
                            max_game_plies, catalog);
     const SearchResult valued = one_each.run(observe_actor(decision), 11, 0);
     EXPECT_EQ(valued.completed_simulations, count);
     EXPECT_EQ(selected_index(valued), returns_white);
-    // Each value is the actor's after its return: -0.1 keeping one white, -0.2 keeping two.
-    // The target is the completed-Q improvement softmax((50 + N_max) * Q) with N_max = 1,
-    // and the root value its expectation.
+    // Target softmax((50 + N_max) * Q), N_max = 1; values -0.1 / -0.2.
     double partition = 0.0;
     for (std::size_t action = 0; action < count; ++action) {
         EXPECT_EQ(valued.visit_counts[action], 1U);
@@ -490,14 +485,12 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     }
     EXPECT_NEAR(valued.root_value, expected_value, 1e-6);
 
-    // The forced phase alone gives every choice exactly its minimum.
     SearchSession forced_only(allocation(4, 0), std::make_shared<WhiteEvaluator>(),
                               max_game_plies, catalog);
     for (const std::uint64_t visits : forced_only.run(observe_actor(decision), 15, 0).visit_counts) {
         EXPECT_EQ(visits, 4U);
     }
 
-    // Forced visits reach every choice the prior starves; a MAIN root keeps its budget.
     SearchSession allocated(allocation(4, 10), std::make_shared<WhiteEvaluator>(),
                             max_game_plies, catalog);
     const SearchResult deep = allocated.run(observe_actor(decision), 12, 0);
@@ -512,7 +505,7 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     EXPECT_TRUE(std::any_of(starved.visit_counts.begin(), starved.visit_counts.end(),
                             [](const std::uint64_t visits) { return visits == 0; }));
 
-    // A selected-action invocation cannot stop early: any simulation may revise Q.
+    // Selected-action cannot stop early: any simulation may revise Q.
     PuctSearchConfig clean = allocation(4, 10);
     clean.root_noise.reset();
     clean.move_selection.temperature = 0.0;
@@ -528,9 +521,7 @@ TEST(SearchTest, CleanupAllocationVisitsEveryChoiceAndSelectsByValue) {
     EXPECT_EQ(worker.completed_simulations(), 4 * count + 10);
 }
 
-// A resolved CLEANUP root keeps resolved semantics under the allocation: every simulation
-// takes the resolved choice, nothing is forced elsewhere, and the target spreads over the
-// choices attaining the exact value. Here the turn reaches the cap, so every return draws.
+// Turn reaches the cap, so every return draws.
 TEST(SearchTest, ResolvedCleanupRootIgnoresTheForcedPhase) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -544,7 +535,7 @@ TEST(SearchTest, ResolvedCleanupRootIgnoresTheForcedPhase) {
     Decision decision = main_of(state);
     const std::vector<TurnChoice> mains = decision_choices(decision, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_NE(reserve, mains.end());
     ASSERT_FALSE(play(decision, *reserve, 7, max_game_plies, catalog));
@@ -593,10 +584,7 @@ TEST(SearchTest, ResolvedCleanupRootIgnoresTheForcedPhase) {
     EXPECT_EQ(worker.completed_simulations(), 2 * count);
 }
 
-// A CLEANUP root re-rooted from the MAIN tree credits the visits it inherited toward its
-// allocation, still lifts every choice to its minimum, and its target sharpens with the
-// aggregate count. The seat conceals a card, so credit must leave its model simulations,
-// whose count the public may not see shaped by that card, at the configured count.
+// Credit must not change model simulation count (shaped by the concealed card).
 TEST(SearchTest, ReusedCleanupRootCreditsInheritedVisitsAndKeepsItsMinimum) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -610,7 +598,6 @@ TEST(SearchTest, ReusedCleanupRootCreditsInheritedVisitsAndKeepsItsMinimum) {
     const std::uint16_t concealed = state.unknown_card_ids.front();
     actor.reserves[0] = Reserve{catalog.card(concealed).tier, concealed, true};
     state.unknown_card_ids.erase(concealed);
-    // A wide MAIN search so the realised refill's CLEANUP node holds visits to inherit.
     PuctSearchConfig config{2048, 1.5, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, true};
     config.cleanup = PuctCleanupAllocation{3, 0};
     config.model_simulations = 16;
@@ -710,11 +697,46 @@ TEST(SearchTest, BatchedWorkersPreserveIndependentSearchResults) {
     }
 }
 
-// A PUCT leaf batch descends up to `leaf_batch` simulations per evaluator call under
-// virtual visits. It spends exactly the budget, covers a CLEANUP allocation's minimum, holds
-// every call to the batch size, never asks twice for a view one simulation of the round is
-// already expanding (the other waits and resumes), leaves no virtual visit behind, and
-// needs far fewer calls than the sequential search.
+// Self-play builds every game's worker on a scheduler thread and advances them on its task pool:
+// recycled tree nodes belong to the advancing thread's pool, never to the builder's.
+TEST(SearchTest, WorkersAdvancedOnATaskPoolRecycleTreesPerThread) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr std::uint32_t max_game_plies = 160;
+    constexpr std::size_t count = 48;
+    const SearchConfig config = PuctSearchConfig{48, 1.5, 0.0, {}, PuctMoveSelection{0.0, {}}, false};
+    auto evaluator = std::make_shared<FeatureEvaluator>(max_game_plies, catalog);
+    std::vector<SearchWorker> workers;
+    workers.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        workers.emplace_back(config, max_game_plies, catalog, SearchUse::FullResult);
+    }
+    TaskPool pool(3);
+    SearchEvaluationBatch batch(count);
+    // Each round releases the previous round's trees, so later rounds search on recycled nodes.
+    for (std::uint64_t round = 0; round < 4; ++round) {
+        std::vector<Decision> decisions;
+        for (std::size_t index = 0; index < count; ++index) {
+            decisions.push_back(main_of(initial_state(
+                catalog, cppsml::kPlayerCount, max_game_plies, 7000 + 97 * round + index)));
+            workers[index].begin(observe_actor(decisions.back()), 31 * round + index, 0);
+        }
+        while (true) {
+            for (auto& worker : workers) batch.add_pending(worker);
+            if (batch.empty()) break;
+            batch.evaluate(*evaluator, &pool);
+        }
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& actual = workers[index].take_result();
+            SearchSession session(config, evaluator, max_game_plies, catalog);
+            const SearchResult expected = session.run(observe_actor(decisions[index]), 31 * round + index, 0);
+            EXPECT_EQ(actual.visit_counts, expected.visit_counts);
+            EXPECT_EQ(actual.mean_action_values, expected.mean_action_values);
+            EXPECT_EQ(actual.root_value, expected.root_value);
+        }
+    }
+}
+
 TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
     using namespace cppsml;
     class BatchRecorder final : public SearchEvaluator {
@@ -743,11 +765,10 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
     constexpr std::uint32_t budget = 64;
-    // Peaked priors make simulations of a round contend for the same path, so waits occur.
+    // Peaked priors force contention, so waits occur.
     PuctSearchConfig config{budget, 1.5, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, false};
     config.model_simulations = 32;
     State state = initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 2024);
-    // The root seat conceals a card, so model simulations run and batch as well.
     const std::uint16_t concealed = state.unknown_card_ids.front();
     state.players[state.current_player].reserves[0] =
         Reserve{catalog.card(concealed).tier, concealed, true};
@@ -766,10 +787,6 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
         EXPECT_EQ(recorder->duplicates, 0U);
         EXPECT_LE(*std::max_element(recorder->widths.begin(), recorder->widths.end()), leaf_batch);
         calls.push_back(recorder->widths.size());
-        // A reused root below a selection of a seat that concealed nothing credits its
-        // inherited visits and completes the budget exactly, batched or not: the seat
-        // takes, the opponent replies with the take this tree expanded first, and the seat
-        // re-roots across that ply.
         const Decision open = main_of(initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 2025));
         PuctSearchConfig reusing = config;
         reusing.reuse_tree = true;
@@ -783,7 +800,7 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
         const std::vector<TurnChoice> replies = decision_choices(next, max_game_plies, catalog);
         const TurnChoice& take = *std::find_if(
             replies.begin(), replies.end(), [](const TurnChoice& choice) {
-                return choice.primary.family == PrimaryFamily::Take;
+                return choice.family() == PrimaryFamily::Take;
             });
         ASSERT_FALSE(play(next, take, 4, max_game_plies, catalog));
         const SearchResult reply = retained.run(observe_actor(next), 78, 1);
@@ -793,8 +810,6 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
     EXPECT_GT(calls[0], 4 * calls[2]) << "sixteen leaves per call cut the calls";
     EXPECT_GT(calls[0], calls[1]);
 
-    // A CLEANUP allocation under a leaf batch still lifts every choice to its minimum,
-    // round-robin across the round rather than forcing one choice repeatedly.
     State held = initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 5);
     PlayerState& actor = held.players[held.current_player];
     for (std::size_t color = 0; color < kGemColorCount; ++color) {
@@ -804,7 +819,7 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
     Decision cleanup = main_of(held);
     const std::vector<TurnChoice> mains = decision_choices(cleanup, max_game_plies, catalog);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     ASSERT_FALSE(play(cleanup, *reserve, 7, max_game_plies, catalog));
     ASSERT_EQ(cleanup.phase, DecisionPhase::Cleanup);
@@ -820,8 +835,6 @@ TEST(SearchTest, LeafBatchesSpendTheBudgetInFewerEvaluatorCalls) {
     for (const std::uint64_t visits : covered.visit_counts) EXPECT_GE(visits, 3U);
 }
 
-// An open-ended leaf batch never overshoots the visit limit, and a requested stop lets a
-// round start only what the root still needs to produce a result.
 TEST(SearchTest, OpenEndedLeafBatchesHonorTheLimitAndTheStop) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -845,9 +858,6 @@ TEST(SearchTest, OpenEndedLeafBatchesHonorTheLimitAndTheStop) {
     EXPECT_EQ(minimal.completed_simulations, 1U) << "one visit makes a PUCT root ready";
 }
 
-// A limit ends an open-ended invocation by the search's own work and accounts for every
-// invocation over its decision: a turn timer on simulated time grants a slice that ended
-// at its visit limit and the one resuming it one budget between them.
 TEST(SearchTest, AnOpenEndedLimitEndsTheSearchByItsOwnWork) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -859,7 +869,7 @@ TEST(SearchTest, AnOpenEndedLimitEndsTheSearchByItsOwnWork) {
         max_game_plies, catalog);
     GameClock clock({ClockKind::Bank, {3'000, 3'000}});
     clock.run(root.state.current_player, root.state.game_ply, 0.0);
-    // Even shares over 30 turns give this turn 100 ms; a simulation costs one.
+    // Even shares over 30 turns: 100 ms; a simulation costs one.
     TurnTimer timer(
         TimeAllocation{30.0, 8.0, std::nullopt, 1.0}, clock, 0.0,
         SimulatedTime{1.0, 0.0, 0.0});
@@ -876,8 +886,6 @@ TEST(SearchTest, AnOpenEndedLimitEndsTheSearchByItsOwnWork) {
     EXPECT_DOUBLE_EQ(timer.elapsed_ms(), 100.0);
 }
 
-// A clocked exact or proven decision needs its root evaluation, not visits to an already
-// fixed selection. A timerless search and a training invocation still spend their visits.
 TEST(SearchTest, ClockedResolvedRootsStopWithoutHeuristicSettling) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -928,9 +936,6 @@ TEST(SearchTest, ClockedResolvedRootsStopWithoutHeuristicSettling) {
     }
 }
 
-// An arena applies only the selected action, so its clean PUCT invocations may stop early;
-// the selection must equal the whole-budget search's, and any other configuration must
-// still evaluate every leaf the whole budget reaches.
 TEST(SearchTest, SelectedActionSearchKeepsTheWholeBudgetSelection) {
     using namespace cppsml;
     class CountingEvaluator final : public SearchEvaluator {
@@ -983,8 +988,6 @@ TEST(SearchTest, SelectedActionSearchKeepsTheWholeBudgetSelection) {
         }
         return Selection{worker.selected_choice(), evaluator.rows - before};
     };
-    // Advances past decisions with one legal choice, which no player searches. False once
-    // the game ended.
     const auto settle = [&](Decision& decision, const std::uint64_t seed) {
         for (;;) {
             const std::vector<TurnChoice> choices =
@@ -1014,9 +1017,6 @@ TEST(SearchTest, SelectedActionSearchKeepsTheWholeBudgetSelection) {
             EXPECT_EQ(actual.choice, reference.choice) << sample;
             EXPECT_EQ(actual.rows, reference.rows) << sample;
         }
-        // One worker per use plays consecutive decisions, as an arena seat does, so the
-        // memo and per-invocation state carry across its stopped searches. A stopped search
-        // evaluates a subset of the decisions the whole budget reaches, over the whole game.
         SearchWorker full(clean, max_game_plies, catalog, SearchUse::FullResult);
         SearchWorker selected(clean, max_game_plies, catalog, SearchUse::SelectedAction);
         std::size_t full_rows = 0;
@@ -1067,15 +1067,39 @@ TEST(SearchTest, RejectsWrongBatchSizeBeforeAdvancingAnyWorker) {
     batch.add_pending(second);
     ShortEvaluator malformed;
     EXPECT_THROW(batch.evaluate(malformed), std::runtime_error);
-    // Neither root may have been replaced by a simulation leaf on partial supply.
+    // Partial supply must not replace either root.
     ASSERT_EQ(first.pending().size(), 1U);
     ASSERT_EQ(second.pending().size(), 1U);
     EXPECT_EQ(first.pending().front().view.state().game_ply, state.game_ply);
     EXPECT_EQ(second.pending().front().view.state().game_ply, state.game_ply);
 }
 
-// An evaluation's utilities follow the engine's seat arrays: each seated seat in [-1, 1],
-// every unseated entry zero.
+TEST(SearchTest, InvalidPolicyDoesNotPoisonTheRootOrLeafMemo) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    const auto root = main_of(initial_state(catalog, kPlayerCount, 6, 90210));
+    for (const bool at_leaf : {false, true}) {
+        SearchWorker worker(PuctSearchConfig{1, 0.75, 0.0, {}, {}, true},
+                            6, catalog, SearchUse::FullResult);
+        worker.begin(observe_actor(root), 41, 0);
+        FakeEvaluator evaluator(PrimaryFamily::Take, 0.2F);
+        if (at_leaf) {
+            auto valid = evaluator.evaluate(worker.pending());
+            worker.supply(valid);
+        }
+        auto bad = evaluator.evaluate(worker.pending());
+        ASSERT_EQ(bad.size(), 1U);
+        ASSERT_FALSE(bad.front().policy_logits.empty());
+        const Decision retry = worker.pending().front().view.decision();
+        bad.front().policy_logits.back() = -std::numeric_limits<float>::infinity();
+        EXPECT_THROW(worker.supply(bad), std::invalid_argument);
+        worker.begin(observe_actor(retry), 42, retry.state.game_ply);
+        ASSERT_EQ(worker.pending().size(), 1U);
+        EXPECT_EQ(worker.pending().front().view.decision(), retry);
+        EXPECT_EQ(worker.pending().front().need, EvaluationNeed::Utility);
+    }
+}
+
 TEST(SearchTest, RejectsUtilitiesOutsideTheSeatedSeats) {
     using namespace cppsml;
     class SeatEvaluator final : public SearchEvaluator {
@@ -1245,7 +1269,7 @@ TEST(SearchTest, ExecutesPuctGumbelChanceAndReuseContracts) {
     const std::uint64_t clean_total = visit_sum(noise_result) - noise_total;
     ASSERT_TRUE(clean_total >= 2) << "PUCT has enough clean mass for subtraction";
     ASSERT_EQ(visit_sum(noise_result), 16U) << "PUCT root holds the whole budget";
-    // Effective (clean) counts drive behavior and the root value; the target keeps every visit.
+    // Clean counts drive behavior and root value; target keeps every visit.
     const auto effective_value = [](const SearchResult& result, const bool use_raw) {
         double value = 0.0;
         double total = 0.0;
@@ -1451,7 +1475,7 @@ TEST(SearchTest, ReusesTheObservedDescendantAcrossAnOpponentPly) {
         const std::vector<TurnChoice> choices =
             decision_choices(decision, max_game_plies, catalog);
         return *std::find_if(choices.begin(), choices.end(), [](const TurnChoice& choice) {
-            return choice.primary.family == PrimaryFamily::Take;
+            return choice.family() == PrimaryFamily::Take;
         });
     };
 
@@ -1462,8 +1486,7 @@ TEST(SearchTest, ReusesTheObservedDescendantAcrossAnOpponentPly) {
     Decision answered = root;
     ASSERT_FALSE(play(answered, first.selected_choice, 1, max_game_plies, catalog));
     ASSERT_EQ(answered.phase, DecisionPhase::Main) << "a take completes its turn";
-    // The opponent's reply is the one this tree expanded first from that node: equal
-    // within-family priors leave PUCT's candidate-order tie break.
+    // Equal within-family priors leave PUCT's candidate-order tie break.
     ASSERT_FALSE(play(answered, first_take(answered), 2, max_game_plies, catalog));
     ASSERT_EQ(answered.phase, DecisionPhase::Main);
 
@@ -1484,15 +1507,14 @@ TEST(SearchTest, ReusesTheObservedDescendantAcrossAnOpponentPly) {
     const std::vector<TurnChoice> own = decision_choices(root, max_game_plies, catalog);
     std::size_t other = own.size();
     for (std::size_t row = 0; row < own.size(); ++row) {
-        if (own[row].primary.family != PrimaryFamily::Take
+        if (own[row].family() != PrimaryFamily::Take
             || row == selected_index(first)) continue;
         if (other == own.size() || first.visit_counts[row] > first.visit_counts[other]) {
             other = row;
         }
     }
     ASSERT_TRUE(other != own.size()) << "a second root take candidate exists";
-    // The negative case is only meaningful if the tree actually holds this subtree:
-    // two visits expand the unplayed action's successor and that successor's first edge.
+    // Two visits materialize the unplayed action's subtree.
     ASSERT_TRUE(first.visit_counts[other] >= 2)
         << "the unplayed root action's subtree is materialized";
     Decision diverged = root;
@@ -1508,11 +1530,6 @@ TEST(SearchTest, ReusesTheObservedDescendantAcrossAnOpponentPly) {
         << "a descendant of an unplayed root action starts a fresh tree";
 }
 
-// A playout-capped turn's fast search runs on the episode's one worker: it re-roots and
-// credits the tree its full predecessor grew, spends at most its own budget, attributes no
-// visit to noise, and hands the tree back to the full search. It may differ from the
-// worker's configuration only in budget, model simulations, CLEANUP allocation and root
-// noise.
 TEST(SearchTest, FastInvocationsShareTheWorkersTreeAndCredit) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1552,7 +1569,7 @@ TEST(SearchTest, FastInvocationsShareTheWorkersTreeAndCredit) {
     ASSERT_FALSE(play(
         answered,
         *std::find_if(replies.begin(), replies.end(), [](const TurnChoice& choice) {
-            return choice.primary.family == PrimaryFamily::Take;
+            return choice.family() == PrimaryFamily::Take;
         }),
         2, max_game_plies, catalog));
     ASSERT_EQ(answered.phase, DecisionPhase::Main);
@@ -1574,9 +1591,6 @@ TEST(SearchTest, FastInvocationsShareTheWorkersTreeAndCredit) {
     EXPECT_EQ(visit_sum(drive()), 64U) << "the next full search tops the tree up to its budget";
 }
 
-// An open-ended invocation honours a stop only once its root can produce a result, ends at
-// its root-visit limit without one, resumes the same root with its visits, and re-roots
-// through a choice it did not select.
 TEST(SearchTest, OpenEndedInvocationsStopResumeAndReRootAnywhere) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1603,7 +1617,7 @@ TEST(SearchTest, OpenEndedInvocationsStopResumeAndReRootAnywhere) {
     std::size_t other = choices.size();
     for (std::size_t row = 0; row < choices.size(); ++row) {
         if (row != selected_index(resumed) && resumed.visit_counts[row] != 0
-            && choices[row].primary.family == PrimaryFamily::Take) {
+            && choices[row].family() == PrimaryFamily::Take) {
             other = row;
             break;
         }
@@ -1617,9 +1631,6 @@ TEST(SearchTest, OpenEndedInvocationsStopResumeAndReRootAnywhere) {
         << "the observed node keeps the visits below its edge";
 }
 
-// Accumulated open-ended addressing serves only a resumed tree: an invocation that starts
-// a fresh tree draws as a new worker's would, whatever the worker searched before. Leaf
-// values follow the dealt market, so different chance draws back up different values.
 TEST(SearchTest, OpenEndedFreshTreeIgnoresEarlierInvocations) {
     using namespace cppsml;
     class MarketEvaluator final : public SearchEvaluator {
@@ -1659,9 +1670,6 @@ TEST(SearchTest, OpenEndedFreshTreeIgnoresEarlierInvocations) {
     EXPECT_EQ(after.root_value, alone.root_value);
 }
 
-// A pre-stopped unresolved CLEANUP root still visits every choice, which selection by
-// visited Q needs; a resolved one needs no visit. A resumed allocation continues from the
-// visits it has rather than restarting at its first choice.
 TEST(SearchTest, OpenEndedCleanupRootStopsOnceItCanSelect) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1677,7 +1685,7 @@ TEST(SearchTest, OpenEndedCleanupRootStopsOnceItCanSelect) {
             decision_choices(decision, max_game_plies, catalog);
         const auto reserve = std::find_if(
             mains.begin(), mains.end(), [](const TurnChoice& choice) {
-                return choice.primary.family == PrimaryFamily::ReserveVisible;
+                return choice.family() == PrimaryFamily::ReserveVisible;
             });
         EXPECT_FALSE(play(decision, *reserve, 7, max_game_plies, catalog));
         EXPECT_EQ(decision.phase, DecisionPhase::Cleanup);
@@ -1707,10 +1715,6 @@ TEST(SearchTest, OpenEndedCleanupRootStopsOnceItCanSelect) {
     EXPECT_EQ(resolved.completed_simulations, 0U);
 }
 
-// A fixed invocation on a root an open-ended one left behind credits exactly the visits it
-// inherited: a CLEANUP allocation adds only the visits each choice still lacks, and a
-// root already past the budget runs no root simulation. Either way a concealing root seat
-// still runs its configured model simulations, a count its card must not shape.
 TEST(SearchTest, FixedInvocationCreditsExactlyTheInheritedVisits) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1736,7 +1740,7 @@ TEST(SearchTest, FixedInvocationCreditsExactlyTheInheritedVisits) {
     ASSERT_FALSE(play(
         cleanup,
         *std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-            return choice.primary.family == PrimaryFamily::ReserveVisible;
+            return choice.family() == PrimaryFamily::ReserveVisible;
         }),
         7, max_game_plies, catalog));
     ASSERT_EQ(cleanup.phase, DecisionPhase::Cleanup);
@@ -1788,9 +1792,6 @@ TEST(SearchTest, OpenEndedInvocationsRequireNoiseFreeReusingPuct) {
     rejects(GumbelSearchConfig{8, 4, 1.0, true});
 }
 
-// A prior that underflows on the closer's winning buy must not hide it, whether the buy wins
-// on prestige or by the fewer-cards tie-break: the decisive root spends its budget on the
-// win and reports it exactly, whatever noise or temperature apply.
 TEST(SearchTest, DecisiveRootTakesTheImmediateWin) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1830,15 +1831,10 @@ TEST(SearchTest, DecisiveRootTakesTheImmediateWin) {
     }
 }
 
-// A resolved root reports its exact value and spreads its target evenly over every choice
-// whose turn attains that value, whatever the evaluator prefers: several winning buys, a
-// lost final decision (the tie-break loses), the cap where every choice draws, and the cap
-// where one buy still wins by target score among draws. A reserve whose return is
-// discretionary is valued through its cleanup, which ends the game whichever is chosen.
 TEST(SearchTest, ResolvedRootTargetsEveryOptimalCandidate) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
-    // `tier`: how many choices attain the value, 0 meaning all of them.
+    // `tier`: choices attaining the value; 0 means all.
     struct Case {
         std::string label;
         State state;
@@ -1886,9 +1882,6 @@ TEST(SearchTest, ResolvedRootTargetsEveryOptimalCandidate) {
     }
 }
 
-// The closer's reply after the starting seat reaches the target is final and lost, whatever
-// the evaluator claims for the closer, so the closing buy is an exact win from its first
-// visit, through the refill of the slot it empties.
 TEST(SearchTest, FinalReplyIsExactBelowTheRoot) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1909,23 +1902,18 @@ TEST(SearchTest, FinalReplyIsExactBelowTheRoot) {
             decision_choices(main_of(state), max_game_plies, catalog);
         bool visited = false;
         for (std::size_t row = 0; row < choices.size(); ++row) {
-            if (choices[row].primary.family != PrimaryFamily::BuyVisible
-                || choices[row].primary.target_card_id != card) continue;
+            if (choices[row].family() != PrimaryFamily::BuyVisible
+                || choices[row].target_card_id() != card) continue;
             ASSERT_TRUE(result.mean_action_values[row]) << result.algorithm_contract;
             EXPECT_EQ(*result.mean_action_values[row], 1.0) << result.algorithm_contract;
             visited = true;
         }
         EXPECT_TRUE(visited) << result.algorithm_contract << " visits the closing buy";
-        EXPECT_EQ(result.selected_choice.primary.target_card_id, card)
+        EXPECT_EQ(result.selected_choice.target_card_id(), card)
             << result.algorithm_contract;
     }
 }
 
-// The closer's winning reply is exact from its first visit, however low its prior, so every
-// root action it answers is worth a loss rather than the evaluator's optimism: after a take,
-// and after a reserve whose refill puts the reply below a chance node. Resolved below the
-// root, the reply is never evaluated, so the second invocation takes its root from the
-// evaluation memo and evaluates nothing.
 TEST(SearchTest, OpponentImmediateWinIsExactBelowTheRoot) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1942,7 +1930,7 @@ TEST(SearchTest, OpponentImmediateWinIsExactBelowTheRoot) {
         for (const char* expansion : {"evaluated", "memoized"}) {
             const std::size_t evaluations = evaluator->seen.size();
             const SearchResult result = session.run(observe_actor(main_of(state)), 78, 0);
-            ASSERT_TRUE(result.selected_choice.primary.family == preferred)
+            ASSERT_TRUE(result.selected_choice.family() == preferred)
                 << "the preferred family is visited";
             for (const auto& value : result.mean_action_values) {
                 if (value) {
@@ -1962,9 +1950,6 @@ TEST(SearchTest, OpponentImmediateWinIsExactBelowTheRoot) {
     }
 }
 
-// A reply resolved below the root carries no evaluation, so when a reused tree makes it
-// the root, the search evaluates it first: its result reports the evaluator's priors and
-// value like a fresh root's, while selection, target and value stay exact.
 TEST(SearchTest, ReusedResolvedRootIsEvaluatedBeforeItsSearch) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -1979,7 +1964,7 @@ TEST(SearchTest, ReusedResolvedRootIsEvaluatedBeforeItsSearch) {
             catalog);
         Decision decision = main_of(state);
         const SearchResult first = session.run(observe_actor(decision), 78, 0);
-        ASSERT_EQ(first.selected_choice.primary.family, PrimaryFamily::Take);
+        ASSERT_EQ(first.selected_choice.family(), PrimaryFamily::Take);
         ASSERT_FALSE(play(decision, first.selected_choice, 78, max_game_plies, catalog));
         ASSERT_NE(decision.state.current_player, state.current_player) << "the closer replies";
         const std::size_t evaluations = evaluator->seen.size();
@@ -2002,23 +1987,16 @@ TEST(SearchTest, ReusedResolvedRootIsEvaluatedBeforeItsSearch) {
         EXPECT_NEAR(std::accumulate(reply.root_priors.begin(), reply.root_priors.end(), 0.0), 1.0, 1e-6);
         EXPECT_EQ(reply.root_evaluator_value, -0.9F);
         EXPECT_EQ(reply.root_value, 1.0F);
-        EXPECT_EQ(reply.selected_choice.primary.family, PrimaryFamily::BuyReserved);
+        EXPECT_EQ(reply.selected_choice.family(), PrimaryFamily::BuyReserved);
     }
 }
 
-// A browser-style driver, which evaluates each batch of pending leaves outside the search
-// from the padded model inputs, plays exactly the synchronous open-ended search at the
-// same leaf batch: the same selections, visits and values across re-rooted searches of one
-// game.
 TEST(SearchTest, ExternallyDrivenSearchEqualsTheSynchronousSession) {
     using namespace cppsml;
     constexpr std::uint32_t max_game_plies = 160;
-    const std::string catalog_path = std::string(CPPSML_CATALOG);
     const SearchConfig config = PuctSearchConfig{
         8, 0.75, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, true,
         PuctCleanupAllocation{4, 0}};
-    // Logits and value from the candidate rows and entity tokens alone, so both sides
-    // compute them from what they are given.
     const auto logits = [](const std::span<const float> candidate_tokens) {
         std::vector<float> out;
         for (std::size_t row = 0; row < candidate_tokens.size() / kEatCandidateWidth; ++row) {
@@ -2074,13 +2052,12 @@ TEST(SearchTest, ExternallyDrivenSearchEqualsTheSynchronousSession) {
         SearchSession session(
             config, std::make_shared<SyncEvaluator>(load_catalog(), logits, wdl), max_game_plies,
             load_catalog(), leaf_batch);
-        TurnSearchDriver driver(catalog_path, max_game_plies, config, leaf_batch);
+        TurnSearchDriver driver(load_catalog(), max_game_plies, 0, config, std::nullopt, leaf_batch);
         EatExternalBatch batch;
         const Catalog catalog = load_catalog();
         TurnEpisode episode(catalog, kPlayerCount, max_game_plies, 21, 22);
         for (int decision = 0; decision < 6 && !episode.is_terminal(); ++decision) {
             const TurnSearchRoot root = turn_search_root(episode);
-            // The second search re-roots onto the same decision and extends its tree.
             for (const std::uint32_t limit : {48U, 64U}) {
                 const SearchStop never;
                 const SearchResult expected = session.run_open_ended(
@@ -2127,9 +2104,6 @@ TEST(SearchTest, ExternallyDrivenSearchEqualsTheSynchronousSession) {
     }
 }
 
-// After one simulation, the selected CLEANUP has a single public successor (no
-// refill or hidden cards). That successor is a value-only leaf for the deferring
-// evaluator. Re-root there: reuse its value and request the missing policy.
 TEST(SearchTest, DeferredPriorsPromoteTheSelectedLeafToRoot) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2164,18 +2138,11 @@ TEST(SearchTest, DeferredPriorsPromoteTheSelectedLeafToRoot) {
     }
 }
 
-// An evaluator that computes its logits apart from its utilities defers them, and search
-// asks for an entry's priors only when a descent first selects among its choices. That
-// is invisible in the result: with hidden worlds on both sides, model simulations, root
-// noise, tempered priors, CLEANUP allocation, per-seat tree reuse and
-// leaf batches, every invocation searches simulation for simulation as it does when the
-// evaluator returns both at once.
 TEST(SearchTest, DeferredPriorsLeaveTheSearchUnchanged) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
 
-    // Each seat conceals a reserved card from the other.
     State initial = initial_state(catalog, kPlayerCount, max_game_plies, 2468);
     for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
         const std::uint16_t card = initial.unknown_card_ids[seat];
@@ -2204,7 +2171,6 @@ TEST(SearchTest, DeferredPriorsLeaveTheSearchUnchanged) {
         SCOPED_TRACE(leaf_batch);
         auto joint = std::make_shared<SplitEvaluator>(false);
         auto deferring = std::make_shared<SplitEvaluator>(true);
-        // One session per seat and evaluator, so each seat's tree carries to its next turn.
         std::vector<SearchSession> joint_sessions, deferring_sessions;
         for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
             joint_sessions.emplace_back(config, joint, max_game_plies, catalog, leaf_batch);
@@ -2243,9 +2209,6 @@ TEST(SearchTest, DeferredPriorsLeaveTheSearchUnchanged) {
     }
 }
 
-// The root seat's search is a function of its own view: two worlds differing only in a
-// card the other seat conceals yield one search, simulation for simulation. Model
-// simulations run only for a root seat that conceals a card itself.
 TEST(SearchTest, SearchDependsOnTheRootViewAlone) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2281,8 +2244,6 @@ TEST(SearchTest, SearchDependsOnTheRootViewAlone) {
     EXPECT_EQ(from_left.selected_choice, from_right.selected_choice);
     EXPECT_EQ(from_left.model_simulations, 0U) << "the root seat conceals nothing";
 
-    // The concealing seat searches from knowledge of its card: a world where that card
-    // differs is a different root to it.
     State alt = left;
     alt.players[other].reserves[0] = Reserve{catalog.card(second).tier, second, true};
     alt.unknown_card_ids.erase(second);
@@ -2300,11 +2261,6 @@ TEST(SearchTest, SearchDependsOnTheRootViewAlone) {
     EXPECT_EQ(own_left.model_simulations, 48U);
 }
 
-// Acceptance target of the blind-reserve search: no simulated seat acts on a card it
-// cannot see. Here the root's concealed card reaches only one place, the other seat's
-// component of evaluations taken from the root's own view, so an opponent that read
-// in-tree statistics carrying it would reply differently and move the root's visits.
-// Two roots differing only in that card must therefore search identically.
 TEST(SearchTest, OtherSeatsNeverActOnTheRootsConcealedCard) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2312,7 +2268,7 @@ TEST(SearchTest, OtherSeatsNeverActOnTheRootsConcealedCard) {
     const State initial = initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 4321);
     const std::uint8_t root = initial.current_player;
     const std::uint8_t other = next_seat(initial, root);
-    // Two unaffordable tier-3 cards of opposite id parity, so the leaked term differs.
+    // Opposite id parity, so the leaked term differs.
     std::vector<std::uint16_t> tier_three;
     for (const std::uint16_t id : initial.unknown_card_ids) {
         if (catalog.card(id).tier == 3) tier_three.push_back(id);
@@ -2352,8 +2308,8 @@ TEST(SearchTest, OtherSeatsNeverActOnTheRootsConcealedCard) {
                 }
                 for (const TurnChoice& choice : input.choices) {
                     evaluation.policy_logits.push_back(
-                        choice.phase == DecisionPhase::Cleanup
-                                || choice.primary.family == PrimaryFamily::Take
+                        choice.is_cleanup()
+                                || choice.family() == PrimaryFamily::Take
                             ? 0.0F
                             : -30.0F);
                 }
@@ -2367,10 +2323,6 @@ TEST(SearchTest, OtherSeatsNeverActOnTheRootsConcealedCard) {
         std::uint8_t root_;
     };
 
-    // Without model simulations the other seat plays its prior wherever the card is hidden
-    // from it; with them it searches worlds the public could hold. Neither may read the card.
-    // One session then searches the other seat's reply with tree reuse, as self-play does:
-    // it must not inherit statistics the root seat's card shaped either.
     const auto expect_same = [](const SearchResult& left, const SearchResult& right) {
         EXPECT_EQ(left.candidate_keys, right.candidate_keys);
         EXPECT_EQ(left.visit_counts, right.visit_counts);
@@ -2412,10 +2364,262 @@ TEST(SearchTest, OtherSeatsNeverActOnTheRootsConcealedCard) {
     }
 }
 
-// A starting seat whose purchase reaches the target wins once no closing reply catches up.
-// Exact resolution sees only turns that end the game; the proof resolves the root itself,
-// whatever the evaluator prefers: it plays the certified purchase, values it exactly and
-// teaches only it.
+TEST(SearchTest, WorldValuedLeavesShowTheRootsCardToValuesNeverToPriors) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr std::uint32_t max_game_plies = 160;
+    const State initial = initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 4321);
+    const std::uint8_t root = initial.current_player;
+    std::vector<std::uint16_t> tier_three;
+    for (const std::uint16_t id : initial.unknown_card_ids) {
+        if (catalog.card(id).tier == 3) tier_three.push_back(id);
+    }
+    const std::uint16_t odd = *std::find_if(
+        tier_three.begin(), tier_three.end(), [](const std::uint16_t id) { return id % 2 == 1; });
+    const std::uint16_t even = *std::find_if(
+        tier_three.begin(), tier_three.end(), [](const std::uint16_t id) { return id % 2 == 0; });
+    const auto holding = [&](const std::uint16_t card) {
+        State state = initial;
+        state.players[root].reserves[0] = Reserve{3, card, true};
+        state.unknown_card_ids.erase(card);
+        return Decision{state, DecisionPhase::Main};
+    };
+
+    class WorldEvaluator final : public SearchEvaluator {
+    public:
+        WorldEvaluator(const std::uint8_t root, bool state_only) : root_(root), state_only_(state_only) {}
+        bool state_only_value() const noexcept override { return state_only_; }
+        std::vector<SearchEvaluation> evaluate(
+            const std::span<const SearchEvaluationInput> inputs) override {
+            std::vector<SearchEvaluation> out;
+            for (const SearchEvaluationInput& input : inputs) {
+                const State& state = input.view.state();
+                const auto& reserve = state.players[root_].reserves[0];
+                const bool named = reserve && reserve->concealed && reserve->card_id;
+                SearchEvaluation evaluation;
+                if (named) evaluation.utility[root_] = *reserve->card_id % 2 == 1 ? 0.5F : -0.5F;
+                evaluation.utility[next_seat(state, root_)] = -evaluation.utility[root_];
+                if (state.current_player != root_) {
+                    if (input.need == EvaluationNeed::Policy) {
+                        ++other_priors;
+                        other_priors_named += named;
+                    } else if (named) {
+                        ++other_values_named;
+                        paired += std::any_of(inputs.begin(), inputs.end(), [&](const auto& row) {
+                            return &row.choices == &input.choices
+                                && !row.view.state().players[root_].reserves[0]->card_id;
+                        });
+                    }
+                }
+                if (!state_only_ || input.need != EvaluationNeed::Utility) {
+                    for (const TurnChoice& choice : input.choices) {
+                        // World logits deliberately disagree with actor logits.
+                        const bool take = choice.is_cleanup()
+                            || choice.family() == PrimaryFamily::Take;
+                        evaluation.policy_logits.push_back(take != (named && state.current_player != root_)
+                            ? 0.0F : -30.0F);
+                    }
+                }
+                out.push_back(std::move(evaluation));
+            }
+            return out;
+        }
+        std::string identity() const override { return "world-evaluator-v1"; }
+
+        std::size_t other_values_named{};
+        std::size_t other_priors{};
+        std::size_t other_priors_named{};
+        std::size_t paired{};
+
+    private:
+        std::uint8_t root_;
+        bool state_only_;
+    };
+
+    PuctSearchConfig plain{96, 1.5, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, true};
+    PuctSearchConfig world = plain;
+    world.world_leaves = WorldLeaves::Own;
+    const auto play = [&](const Decision& decision, auto run, auto evaluator) {
+        const SearchResult own = run(observe(decision, root), 9090, 0);
+        TurnStep reply = resolve_main(
+            apply_main(decision, own.selected_choice, max_game_plies, catalog),
+            std::nullopt, max_game_plies, catalog);
+        return std::tuple{own, run(observe_actor(reply.decision), 9191, 1), evaluator};
+    };
+    const auto search = [&](const PuctSearchConfig& config, const Decision& decision,
+                            const std::uint32_t batch = 1, const bool state_only = false) {
+        auto evaluator = std::make_shared<WorldEvaluator>(root, state_only);
+        SearchSession session(config, evaluator, max_game_plies, catalog, batch);
+        return play(decision, [&](const PlayerView& view, auto seed, auto turn) {
+            return session.run(view, seed, turn);
+        }, evaluator);
+    };
+    const auto [plain_own, plain_reply, plain_evaluator] = search(plain, holding(odd));
+    EXPECT_EQ(plain_evaluator->other_values_named, 0U);
+    EXPECT_EQ(plain_evaluator->other_priors, 0U) << "an eager evaluator's logits serve as the priors";
+
+    const auto [odd_own, odd_reply, odd_evaluator] = search(world, holding(odd));
+    const auto [even_own, even_reply, even_evaluator] = search(world, holding(even));
+    EXPECT_GT(odd_evaluator->other_values_named, 0U);
+    EXPECT_GT(odd_evaluator->paired, 0U) << "world value and actor policy travel in the same call";
+    EXPECT_EQ(odd_evaluator->other_priors, 0U) << "a revisit consumes the cached actor policy";
+    EXPECT_EQ(odd_evaluator->other_priors_named, 0U);
+    EXPECT_FLOAT_EQ(odd_own.root_value, 0.5F);
+    EXPECT_FLOAT_EQ(even_own.root_value, -0.5F);
+    EXPECT_LT(plain_own.root_value, 0.5F) << "the other seat's leaves forget the card without it";
+    EXPECT_EQ(odd_reply.visit_counts, even_reply.visit_counts);
+    EXPECT_EQ(odd_reply.mean_action_values, even_reply.mean_action_values);
+    EXPECT_EQ(odd_reply.root_value, even_reply.root_value);
+    EXPECT_EQ(odd_reply.selected_choice, even_reply.selected_choice);
+
+    world.model_simulations = 0;
+    const auto [joint, joint_reply, eager] = search(world, holding(odd), 16);
+    const auto [lazy, lazy_reply, deferred] = search(world, holding(odd), 16, true);
+    expect_same_search(joint, lazy);
+    expect_same_search(joint_reply, lazy_reply);
+    EXPECT_GT(eager->paired, 0U);
+    EXPECT_EQ(deferred->paired, 0U);
+
+    // A joint evaluator can also batch only demanded actor rows. Neither its tempting world
+    // logits nor an extra suspend on first revisit may change the search or its evidence.
+    auto demand = std::make_shared<WorldEvaluator>(root, false);
+    SearchWorker worker(world, max_game_plies, catalog, SearchUse::FullResult,
+                        {.leaf_batch = 16, .defer_world_policy = true});
+    const auto [own, reply, measured] = play(holding(odd), [&](const PlayerView& view, auto seed, auto turn) {
+        worker.begin(view, seed, turn);
+        while (!worker.pending().empty()) {
+            auto values = demand->evaluate(worker.pending());
+            worker.supply(values);
+        }
+        return worker.take_result();
+    }, demand);
+    expect_same_search(own, joint);
+    expect_same_search(reply, joint_reply);
+    EXPECT_EQ(measured->paired, 0U);
+    EXPECT_GT(measured->other_priors, 0U);
+    EXPECT_EQ(measured->other_priors_named, 0U);
+}
+
+TEST(SearchTest, WorldCalibrationChangesOnlyTheWorldLeafBackup) {
+    using namespace cppsml;
+    constexpr unsigned cap = 160;
+    const auto catalog = load_catalog();
+    const State initial = initial_state(catalog, kPlayerCount, cap, 4321);
+    State hiding = initial;
+    const auto card = hiding.unknown_card_ids.front();
+    hiding.players[hiding.current_player].reserves[0] = Reserve{catalog.card(card).tier, card, true};
+    hiding.unknown_card_ids.erase(card);
+    PuctSearchConfig config{1, 1.5, 0, {}, {0, {}}, false};
+    config.world_leaves = WorldLeaves::Own;
+    const auto run = [&](const State& state, float actor_value) {
+        auto evaluator = std::make_shared<FakeEvaluator>(PrimaryFamily::Take, actor_value);
+        SearchSession session(config, evaluator, cap, catalog);
+        const auto root = observe_actor(main_of(state));
+        const auto fresh = session.run(root, 9090, 0);
+        // No tree reuse: the same backed-up values must also follow from raw memo hits.
+        const auto rows = evaluator->seen.size();
+        expect_same_search(fresh, session.run(root, 9090, 0));
+        EXPECT_EQ(evaluator->seen.size(), rows);
+        return fresh;
+    };
+    config.simulation_budget = 16;
+    const auto uncalibrated = run(hiding, 1.0F);
+    config.world_leaf_calibration = WorldLeafCalibration{};
+    expect_same_search(uncalibrated, run(hiding, 1.0F));
+
+    // One TAKE: the sole backed-up utility is the negative of the other seat's value.
+    config.simulation_budget = 1;
+    config.world_leaf_calibration = WorldLeafCalibration{1.0, -0.5};
+    for (const float u : {-1.0F, -0.5F, 0.0F, 0.5F, 1.0F}) {
+        const auto world = run(hiding, u);
+        const double s = std::clamp((1.0 + u) / 2.0, 1e-6, 1.0 - 1e-6);
+        const double expected = 1.0 - 2.0 / (1.0 + std::exp(0.5) * (1.0 - s) / s);
+        ASSERT_EQ(visit_sum(world), 1U);
+        EXPECT_NEAR(*world.mean_action_values[selected_index(world)], expected, 1e-12);
+        EXPECT_FLOAT_EQ(world.root_value, static_cast<float>(expected));
+        EXPECT_FLOAT_EQ(world.root_evaluator_value, u);
+        EXPECT_FLOAT_EQ(run(initial, u).root_value, -u);
+    }
+}
+
+TEST(SearchTest, CachedPriorResumesBeforeFirstLeafRequest) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr unsigned cap = 160;
+    State state = initial_state(catalog, kPlayerCount, cap, 2468);
+    auto& player = state.players[state.current_player];
+    const auto card = state.unknown_card_ids.front();
+    player.reserves[0] = Reserve{catalog.card(card).tier, card, true};
+    state.unknown_card_ids.erase(card);
+    for (std::size_t color = 0; color < kGemColorCount; ++color) {
+        player.tokens[color] = 2;
+        state.bank_tokens[color] -= 2;
+    }
+    const auto root = [&](const std::size_t extra) {
+        Decision cleanup{state, DecisionPhase::Cleanup};
+        ++cleanup.state.players[state.current_player].tokens[extra];
+        --cleanup.state.bank_tokens[extra];
+        return observe_actor(cleanup);
+    };
+    PuctSearchConfig config{4, 1.5, 0, {}, {0, {}}, true};
+    config.world_leaves = WorldLeaves::Own;
+    config.model_simulations = 0;
+    auto warmup = config;
+    warmup.simulation_budget = 1;
+    SearchWorker worker(
+        config, cap, catalog, SearchUse::FullResult, {.fast_search = warmup, .leaf_batch = 2});
+    const auto supply = [&] {
+        std::vector<SearchEvaluation> rows;
+        for (const auto& input : worker.pending()) {
+            auto& row = rows.emplace_back();
+            const auto& tokens = input.view.state().players[input.view.actor()].tokens;
+            for (const auto& choice : input.choices) {
+                bool extra = false;
+                for (std::size_t c = 0; c < kGemColorCount; ++c) {
+                    if (choice.returned(c) && tokens[c] == 3) extra = true;
+                }
+                row.policy_logits.push_back(extra ? 20.0F : 0.0F);
+            }
+        }
+        worker.supply(rows);
+    };
+    worker.begin_fast(root(0), 100, 0);
+    while (!worker.pending().empty()) supply();
+    ASSERT_EQ(worker.completed_simulations(), 1U);
+
+    worker.begin(root(1), 100, 0);
+    ASSERT_EQ(worker.pending().size(), 1U);
+    supply();
+    // Broken worker exposes one row here and spins retiring the waiter.
+    ASSERT_EQ(worker.pending().size(), 2U);
+    while (!worker.pending().empty()) supply();
+    ASSERT_TRUE(worker.complete());
+    const auto result = worker.take_result();
+    EXPECT_EQ(result.completed_simulations, 4U);
+    EXPECT_EQ(result.visit_counts, (std::vector<std::uint64_t>{0, 0, 0, 4, 0}));
+}
+
+// Using cached logits immediately instead of resuming the wave in order moves a visit from
+// choice 3 to 4.
+TEST(SearchTest, PrefetchedWorldPolicyPreservesLeafBatchVisitOrder) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr unsigned seed = 46, cap = 160;
+    Decision decision{initial_state(catalog, kPlayerCount, cap, seed), DecisionPhase::Main};
+    detail::EpisodeSeeds draws(seed);
+    std::mt19937 random(seed);
+    for (int i = 0; i < 30; ++i) {
+        const auto choices = decision_choices(decision, cap, catalog);
+        ASSERT_FALSE(detail::play_choice(decision, choices[random() % choices.size()], draws, cap, catalog));
+    }
+    PuctSearchConfig config{96, 1.5, 0.0, {}, PuctMoveSelection{0.0, {}}, false};
+    config.world_leaves = WorldLeaves::Own;
+    config.model_simulations = 0;
+    SearchSession session(config, std::make_shared<SplitEvaluator>(false), cap, catalog, 16);
+    const auto result = session.run(observe_actor(decision), seed, 0);
+    EXPECT_EQ(result.visit_counts, (std::vector<std::uint64_t>{1, 13, 3, 21, 58}));
+}
+
 TEST(SearchTest, ProofResolvesTheStartersClosingTurn) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2437,7 +2641,7 @@ TEST(SearchTest, ProofResolvesTheStartersClosingTurn) {
             const std::string label = result.algorithm_contract + (proving ? " proving" : "");
             EXPECT_EQ(result.resolved, proving) << label;
             if (!proving) continue;
-            EXPECT_EQ(result.selected_choice.primary.target_card_id, card) << label;
+            EXPECT_EQ(result.selected_choice.target_card_id(), card) << label;
             const std::size_t selected = selected_index(result);
             EXPECT_EQ(result.policy_target[selected], 1.0) << label;
             EXPECT_EQ(result.visit_counts[selected], visit_sum(result)) << label;
@@ -2447,11 +2651,6 @@ TEST(SearchTest, ProofResolvesTheStartersClosingTurn) {
     }
 }
 
-// The closer holds the cost of a visible card that takes it to the target on its reply.
-// Every starting-seat choice that leaves the card in place loses by force; taking the card
-// may not. Proven-losing choices are reported, never played and never taught, though the
-// evaluator prefers one of their families: proven up front with an entry budget, or, with
-// none, as the selection about to be played turns out to lose.
 TEST(SearchTest, ProvenLosingChoicesLeavePlay) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2472,7 +2671,7 @@ TEST(SearchTest, ProvenLosingChoicesLeavePlay) {
     const std::vector<TurnChoice> choices =
         decision_choices(main_of(state), max_game_plies, catalog);
 
-    // The evaluator prefers the losing takes so strongly that every other prior underflows.
+    // Every non-losing prior underflows.
     for (const std::uint32_t entry_budget : {20'000U, 0U}) {
         const SearchProofConfig proof{2, 200'000, entry_budget};
         PuctSearchConfig puct{32, 1.5, 0.25, std::nullopt, PuctMoveSelection{0.0, {}}, false};
@@ -2490,11 +2689,10 @@ TEST(SearchTest, ProvenLosingChoicesLeavePlay) {
             ASSERT_EQ(result.proven_losing.size(), choices.size()) << label;
             std::size_t losing = 0;
             for (std::size_t row = 0; row < choices.size(); ++row) {
-                const bool takes_card = choices[row].primary.target_card_id == card;
+                const bool takes_card = choices[row].target_card_id() == card;
                 if (entry_budget != 0) {
                     EXPECT_EQ(result.proven_losing[row], !takes_card)
                         << label << " " << result.candidate_keys[row];
-                    // Proven up front, a losing choice takes no simulation from the rest.
                     if (!takes_card) EXPECT_EQ(result.visit_counts[row], 0U) << label;
                 }
                 if (!result.proven_losing[row]) continue;
@@ -2503,7 +2701,7 @@ TEST(SearchTest, ProvenLosingChoicesLeavePlay) {
                 EXPECT_EQ(result.policy_target[row], 0.0) << label;
             }
             EXPECT_GT(losing, 0U) << label;
-            EXPECT_EQ(result.selected_choice.primary.target_card_id, card) << label;
+            EXPECT_EQ(result.selected_choice.target_card_id(), card) << label;
             if (entry_budget != 0) {
                 EXPECT_EQ(visit_sum(result), 32U) << label << " searches the choices in play";
             }
@@ -2512,9 +2710,44 @@ TEST(SearchTest, ProvenLosingChoicesLeavePlay) {
     }
 }
 
-// A stopped ponder slice has already certified some losing choices. Resuming that
-// exact decision must spend its next simulations on the remaining choices, not forget
-// the proofs and rediscover the same losses at the next stop.
+// A visit lock certifies the count leader, not that it survives verification.
+TEST(SearchTest, LockedLeaderCannotBypassTheLossProof) {
+    using namespace cppsml;
+    const Catalog catalog = load_catalog();
+    constexpr std::uint32_t cap = 160;
+    auto [threatened, card] = closer_can_score(catalog, cap);
+    threatened.current_player = threatened.starting_player;
+    threatened.game_ply = 2;
+    const Decision opening = main_of(initial_state(catalog, kPlayerCount, cap, 2911));
+    const Decision defense = main_of(threatened);
+    // A backed-up -1 cannot outweigh the single take's exploration bonus.
+    PuctSearchConfig config{128, 1024.0, 0.0, std::nullopt, PuctMoveSelection{0.0, {}}, false};
+    config.proof = SearchProofConfig{2, 200'000, 0};
+    for (const auto batch : {1U, 16U}) {
+        SearchWorker selected(config, cap, catalog, SearchUse::SelectedAction, {.leaf_batch = batch});
+        SearchWorker full(config, cap, catalog, SearchUse::FullResult, {.leaf_batch = batch});
+        PeakedEvaluator evaluator(PrimaryFamily::Take);
+        for (const auto* decision : {&opening, &defense}) {
+            for (auto* worker : {&selected, &full}) {
+                worker->begin(observe_actor(*decision), 2911, 0);
+                while (!worker->complete()) {
+                    auto results = evaluator.evaluate(worker->pending());
+                    worker->supply(results);
+                }
+            }
+            EXPECT_EQ(selected.selected_choice(), full.selected_choice());
+            if (decision == &opening) {
+                EXPECT_LT(selected.completed_simulations(), full.completed_simulations());
+            } else {
+                const auto result = full.take_result();
+                ASSERT_TRUE(std::ranges::any_of(result.proven_losing, [](bool lost) { return lost; }));
+                EXPECT_EQ(selected.completed_simulations(), config.simulation_budget);
+                EXPECT_EQ(selected.selected_choice().target_card_id(), card);
+            }
+        }
+    }
+}
+
 TEST(SearchTest, ResumedPonderingKeepsProvenLossesUntilTheRootChanges) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2540,7 +2773,7 @@ TEST(SearchTest, ResumedPonderingKeepsProvenLossesUntilTheRootChanges) {
             observe_actor(threatened), 82, 0, running, 64);
         ASSERT_TRUE(resumed.reused_tree);
         EXPECT_EQ(visit_sum(resumed), 64U);
-        EXPECT_EQ(resumed.selected_choice.primary.target_card_id, card);
+        EXPECT_EQ(resumed.selected_choice.target_card_id(), card);
         for (std::size_t action = 0; action < first.proven_losing.size(); ++action) {
             if (!first.proven_losing[action]) continue;
             EXPECT_TRUE(resumed.proven_losing[action]);
@@ -2577,9 +2810,6 @@ TEST(SearchTest, ResumedPonderingStillSearchesWhenEveryChoiceIsProvenLosing) {
     EXPECT_EQ(resumed.proven_losing, first.proven_losing);
 }
 
-// Proofs read only their actor's view. The root seat cannot tell two worlds that differ in
-// the closer's concealed winning card, so its search -- root proofs, proofs of the entries
-// its simulations expand, and the choices they exclude -- is identical in both.
 TEST(SearchTest, ProofsDependOnTheRootViewAlone) {
     using namespace cppsml;
     const Catalog catalog = load_catalog();
@@ -2633,7 +2863,7 @@ TEST(SearchTest, SearchDrawsAreRandom123Philox4x32) {
     EXPECT_EQ(philox4x32_10({0x243f6a88U, 0x85a308d3U, 0x13198a2eU, 0x03707344U},
                             {0xa4093822U, 0x299f31d0U}),
               (Block{0xd16cfe09U, 0x94fdccebU, 0x5001e420U, 0x24126ea1U}));
-    // An address's words are low word first; the draw joins the block's first two words.
+    // Words low first; draw joins the block's first two words.
     EXPECT_EQ(addressed_draw(0x299f31d0a4093822ULL, 0x85a308d3243f6a88ULL, 0x0370734413198a2eULL),
               0xd16cfe0994fdccebULL);
 }

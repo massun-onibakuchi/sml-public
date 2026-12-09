@@ -16,10 +16,9 @@ using cppsml::TimeAllocation;
 using cppsml::TurnTimer;
 using cppsml::TurnTimerEnd;
 
-// One simulated millisecond per simulation: a search's simulations are its time.
+// Simulations are time: 1 ms each.
 constexpr SimulatedTime kMillisecondSimulations{1.0, 0.0, 0.0};
 
-// A MAIN root that selects by visits, at a scripted standing.
 class Progress final : public cppsml::SearchProgress {
 public:
     Progress() {
@@ -39,7 +38,7 @@ RootStanding unstable(const std::uint64_t leader, const std::uint64_t runner_up)
     return {leader, runner_up, true};
 }
 
-// Even shares of the bank over 30 turns: a 3 s bank's first turn has a 100 ms soft budget.
+// 3 s bank's first turn: 100 ms soft budget.
 TimeAllocation even() { return {30.0, 8.0, std::nullopt, 1.0}; }
 
 GameClock bank_at_first_turn(const std::uint64_t milliseconds = 3'000) {
@@ -48,15 +47,11 @@ GameClock bank_at_first_turn(const std::uint64_t milliseconds = 3'000) {
     return clock;
 }
 
-// The simulations after which the timer first ends a search that keeps `progress`'s
-// standing, polling once per simulation.
 std::uint64_t simulations_until_due(TurnTimer& timer, Progress& progress) {
     while (!timer.due(progress)) ++progress.simulations;
     return progress.simulations;
 }
 
-// A root that stays unstable is extended once, to the extension's limit, and no further;
-// a stable root ends at its soft budget; a root that turns stable ends there and then.
 TEST(TurnTimerTest, AnUnstableRootExtendsToItsLimitAndNoFurther) {
     TimeAllocation allocation = even();
     allocation.extension = 2.0;
@@ -86,30 +81,27 @@ TEST(TurnTimerTest, AnUnstableRootExtendsToItsLimitAndNoFurther) {
     EXPECT_TRUE(between.due(settling));
 }
 
-// Settling ends a search whose leader the turn's remaining simulations cannot overtake,
-// counting the extension an unstable root could still take; a resolved root ends at once.
 TEST(TurnTimerTest, ASettledOrResolvedRootEndsBeforeItsBudget) {
     TimeAllocation allocation = even();
     allocation.settle_after = 0.25;
     allocation.extension = 2.0;
     const GameClock clock = bank_at_first_turn();
 
-    // A reused tree: the leader inherited a lead of 60, which the 59 simulations left
-    // after 41 of 100 cannot close.
+    // Inherited lead 60 > 59 simulations left after 41 of 100.
     Progress decided;
     decided.root = stable(500, 440);
     TurnTimer settled(allocation, clock, 0.0, kMillisecondSimulations);
     EXPECT_EQ(simulations_until_due(settled, decided), 41U);
     EXPECT_EQ(settled.end(), TurnTimerEnd::Settled);
 
-    // Thirty simulations carried in flight may still land on the runner-up.
+    // 30 in flight may still land on the runner-up.
     Progress carried;
     carried.root = stable(500, 440);
     carried.in_flight = 30;
     TurnTimer waiting(allocation, clock, 0.0, kMillisecondSimulations);
     EXPECT_EQ(simulations_until_due(waiting, carried), 71U);
 
-    // The same lead on an unstable root must outlast the extension: 200 - 141 < 60.
+    // Unstable: must outlast the extension, 200 - 141 < 60.
     Progress contested;
     contested.root = unstable(500, 440);
     TurnTimer extended(allocation, clock, 0.0, kMillisecondSimulations);
@@ -123,8 +115,7 @@ TEST(TurnTimerTest, ASettledOrResolvedRootEndsBeforeItsBudget) {
     EXPECT_EQ(resolved.end(), TurnTimerEnd::Resolved);
 }
 
-// A CLEANUP root selects by value: its visit standing neither settles nor extends it, and
-// it has what its turn's MAIN left of the turn's budget.
+// CLEANUP selects by value; it gets what MAIN left of the turn budget.
 TEST(TurnTimerTest, ACleanupSharesItsTurnsBudgetAndIsNotJudgedByVisits) {
     TimeAllocation allocation = even();
     allocation.settle_after = 0.0;
@@ -141,8 +132,6 @@ TEST(TurnTimerTest, ACleanupSharesItsTurnsBudgetAndIsNotJudgedByVisits) {
     EXPECT_EQ(timer.end(), TurnTimerEnd::Budget);
 }
 
-// A timer serves every invocation over its decision: the work of ended invocations
-// counts toward the budget, and the latched end stays.
 TEST(TurnTimerTest, InvocationsOverOneDecisionShareItsBudget) {
     const GameClock clock = bank_at_first_turn();
     TurnTimer timer(even(), clock, 0.0, SimulatedTime{0.5, 1.0, 2.0});
@@ -163,8 +152,7 @@ TEST(TurnTimerTest, InvocationsOverOneDecisionShareItsBudget) {
     EXPECT_TRUE(timer.due(late));
 }
 
-// Spending every turn's hard budget, the most an allocation ever grants, does not empty
-// the bank in a game half again the usual length.
+// Hard budgets every turn, game 1.5x usual length: bank not emptied.
 TEST(TurnTimerTest, AllocationAloneNeverExhaustsABank) {
     GameClock clock({ClockKind::Bank, {900'000, 900'000}});
     double now = 0.0;
@@ -180,7 +168,6 @@ TEST(TurnTimerTest, AllocationAloneNeverExhaustsABank) {
     EXPECT_GT(clock.remaining_ms(0, now), 0);
 }
 
-// A turn allowance is the whole budget of each of its turns and is never extended.
 TEST(TurnTimerTest, ATurnAllowanceIsItsBudget) {
     GameClock clock({ClockKind::Turn, {250, 250}});
     clock.run(0, 0, 0.0);

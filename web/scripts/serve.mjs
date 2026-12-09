@@ -1,6 +1,5 @@
-// Serve web/dist locally: `npm run serve [-- PORT]`. Applies the site's `_headers` as
-// Cloudflare static assets do (prefix `*` rules), without caching, so local runs see the
-// production CSP and rebuilds show at once.
+// Serves web/dist with the site's `_headers` (prefix `*` rules) and no caching: `npm run serve
+// [-- PORT]`.
 
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -22,7 +21,6 @@ const types = {
   ".map": "application/json",
 };
 
-// [[path pattern, [[name, value], ...]], ...] from `_headers`.
 const rules = [];
 for (const line of readFileSync(join(root, "_headers"), "utf8").split("\n")) {
   if (!line.trim() || line.trimStart().startsWith("#")) continue;
@@ -32,7 +30,7 @@ for (const line of readFileSync(join(root, "_headers"), "utf8").split("\n")) {
 const matches = (pattern, path) => (pattern.endsWith("*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern);
 
 createServer((request, response) => {
-  // URL paths always use '/', including on Windows. Keep them separate from disk paths.
+  // URL paths always use '/', even on Windows.
   let path;
   try {
     path = decodeURIComponent(new URL(request.url, "http://local").pathname);

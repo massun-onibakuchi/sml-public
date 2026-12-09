@@ -1,6 +1,5 @@
-"""Opening a published artifact's envelope: its root and manifest, each named payload, and
-the inventory that holds exactly those files (docs/specs/experiment-system.md#artifact-
-identity-and-publication). Owners keep their schemas, identities and compatibility."""
+"""Published artifact envelopes (docs/specs/experiment-system.md#artifact-identity-and-publication).
+"""
 
 from __future__ import annotations
 
@@ -9,17 +8,22 @@ from collections.abc import Callable, Collection, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from splendor_ai.artifacts.identity import sha256_file
+from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256, sha256_file
 from splendor_ai.artifacts.scalars import decimal_uint
 
-# A checkout that never fetched its LFS objects holds this text in place of a payload.
+# Git LFS pointer: an unfetched payload.
 _LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
+
+
+def seal_manifest(manifest: dict[str, Any]) -> bytes:
+    manifest["payload_sha256"] = manifest_payload_sha256(manifest)
+    return canonical_json_bytes(manifest)
 
 
 def open_manifest(
     path: str | Path, label: str, *, parse_constant: Callable[[str], Any] | None = None
 ) -> tuple[Path, Any]:
-    """The absolute artifact root and its parsed `manifest.json`; neither may be a symlink."""
+    """Neither root nor `manifest.json` may be a symlink."""
     root = Path(path).absolute()
     manifest_path = root / "manifest.json"
     if root.is_symlink() or manifest_path.is_symlink():
@@ -27,9 +31,8 @@ def open_manifest(
     return root, json.loads(manifest_path.read_bytes(), parse_constant=parse_constant)
 
 
-def payload_path(root: Path, relative: str, label: str) -> Path:
-    """The named payload `relative` below `root`: a relative path without empty, `.` or `..`
-    components, none of whose prefixes is a symlink."""
+def _payload_path(root: Path, relative: str, label: str) -> Path:
+    """No empty, `.` or `..` component; no symlinked prefix."""
     parts = relative.split("/") if isinstance(relative, str) else []
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise ValueError(f"{label} payload path is invalid")
@@ -41,9 +44,8 @@ def payload_path(root: Path, relative: str, label: str) -> Path:
 def verify_payload(
     root: Path, relative: str, byte_count: int, sha256: str, label: str
 ) -> Path:
-    """`payload_path`, holding exactly `byte_count` bytes whose SHA-256 is `sha256`. A
-    payload a checkout never fetched from Git LFS is named as such."""
-    path = payload_path(root, relative, label)
+    """Size and SHA-256 check; names an unfetched LFS payload as such."""
+    path = _payload_path(root, relative, label)
     if (
         not path.is_file()
         or path.stat().st_size != byte_count
@@ -61,15 +63,12 @@ def verify_payload(
 
 
 def payload_descriptor(root: Path, relative: str) -> dict[str, str]:
-    """The closed `{path, byte_count, sha256}` descriptor `verify_descriptor` checks, of
-    the payload `relative` below `root`."""
     path = root / relative
     return {"path": relative, "byte_count": str(path.stat().st_size), "sha256": sha256_file(path)}
 
 
 def verify_descriptor(root: Path, descriptor: Any, relative: str, label: str) -> Path:
-    """`verify_payload` of the one payload a closed `{path, byte_count, sha256}` descriptor
-    names, which must be `relative`; `byte_count` is a canonical uint64 decimal string."""
+    """`byte_count` is a canonical uint64 decimal string."""
     if (
         not isinstance(descriptor, Mapping)
         or set(descriptor) != {"path", "byte_count", "sha256"}
@@ -81,8 +80,7 @@ def verify_descriptor(root: Path, descriptor: Any, relative: str, label: str) ->
 
 
 def verify_inventory(root: Path, named: Collection[str], label: str) -> None:
-    """`root` holds exactly the `named` files (relative POSIX paths) and the directories
-    that contain them: no unnamed file or directory, and no named file missing."""
+    """`root` holds exactly the `named` files and their directories."""
     files = set(named)
     expected = files | {
         parent.as_posix()
@@ -98,6 +96,6 @@ def verify_inventory(root: Path, named: Collection[str], label: str) -> None:
 
 
 __all__ = [
-    "open_manifest", "payload_descriptor", "payload_path", "verify_descriptor",
+    "open_manifest", "payload_descriptor", "seal_manifest", "verify_descriptor",
     "verify_inventory", "verify_payload",
 ]

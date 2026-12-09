@@ -1,9 +1,4 @@
-"""Shared model construction and objective execution for training drivers.
-
-A training network adapts one model family to the learner: it finishes a cache batch on the
-device (`prepare`), scores it, and returns the joint objective's rows and the evaluation
-metrics of its value head. EAT reads terminal WDL; NNUE reads every seat's win share.
-"""
+"""Adapts a model family to the learner: EAT reads terminal WDL; NNUE every seat's win share."""
 
 from __future__ import annotations
 
@@ -16,11 +11,12 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from splendor_ai.eat.model import EatPolicyValueModel, build_eat_model
+from splendor_ai.eat.model import EatPolicyValueModel, build_eat_model, load_eat_state
 from splendor_ai.eat.config import EAT_MODEL_CONTRACT
 from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT
-from splendor_ai.nnue.model import NnuePolicyValueModel, build_nnue_model
+from splendor_ai.nnue.model import NnuePolicyValueModel, build_nnue_model, load_nnue_model
 
+from splendor_ai.training.auxiliary import EatAuxiliaryHeads
 from splendor_ai.training.objective import (
     evaluation_metrics,
     expand_policy_targets,
@@ -35,13 +31,21 @@ def _search_value_mix(objective: Mapping[str, Any], use_search_value: bool) -> f
     return mix["weight"] if use_search_value and mix is not None else None
 
 
+def _packed_inputs(batch: Mapping[str, Tensor]) -> dict[str, Tensor]:
+    return {name: batch[name] for name in (
+        "entity_tokens", "entity_pad_index", "unknown_cards", "pool_card_tokens", "candidate_action_tokens",
+        "entity_reference_indices", "candidate_pad_index", "action_masks", "decision_context",
+        "eligible_nobles")}
+
+
 @dataclass(frozen=True)
 class EatTrainingNetwork:
-    """An EAT model under the supervised objective, whose leaf cross-entropy and metrics
-    read the leaf law: a staged-law model is refused rather than fitted to the wrong law."""
+    """Refuses a staged-law model; `auxiliary` heads add losses in training only."""
 
     module: EatPolicyValueModel
     training_forward: Callable | None = None
+    auxiliary: EatAuxiliaryHeads | None = None
+    world_forward: Callable | None = None
 
     def __post_init__(self) -> None:
         if self.module.policy_law != "leaf":
@@ -51,21 +55,23 @@ class EatTrainingNetwork:
         return expand_policy_targets(batch)
 
     def outputs(self, batch: Mapping[str, Tensor]) -> tuple[Tensor, Tensor]:
-        forward = self.module.forward_packed
         if self.module.training and self.training_forward is not None:
-            forward = self.training_forward
-        return forward(
-            entity_tokens=batch["entity_tokens"],
-            entity_pad_index=batch["entity_pad_index"],
-            unknown_cards=batch["unknown_cards"],
-            pool_card_tokens=batch["pool_card_tokens"],
-            candidate_action_tokens=batch["candidate_action_tokens"],
-            entity_reference_indices=batch["entity_reference_indices"],
-            candidate_pad_index=batch["candidate_pad_index"],
-            action_masks=batch["action_masks"],
-            decision_context=batch["decision_context"],
-            eligible_nobles=batch["eligible_nobles"],
-        )
+            outputs = self.training_forward(**_packed_inputs(batch))
+            return outputs if self.auxiliary is None else outputs[:2]
+        return self.module.forward_packed(**_packed_inputs(batch))
+
+    def rows(self, batch: Mapping[str, Tensor]) -> tuple[Tensor, ...]:
+        """Policy, WDL, state grid, row mask, candidate rows, policy scorer hidden layer."""
+        if self.module.training and self.training_forward is not None and self.auxiliary is not None:
+            return self.training_forward(**_packed_inputs(batch))
+        return self.module.forward_packed(**_packed_inputs(batch), rows=True)
+
+    def world_value(self, inputs: Mapping[str, Tensor]) -> Tensor:
+        if self.world_forward is not None:
+            return self.world_forward(**inputs)
+        if "candidate_action_tokens" not in inputs:
+            return self.module.value_packed(**inputs)
+        return self.module.forward_packed(**inputs)[1]
 
     def losses(
         self,
@@ -75,9 +81,16 @@ class EatTrainingNetwork:
         use_search_value: bool,
         outputs: tuple[Tensor, Tensor] | None = None,
     ) -> dict[str, Tensor]:
-        policy_logits, wdl_logits = self.outputs(batch) if outputs is None else outputs
+        auxiliary = self.auxiliary
+        if (outputs is not None or not self.module.training or auxiliary is None
+                or any(target not in batch for target in auxiliary.targets)):
+            auxiliary = None
+        if auxiliary is not None:
+            policy_logits, wdl_logits, state, state_masks, candidate_rows, scorer_hidden = self.rows(batch)
+        else:
+            policy_logits, wdl_logits = self.outputs(batch) if outputs is None else outputs
         weight = _search_value_mix(objective, use_search_value)
-        return joint_loss(
+        losses = joint_loss(
             policy_logits,
             wdl_logits,
             batch["policy_targets"],
@@ -89,11 +102,16 @@ class EatTrainingNetwork:
             search_value_mix_weight=weight,
             policy_weight=batch.get("policy_weight"), value_weight=batch.get("value_weight"),
         )
+        if auxiliary is not None:
+            heads = auxiliary.losses(state, state_masks, candidate_rows, scorer_hidden, batch, self.world_value)
+            losses["loss"] = losses["loss"] + sum(auxiliary.weight(k) * v for k, v in heads.items())
+            losses.update({f"aux_{k}_loss": v for k, v in heads.items()})
+        return losses
 
     def evaluation_rows(
         self, batch: Mapping[str, Tensor], objective: Mapping[str, Any]
     ) -> dict[str, Tensor]:
-        """Per-row objective and metrics of a test split; search values never enter."""
+        """Search values never enter."""
         policy_logits, wdl_logits = self.outputs(batch)
         losses = self.losses(
             batch, objective, use_search_value=False, outputs=(policy_logits, wdl_logits))
@@ -114,27 +132,24 @@ class EatTrainingNetwork:
         return batch["decision_context"][:, 1] > 0.5
 
     def after_step(self) -> None:
-        """Nothing constrains EAT parameters between steps."""
+        """No projection."""
 
 
 @dataclass(frozen=True)
-class NnueTrainingNetwork:
-    """An NNUE model under the supervised objective: its policy's leaf cross-entropy over
-    the legal choices, and its value's cross-entropy between target and predicted win
-    shares of the two seats, the actor's target its terminal win plus half a draw. The
-    cache indexes every batch on the host (`NnueFeatures.batch`), so a step reads no
-    device value back."""
+class _NnueTrainingNetwork:
+    """Value loss: cross-entropy of seats' win shares (win + half draw); no device reads per step."""
 
     module: NnuePolicyValueModel
 
     def prepare(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Places the packed policy targets on the padded grid the losses use."""
-        if batch["value_offsets"].shape[0] != 2 * len(batch["action_masks"]):
+        decisions = len(batch["action_masks"])
+        seats, remainder = divmod(batch["value_offsets"].shape[0], decisions)
+        if remainder != 0 or (batch["wdl_target"].ndim == 1 and seats != 2):
             raise ValueError("terminal WDL targets describe two-seat decisions")
         return expand_policy_targets(batch)
 
     def outputs(self, batch: Mapping[str, Tensor]) -> tuple[Tensor, Tensor]:
-        """Padded policy logits `[B, K]` and seat scores `[B, seats]`, actor first."""
+        """Padded logits `[B, K]`, seat scores `[B, seats]`, actor first."""
         decisions, width = batch["action_masks"].shape
         offsets = batch["value_offsets"]
         scores = self.module.value(batch["value_rows"], offsets, decisions, len(offsets) // decisions)
@@ -147,7 +162,10 @@ class NnueTrainingNetwork:
 
     @staticmethod
     def _share_targets(batch: Mapping[str, Tensor], weight: float | None) -> Tensor:
-        wdl = batch["wdl_target"].long()
+        target = batch["wdl_target"]
+        if target.ndim == 2:
+            return target.float()
+        wdl = target.long()
         actor = (wdl == 2).float() + 0.5 * (wdl == 1).float()
         if weight is not None:
             searched = (1.0 + batch["root_value"].float()) / 2.0
@@ -182,13 +200,13 @@ class NnueTrainingNetwork:
     def evaluation_rows(
         self, batch: Mapping[str, Tensor], objective: Mapping[str, Any]
     ) -> dict[str, Tensor]:
-        """Per-row objective, policy metrics, and the actor's predicted against terminal
-        win share; search values never enter."""
+        """Search values never enter."""
         policy_logits, scores = self.outputs(batch)
         losses = self.losses(batch, objective, use_search_value=False,
                              outputs=(policy_logits, scores))
-        share = F.softmax(scores.float(), -1)[:, 0]
-        target = self._share_targets(batch, None)[:, 0]
+        shares = F.softmax(scores.float(), -1)
+        targets = self._share_targets(batch, None)
+        share, target = shares[:, 0], targets[:, 0]
         wdl = batch["wdl_target"].long()
         return {
             "loss": losses["loss_rows"], "policy_loss": losses["policy_loss_rows"],
@@ -197,7 +215,7 @@ class NnueTrainingNetwork:
                              batch["selected_action_index"],
                              policy_cross_entropy=losses["policy_loss_rows"]),
             "share_logloss": losses["value_loss_rows"],
-            "share_brier": 2.0 * (share - target) ** 2,
+            "share_brier": (shares - targets).square().sum(-1),
             "share_mae": (share - target).abs(),
             "share": share,
             "wdl_loss_rate": (wdl == 0).float(),
@@ -209,28 +227,31 @@ class NnueTrainingNetwork:
         return batch["decision_phase"] == 1
 
     def after_step(self) -> None:
-        """Keeps the value tail inside the int8 range its export rounds to."""
+        """Keeps the value tail in the int8 export range."""
         self.module.value.clip_tail_()
 
 
-TrainingNetwork = EatTrainingNetwork | NnueTrainingNetwork
-
-
-def training_network(module: torch.nn.Module) -> TrainingNetwork:
-    """The training network of a built model of either family."""
-    if isinstance(module, NnuePolicyValueModel):
-        return NnueTrainingNetwork(module)
-    return EatTrainingNetwork(module)
+TrainingNetwork = EatTrainingNetwork | _NnueTrainingNetwork
 
 
 def build_training_network(
     model: Mapping[str, Any], parameter_seed: int, *, catalog_path: str | Path
 ) -> TrainingNetwork:
-    """A fresh network of a resolved training model; an NNUE model's folds read the native
-    row tables of the catalog at `catalog_path`."""
+    """NNUE folds read the catalog's native row tables."""
     if model["contract"] == EAT_MODEL_CONTRACT:
         return EatTrainingNetwork(build_eat_model(model["resolved_config"], parameter_seed))
     if model["contract"] == NNUE_MODEL_CONTRACT:
-        return NnueTrainingNetwork(build_nnue_model(
+        return _NnueTrainingNetwork(build_nnue_model(
             model["resolved_config"], parameter_seed, catalog_path=catalog_path))
+    raise ValueError("unsupported training model contract")
+
+
+def load_training_network(
+    model: Mapping[str, Any], state: Mapping[str, Tensor]
+) -> TrainingNetwork:
+    """Instantiate directly from `state` without random parameter initialization or catalog load."""
+    if model["contract"] == EAT_MODEL_CONTRACT:
+        return EatTrainingNetwork(load_eat_state(model["resolved_config"], state))
+    if model["contract"] == NNUE_MODEL_CONTRACT:
+        return _NnueTrainingNetwork(load_nnue_model(model["resolved_config"], state))
     raise ValueError("unsupported training model contract")

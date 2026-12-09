@@ -18,12 +18,10 @@ import yaml
 
 
 class _AuthoredLoader(yaml.SafeLoader):
-    """`SafeLoader` whose float resolver accepts JSON/YAML-1.2 exponent forms."""
+    """Accepts JSON/YAML-1.2 exponent floats."""
 
 
-# PyYAML resolves YAML 1.1 floats, which demand both a fractional dot and a signed
-# exponent, so authored `1e-12` or `3e-4` would otherwise reach a resolver as a string
-# and fail its contract instead of passing through unchanged.
+# YAML 1.1 would read `1e-12` as a string.
 _AuthoredLoader.add_implicit_resolver(
     "tag:yaml.org,2002:float",
     re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)[eE][-+]?[0-9]+\Z"),
@@ -190,11 +188,29 @@ def _prepare_cache(args: argparse.Namespace) -> dict[str, Any]:
     return {"cache_key": cache.cache_key, "locator": str(cache.root)}
 
 
-def _train(args: argparse.Namespace) -> dict[str, Any]:
+def _prepare_run_cache(args: argparse.Namespace, preparation: Mapping[str, Any]):
     from splendor_ai.preparation.cache import prepare_training_cache
+    from splendor_ai.training.reference_entropy import policy_target_reference
+
+    return prepare_training_cache(
+        args.source,
+        preparation["split"],
+        args.cache_root,
+        sampling=preparation["sampling"],
+        policy_target_contract=preparation["policy_target_contract"],
+        reference_entropy=policy_target_reference(
+            preparation["policy_target_contract"],
+            _locations(args.locate),
+            device_type=args.device_type,
+        ),
+        feature_contract=preparation["feature_contract"],
+        catalog_path=args.catalog,
+    )
+
+
+def _train(args: argparse.Namespace) -> dict[str, Any]:
     from splendor_ai.training.checkpoint import open_learner_checkpoint
     from splendor_ai.training.contracts import resolve_training_run
-    from splendor_ai.training.reference_entropy import policy_target_reference
     from splendor_ai.training.fit import (
         resume_training,
         train_fresh,
@@ -206,20 +222,7 @@ def _train(args: argparse.Namespace) -> dict[str, Any]:
     if latest_output == selected_output:
         raise ValueError("latest and selected checkpoint outputs must be distinct")
     run = resolve_training_run(_mapping(args.run, "training run"))
-    preparation = run["preparation"]
-    cache = prepare_training_cache(
-        args.source,
-        preparation["split"],
-        args.cache_root,
-        sampling=preparation["sampling"],
-        policy_target_contract=preparation["policy_target_contract"],
-        reference_entropy=policy_target_reference(
-            preparation["policy_target_contract"], _locations(args.locate),
-            device_type=args.device_type,
-        ),
-        feature_contract=preparation["feature_contract"],
-        catalog_path=args.catalog,
-    )
+    cache = _prepare_run_cache(args, run["preparation"])
     common = {
         "cache": cache,
         "checkpoint_root": args.checkpoint_root,
@@ -246,26 +249,11 @@ def _train(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _evaluate_test(args: argparse.Namespace) -> dict[str, Any]:
-    from splendor_ai.preparation.cache import prepare_training_cache
     from splendor_ai.training.checkpoint import open_learner_checkpoint
     from splendor_ai.training.evaluation import evaluate_checkpoint
-    from splendor_ai.training.reference_entropy import policy_target_reference
 
     checkpoint = open_learner_checkpoint(args.checkpoint)
-    preparation = checkpoint.manifest["resolved_run"]["preparation"]
-    cache = prepare_training_cache(
-        args.source,
-        preparation["split"],
-        args.cache_root,
-        sampling=preparation["sampling"],
-        policy_target_contract=preparation["policy_target_contract"],
-        reference_entropy=policy_target_reference(
-            preparation["policy_target_contract"], _locations(args.locate),
-            device_type=args.device_type,
-        ),
-        feature_contract=preparation["feature_contract"],
-        catalog_path=args.catalog,
-    )
+    cache = _prepare_run_cache(args, checkpoint.manifest["resolved_run"]["preparation"])
     metrics = evaluate_checkpoint(
         checkpoint,
         cache,
@@ -297,6 +285,52 @@ def _dump_row_metrics(args: argparse.Namespace) -> dict[str, Any]:
         data_workers=args.data_workers,
     )
     return {"cache_key": cache.cache_key, "locator": str(destination)}
+
+
+def _prepare_generation(args: argparse.Namespace) -> dict[str, str]:
+    from splendor_ai.training.window.generation import prepare_generation
+
+    path = prepare_generation(args.window, args.stores, args.targets, args.output,
+                              parameter_seed=args.parameter_seed, order_seed=args.order_seed,
+                              workers=args.workers, device=args.device, precision=args.precision,
+                              predictions=args.predictions)
+    return {"spec": str(path)}
+
+
+def _reference_evidence(args: argparse.Namespace) -> dict[str, Any]:
+    from splendor_ai.actors.published import open_actor
+    from splendor_ai.policies.deployed import board_search
+    from splendor_ai.policies.search import resolve_search
+    from splendor_ai.preparation.evidence.reference import sample_rows, search_reference
+    from splendor_ai.preparation.evidence.store import EvidenceStore
+
+    store = EvidenceStore(args.store)
+    rows = sample_rows(store, args.rows, args.seed, contested=args.contested)
+    search = resolve_search({**board_search(args.simulations), "reuse_tree": False})
+    actor = open_actor(args.actor)
+    found = search_reference(store, sorted(args.sources), rows, actor.native, actor.artifact_ref, search,
+                             args.output, execution_root=args.seed, sessions=args.sessions)
+    return {"store": str(args.output), "decisions": len(found)}
+
+
+def _reanalyse_evidence(args: argparse.Namespace) -> dict[str, Any]:
+    import numpy as np
+
+    from splendor_ai.actors.published import open_actor
+    from splendor_ai.policies.deployed import board_search
+    from splendor_ai.policies.search import resolve_search
+    from splendor_ai.preparation.evidence.reanalyse import reanalyse_store
+    from splendor_ai.preparation.evidence.store import EvidenceStore
+
+    store = EvidenceStore(args.store)
+    actor = open_actor(args.actor)
+    search = resolve_search({**board_search(args.simulations, 0), "reuse_tree": False, "proof": None})
+    out = reanalyse_store(
+        store, sorted(args.sources), actor.native, actor.artifact_ref, search, args.output,
+        execution_root=args.seed, max_rows=args.max_rows, seed=args.seed,
+        concurrent=args.concurrent, sessions=args.sessions,
+    )
+    return {"store": str(args.output), "decisions": len(out), "reanalysed": int(np.asarray(out.full).sum())}
 
 
 def _export_onnx(args: argparse.Namespace) -> dict[str, Any]:
@@ -483,6 +517,49 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     register_evidence_commands(commands)
+
+    generation = commands.add_parser("prepare-generation", help="prepare a rolling EAT window and its train-window spec")
+    generation.add_argument("window", type=Path, help="teacher checkpoints and chunk extents of the lineages (JSON)")
+    generation.add_argument("--stores", type=Path, required=True, help="host-local compact evidence cache")
+    generation.add_argument("--targets", type=Path, required=True, help="reusable hybrid and trajectory targets")
+    generation.add_argument("--output", type=Path, required=True, help="fit directory; its basename names the checkpoint")
+    generation.add_argument("--parameter-seed", type=_nonnegative_int, default=101)
+    generation.add_argument("--order-seed", type=_nonnegative_int, default=201)
+    generation.add_argument("--workers", type=_positive_int, default=8)
+    generation.add_argument("--device", default="cuda")
+    generation.add_argument("--precision", choices=("float32", "bf16"), default="float32",
+                            help="of anchor and teacher scoring; bf16 targets differ within that precision")
+    generation.add_argument("--predictions", type=Path,
+                            help="cache of per-checkpoint scores per store (default: TARGETS/pred-v1); "
+                                 "publish it to spare other hosts the scoring")
+    generation.set_defaults(handler=_prepare_generation)
+
+    reference = commands.add_parser(
+        "reference-evidence", help="search a reference over a store's decisions without concealed reserves")
+    reference.add_argument("--store", type=Path, required=True)
+    reference.add_argument("--sources", type=Path, nargs="+", required=True, help="the store's chunks")
+    reference.add_argument("--actor", type=Path, required=True)
+    reference.add_argument("--output", type=Path, required=True)
+    reference.add_argument("--rows", type=int, required=True)
+    reference.add_argument("--seed", type=int, required=True, help="row sample and execution root")
+    reference.add_argument("--simulations", type=int, default=2048)
+    reference.add_argument("--contested", type=float, default=1.0,
+                           help="keep decisions whose unsearched value lies within this of zero")
+    reference.add_argument("--sessions", type=int, default=1, help="evaluator sessions searching at once")
+    reference.set_defaults(handler=_reference_evidence)
+
+    reanalyse = commands.add_parser(
+        "reanalyse-evidence", help="re-search open states of an evidence store with a stronger actor")
+    reanalyse.add_argument("--store", type=Path, required=True)
+    reanalyse.add_argument("--sources", type=Path, nargs="+", required=True, help="the store's chunks")
+    reanalyse.add_argument("--actor", type=Path, required=True)
+    reanalyse.add_argument("--output", type=Path, required=True)
+    reanalyse.add_argument("--simulations", type=int, default=64)
+    reanalyse.add_argument("--max-rows", type=int, help="subsample at most this many open MAIN rows")
+    reanalyse.add_argument("--seed", type=int, default=0)
+    reanalyse.add_argument("--concurrent", type=int, default=256)
+    reanalyse.add_argument("--sessions", type=int, default=1)
+    reanalyse.set_defaults(handler=_reanalyse_evidence)
 
     supervised = commands.add_parser(
         "generate-supervised", help="generate supervised PV source data"
@@ -736,3 +813,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = ["main"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

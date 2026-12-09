@@ -1,10 +1,5 @@
-"""Shared GCE instance monitor hook for coding-agent adapters.
-
-A session arms the monitor by running a `gcloud ... compute` command. While armed, each stop
-lists the project's instances: none disarms silently; a set not yet reported asks the agent to
-finalize the instances it owns. Codex feeds hook payloads on stdin; OMP and Pi pass a
-payload file whose stop payload also carries the turn's shell commands.
-"""
+"""After compute activity, list project instances at each stop. Report unseen sets; an empty
+listing disarms the monitor."""
 
 from __future__ import annotations
 
@@ -54,7 +49,6 @@ together with any instance this session created."""
 
 
 def list_instances() -> list[dict[str, Any]] | str:
-    """Return the project's instances, or an error description when listing fails."""
     try:
         result = subprocess.run(
             ["gcloud", "compute", "instances", "list", "--format=json"],
@@ -105,7 +99,6 @@ def record_activity(payload: dict[str, Any], commands: list[Any]) -> None:
 
 
 def stop_prompt(payload: dict[str, Any]) -> str | None:
-    """Return the finalization prompt, or None when nothing new needs attention."""
     commands = payload.get("commands")
     if isinstance(commands, list):
         record_activity(payload, commands)
@@ -125,7 +118,6 @@ def stop_prompt(payload: dict[str, Any]) -> str | None:
         fingerprint = PROBE_FAILED
         prompt = PROBE_FAILED_PROMPT.format(error=instances[-2000:])
 
-    # Report each distinct state once; an unchanged set was already handled or kept.
     if marker.read_text() == fingerprint:
         return None
     marker.write_text(fingerprint)

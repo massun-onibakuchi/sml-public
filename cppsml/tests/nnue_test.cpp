@@ -6,6 +6,7 @@
 #include "splendor/detail/episode.hpp"
 #include "splendor/detail/turn.hpp"
 #include "splendor/seed.hpp"
+#include "nnue/arithmetic_internal.hpp"
 #include "nnue/rows_internal.hpp"
 
 #include <gtest/gtest.h>
@@ -32,7 +33,6 @@ constexpr std::uint32_t kPlies = 400;
 
 Catalog load_catalog() { return Catalog::load(CPPSML_CATALOG); }
 
-// Decisions of uniformly random games of `seats` seats, as complete worlds.
 std::vector<Decision> random_decisions(
     const Catalog& catalog, const std::uint8_t seats, const std::uint64_t seed, const std::size_t games) {
     std::vector<Decision> out;
@@ -60,7 +60,6 @@ std::set<std::uint16_t> row_set(const NnueFrame& frame) {
     return rows;
 }
 
-// `decision` with every seat moved `shift` places up the table.
 Decision renamed(const Decision& decision, const std::uint8_t shift) {
     Decision out = decision;
     State& state = out.state;
@@ -76,26 +75,41 @@ Decision renamed(const Decision& decision, const std::uint8_t shift) {
     return out;
 }
 
+struct RandomValue {
+    static constexpr std::uint32_t kWidth = 24, kHidden1 = 8, kHidden2 = 6;
+    std::uint8_t seat_offsets;
+    std::vector<float> table, bias, weights1, bias1, weights2, bias2, weights3;
+
+    RandomValue(const std::uint8_t seats, const std::uint64_t seed) : seat_offsets(seats) {
+        const std::size_t rows = NnueRowLayout(seat_offsets).size();
+        std::mt19937_64 engine(seed);
+        std::normal_distribution<float> normal;
+        const auto filled = [&](const std::size_t count, const float scale) {
+            std::vector<float> values(count);
+            for (float& value : values) value = scale * normal(engine);
+            return values;
+        };
+        table = filled(rows * kWidth, 0.04F);
+        bias = filled(kWidth, 0.3F);
+        weights1 = filled(kHidden1 * 2 * kWidth, 0.3F);
+        bias1 = filled(kHidden1, 0.2F);
+        weights2 = filled(kHidden2 * kHidden1, 0.5F);
+        bias2 = filled(kHidden2, 0.2F);
+        weights3 = filled(kHidden2, 1.0F);
+    }
+
+    NnueFloatWeights floats() const {
+        return {seat_offsets, kWidth, kHidden1, kHidden2, table, bias, weights1, bias1,
+                weights2, bias2, weights3, 0.1F};
+    }
+};
+
 NnueWeights random_weights(const std::uint8_t seat_offsets, const std::uint64_t seed) {
-    constexpr std::uint32_t kWidth = 24, kHidden1 = 8, kHidden2 = 6;
-    const std::size_t rows = NnueRowLayout(seat_offsets).size();
-    std::mt19937_64 engine(seed);
-    std::normal_distribution<float> normal;
-    const auto filled = [&](const std::size_t count, const float scale) {
-        std::vector<float> values(count);
-        for (float& value : values) value = scale * normal(engine);
-        return values;
-    };
-    const std::vector<float> table = filled(rows * kWidth, 0.04F), bias = filled(kWidth, 0.3F);
-    const std::vector<float> weights1 = filled(kHidden1 * 2 * kWidth, 0.3F), bias1 = filled(kHidden1, 0.2F);
-    const std::vector<float> weights2 = filled(kHidden2 * kHidden1, 0.5F), bias2 = filled(kHidden2, 0.2F);
-    const std::vector<float> weights3 = filled(kHidden2, 1.0F);
-    return quantize_nnue({seat_offsets, kWidth, kHidden1, kHidden2, table, bias, weights1, bias1,
-                          weights2, bias2, weights3, 0.1F});
+    return quantize_nnue(RandomValue(seat_offsets, seed).floats());
 }
 
 TEST(NnueRows, ATwoOffsetTableHasTheRowsOfItsWeightFiles) {
-    // Weight files index this layout; a changed size orphans every stored table.
+    // Weight files index this layout; a size change orphans stored tables.
     EXPECT_EQ(NnueRowLayout(2).size(), 3789U);
     EXPECT_EQ(NnueRowLayout(4).size(), 7401U);
     const NnueRowLayout layout(3);
@@ -118,10 +132,10 @@ TEST(NnueRows, ACardsDeficitRowIsZeroExactlyWhenTheEngineOffersItsPurchase) {
             if (decision.phase != DecisionPhase::Main) continue;
             std::set<std::uint16_t> buyable;
             for (const TurnChoice& choice : decision_choices(decision, kPlies, catalog)) {
-                if (choice.primary.target_card_id
-                    && (choice.primary.family == PrimaryFamily::BuyVisible
-                        || choice.primary.family == PrimaryFamily::BuyReserved)) {
-                    buyable.insert(*choice.primary.target_card_id);
+                if (choice.target_card_id()
+                    && (choice.family() == PrimaryFamily::BuyVisible
+                        || choice.family() == PrimaryFamily::BuyReserved)) {
+                    buyable.insert(*choice.target_card_id());
                 }
             }
             extract_nnue_rows(observe_actor(decision), catalog, layout, frames);
@@ -165,8 +179,6 @@ TEST(NnueRows, AFrameHoldsOnlyWhatItsViewKnows) {
     for (const Decision& decision : random_decisions(catalog, 2, 13, 12)) {
         const std::uint8_t other = next_seat(decision.state, decision.state.current_player);
         Decision changed = decision;
-        // Swap the other seat's concealed card with a deck card of its tier: another world
-        // the actor cannot tell from this one.
         for (auto& reserve : changed.state.players[other].reserves) {
             if (!reserve || !reserve->concealed) continue;
             for (const auto unknown : changed.state.unknown_card_ids) {
@@ -270,8 +282,7 @@ TEST(NnueNetwork, IntegerScoresTrackTheFloatNetworkTheyWereRoundedFrom) {
 }
 
 TEST(NnueNetwork, PackedTailKeepsExtremeProductsAndTheUnalignedRemainder) {
-    // Both halves read all-127 activations. Large positive and negative terms
-    // cancel to a small, unclipped score; dropping the last two lanes does not.
+    // Large terms cancel to a small unclipped score; dropping the last two lanes does not.
     NnueWeights w;
     w.seat_offsets = 2;
     w.width = 33;
@@ -283,7 +294,7 @@ TEST(NnueNetwork, PackedTailKeepsExtremeProductsAndTheUnalignedRemainder) {
     row[64] = 1;
     row[65] = 2;
     for (unsigned i = 0; i < w.hidden1; ++i) w.weights1.insert(w.weights1.end(), row.begin(), row.end());
-    w.bias1 = {3756, 3757, 3758, 3759, 3760};  // hidden activations 73..77
+    w.bias1 = {3756, 3757, 3758, 3759, 3760};
     w.weights2.resize(25);
     for (unsigned i = 0; i < 5; ++i) w.weights2[5 * i + i] = 1;
     w.weights3 = {1, -2, 3, -4, 5};
@@ -298,18 +309,17 @@ TEST(NnueNetwork, PackedTailKeepsExtremeProductsAndTheUnalignedRemainder) {
 TEST(NnueNetwork, RejectsATableThatCouldOverflowItsAccumulator) {
     const Catalog catalog = load_catalog();
     NnueWeights weights = random_weights(2, 22);
-    EXPECT_LE(nnue_accumulator_bound(weights), 32767);
-    // Sixteen seat-count rows of one offset can be active together.
+    EXPECT_LE(nnue_internal::nnue_accumulator_bound(weights), 32767);
     const NnueRowLayout layout(2);
     for (std::uint32_t row = 0; row < 134; ++row) {
         weights.table[(layout.base(NnueFamily::SeatCount) + row) * weights.width] = 3000;
     }
-    EXPECT_GT(nnue_accumulator_bound(weights), 32767);
+    EXPECT_GT(nnue_internal::nnue_accumulator_bound(weights), 32767);
     EXPECT_THROW(NnueNetwork(weights, catalog), std::invalid_argument);
 }
 
-// Exercise both a full SIMD tile and its one-lane tail. Multiple deficit rows
-// of one card only count once; at most twelve distinct market cards count.
+// Full SIMD tile plus one-lane tail; repeated deficit rows count once; at most twelve market
+// cards.
 TEST(NnueNetwork, BoundTakesTheLargestDistinctGroupsPerLane) {
     NnueWeights w;
     w.seat_offsets = 2;
@@ -327,7 +337,7 @@ TEST(NnueNetwork, BoundTakesTheLargestDistinctGroupsPerLane) {
     int expected = 32768;
     for (int i = 0; i < static_cast<int>(kMarketSlotCount); ++i)
         expected += kCardCount - 1 - i + kNnueDeficitRows - 1;
-    EXPECT_EQ(nnue_accumulator_bound(w), expected);
+    EXPECT_EQ(nnue_internal::nnue_accumulator_bound(w), expected);
 }
 
 TEST(NnueNetwork, RejectsATailThatCouldOverflowInt32) {
@@ -337,7 +347,6 @@ TEST(NnueNetwork, RejectsATailThatCouldOverflowInt32) {
         const std::int32_t edge = std::numeric_limits<std::int32_t>::max() - 126;
         std::int8_t& weight = layer == 0 ? weights.weights1[0] : layer == 1 ? weights.weights2[0] : weights.weights3[0];
         std::int32_t& bias = layer == 0 ? weights.bias1[0] : layer == 1 ? weights.bias2[0] : weights.bias3;
-        // One input at 127 times a weight of one reaches the limit exactly.
         std::fill(weights.weights1.begin(), weights.weights1.begin() + 2 * weights.width, std::int8_t{0});
         std::fill(weights.weights2.begin(), weights.weights2.begin() + weights.hidden1, std::int8_t{0});
         std::fill(weights.weights3.begin(), weights.weights3.end(), std::int8_t{0});
@@ -353,17 +362,18 @@ TEST(NnueNetwork, RejectsATailThatCouldOverflowInt32) {
 
 TEST(NnueNetwork, AWeightsFileLoadsBackUnchangedAndOnlyForItsCatalog) {
     const Catalog catalog = load_catalog();
-    const NnueWeights weights = random_weights(2, 23);
+    const RandomValue source(2, 23);
+    const NnueWeights weights = quantize_nnue(source.floats());
     const std::filesystem::path path =
         std::filesystem::temp_directory_path() / "cppsml-nnue-test-weights.nnue";
-    save_nnue(weights, catalog, path);
+    write_nnue_weights(source.floats(), CPPSML_CATALOG, path.string());
     EXPECT_EQ(NnueNetwork::load(path, catalog).weights(), weights);
     {
         std::ofstream out(path, std::ios::binary | std::ios::app);
         out.put('\0');
     }
     EXPECT_THROW(NnueNetwork::load(path, catalog), std::invalid_argument);
-    save_nnue(weights, catalog, path);
+    write_nnue_weights(source.floats(), CPPSML_CATALOG, path.string());
     const std::filesystem::path other =
         std::filesystem::path(CPPSML_CATALOG).parent_path().parent_path().parent_path().parent_path()
         / "extern/splendor-game/data/standard-catalog-v1/catalog.json";
@@ -371,7 +381,6 @@ TEST(NnueNetwork, AWeightsFileLoadsBackUnchangedAndOnlyForItsCatalog) {
     std::filesystem::remove(path);
 }
 
-// The actor's frame of `board` as a set.
 std::set<std::uint16_t> actor_frame(const nnue_internal::NnueBoard& board, const Catalog& catalog,
                                     const NnueRowLayout& layout) {
     NnueFrames frames;
@@ -380,9 +389,7 @@ std::set<std::uint16_t> actor_frame(const nnue_internal::NnueBoard& board, const
 }
 
 TEST(NnueChoiceRows, AChoicesRowsTurnTheActorsFrameIntoItsConsequence) {
-    // The consequence board is built from the engine's own step: the primary effect up to
-    // its draw, the deck card that will refill a vacated slot, and the noble the turn
-    // claims. A choice's signed rows applied to the frame before it give that board's frame.
+    // Signed rows applied to the frame before give the engine-built consequence board's frame.
     const Catalog catalog = load_catalog();
     std::size_t checked = 0, nobles = 0, cleanups = 0;
     for (const std::uint8_t seats : {std::uint8_t{2}, std::uint8_t{3}, std::uint8_t{4}}) {
@@ -400,38 +407,32 @@ TEST(NnueChoiceRows, AChoicesRowsTurnTheActorsFrameIntoItsConsequence) {
                 const TurnChoice& choice = choices[index];
                 nnue_internal::NnueBoard expected = board;
                 const std::uint8_t actor = decision.state.current_player;
-                if (choice.phase == DecisionPhase::Main) {
+                if (choice.is_main()) {
                     const MainOutcome outcome = apply_main(decision, choice, kPlies, catalog);
-                    // Only the actor's seat changes; other seats keep the view's knowledge.
                     expected.players[actor] = outcome.state.players[actor];
                     expected.bank = outcome.state.bank_tokens;
                     expected.market = outcome.state.market_card_ids;
-                    // A vacated slot or a blind reservation takes the tier's top deck card;
-                    // an ending turn leaves a refill undrawn, the rows do not.
-                    const PrimaryFamily family = choice.primary.family;
+                    // An ending turn leaves a refill undrawn; the rows do not.
+                    const PrimaryFamily family = choice.family();
                     if ((family == PrimaryFamily::ReserveVisible || family == PrimaryFamily::BuyVisible
                          || family == PrimaryFamily::ReserveBlind)
-                        && expected.deck[*choice.primary.source_tier - 1U] > 0) {
-                        --expected.deck[*choice.primary.source_tier - 1U];
+                        && expected.deck[*choice.source_tier() - 1U] > 0) {
+                        --expected.deck[*choice.source_tier() - 1U];
                     }
-                    // An ending turn's state already holds its forced noble.
                     if (outcome.terminal) expected.nobles = outcome.state.noble_ids;
-                    if (choice.eligible_nobles != 0 && !outcome.terminal) {
-                        // The turn's cleanup claims a noble: its prestige always, its slot
-                        // when only one is eligible.
+                    const std::uint8_t eligible_mask = choice.eligible_nobles();
+                    if (eligible_mask != 0 && !outcome.terminal) {
                         ++nobles;
                         PlayerState& player = expected.players[actor];
                         player.prestige = static_cast<std::uint16_t>(player.prestige + 3);
                         ++player.noble_count;
-                        if (std::popcount(static_cast<unsigned>(choice.eligible_nobles)) == 1) {
+                        if (std::popcount(static_cast<unsigned>(eligible_mask)) == 1) {
                             for (std::size_t slot = 0; slot < kMaxVisibleNobles; ++slot) {
-                                if (contains(choice.eligible_nobles, slot)) expected.nobles[slot].reset();
+                                if (contains(eligible_mask, slot)) expected.nobles[slot].reset();
                             }
                         }
                     }
                     if (outcome.cleanup_count == 1 && !outcome.terminal) {
-                        // A forced cleanup completes the turn: the engine's finished seat is
-                        // the consequence's seat, up to a blind reservation's drawn identity.
                         const std::optional<std::uint16_t> drawn = outcome.draw
                             ? std::optional<std::uint16_t>(outcome.outcome_card_ids.front())
                             : std::nullopt;
@@ -474,16 +475,14 @@ TEST(NnueChoiceRows, AChoicesRowsTurnTheActorsFrameIntoItsConsequence) {
     EXPECT_GT(cleanups, 0U);
 }
 
-// The identity rows a choice lists, read through their published meanings, against the
-// engine's own description of the choice.
 TEST(NnueChoiceRows, IdentityRowsNameTheChoiceAndDistinctChoicesDiffer) {
     const Catalog catalog = load_catalog();
     const NnueChoiceLayout layout(2);
     const std::vector<NnueChoiceRowInfo> identity = layout.identity_rows();
     ASSERT_EQ(layout.size(), layout.identity_base() + identity.size());
     const auto kind_of = [](const TurnChoice& choice) {
-        if (choice.phase == DecisionPhase::Cleanup) return NnueChoiceKind::Cleanup;
-        switch (choice.primary.family) {
+        if (choice.is_cleanup()) return NnueChoiceKind::Cleanup;
+        switch (choice.family()) {
             case PrimaryFamily::Take: return NnueChoiceKind::Take;
             case PrimaryFamily::ReserveVisible: return NnueChoiceKind::ReserveVisible;
             case PrimaryFamily::ReserveBlind: return NnueChoiceKind::ReserveBlind;
@@ -501,7 +500,7 @@ TEST(NnueChoiceRows, IdentityRowsNameTheChoiceAndDistinctChoicesDiffer) {
         std::set<std::vector<std::int32_t>> seen;
         for (std::size_t index = 0; index < choices.size(); ++index) {
             const TurnChoice& choice = choices[index];
-            const Primary& primary = choice.primary;
+            const Primary primary = choice.primary();
             std::vector<std::int32_t> entries(choice_rows.entries.begin() + choice_rows.offsets[index],
                                               choice_rows.entries.begin() + choice_rows.offsets[index + 1]);
             std::vector<NnueChoiceRowInfo> named;
@@ -523,7 +522,6 @@ TEST(NnueChoiceRows, IdentityRowsNameTheChoiceAndDistinctChoicesDiffer) {
             ASSERT_EQ(kinds.size(), 1U);
             EXPECT_EQ(kinds[0].variable, static_cast<std::uint8_t>(kind));
 
-            // A take names the shape of its gains, and whether it returns tokens.
             std::uint32_t colors = 0, gained = 0;
             bool returns = false;
             for (const std::int8_t delta : primary.token_delta) {
@@ -558,34 +556,31 @@ TEST(NnueChoiceRows, IdentityRowsNameTheChoiceAndDistinctChoicesDiffer) {
             for (const NnueChoiceRowInfo& info : rows_of(NnueChoiceFamily::Returned)) returned[info.color] = info.value;
             std::map<std::int8_t, std::int16_t> expected_returned;
             for (std::size_t color = 0; color < kTokenColorCount && kind == NnueChoiceKind::Cleanup; ++color) {
-                if (choice.returned[color] > 0) {
-                    expected_returned[static_cast<std::int8_t>(color)] = std::min<std::int16_t>(choice.returned[color], 3);
+                if (choice.returned(color) > 0) {
+                    expected_returned[static_cast<std::int8_t>(color)] = std::min<std::int16_t>(choice.returned(color), 3);
                 }
             }
             EXPECT_EQ(returned, expected_returned);
 
             const auto noble = rows_of(NnueChoiceFamily::Noble);
-            ASSERT_EQ(noble.size(), kind == NnueChoiceKind::Cleanup && choice.noble_slot ? 1U : 0U);
-            if (!noble.empty()) EXPECT_EQ(noble[0].noble, *decision.state.noble_ids[*choice.noble_slot]);
+            ASSERT_EQ(noble.size(), kind == NnueChoiceKind::Cleanup && choice.noble_slot() ? 1U : 0U);
+            if (!noble.empty()) EXPECT_EQ(noble[0].noble, *decision.state.noble_ids[*choice.noble_slot()]);
 
-            const int eligible = kind == NnueChoiceKind::Cleanup ? 0 : std::popcount(static_cast<unsigned>(choice.eligible_nobles));
+            const int eligible = kind == NnueChoiceKind::Cleanup ? 0 : std::popcount(static_cast<unsigned>(choice.eligible_nobles()));
             const auto claimable = rows_of(NnueChoiceFamily::Eligible);
             ASSERT_EQ(claimable.size(), eligible > 0 ? 1U : 0U);
             if (!claimable.empty()) EXPECT_EQ(claimable[0].value, eligible > 1 ? 2 : 1);
 
             std::sort(entries.begin(), entries.end());
-            // Two legal choices with one consequence and one identity would be one choice
-            // to the policy; only alternative gold payments of one purchase may coincide.
+            // Only alternative gold payments of one purchase may coincide.
             if (!seen.insert(entries).second) {
                 EXPECT_TRUE(primary.family == PrimaryFamily::BuyVisible || primary.family == PrimaryFamily::BuyReserved);
             }
         }
     }
-    // Every family was exercised.
     for (std::size_t family = 0; family < families.size(); ++family) EXPECT_GT(families[family], 0U) << family;
 }
 
-// A float policy over the layout of `seat_offsets` offsets with small random weights.
 struct RandomPolicy {
     std::uint8_t seat_offsets;
     std::uint32_t width;
@@ -611,7 +606,6 @@ struct RandomPolicy {
         return {seat_offsets, width, table, bias, choice_table, choice_bias};
     }
 
-    // The float logits of `choices`, from the definition in nnue_policy.hpp.
     std::vector<double> logits(const PlayerView& view, const std::vector<TurnChoice>& choices,
                                const Catalog& catalog) const {
         const NnueChoiceLayout layout(seat_offsets);
@@ -665,23 +659,23 @@ TEST(NnuePolicy, RejectsChoiceRowsWhoseDotProductCouldOverflow) {
     const Catalog catalog = load_catalog();
     NnuePolicyWeights weights = quantize_nnue_policy(RandomPolicy(2, 43, 1024).floats());
     EXPECT_NO_THROW(NnuePolicyNetwork(weights, catalog));
-    // 1024 lanes at the int16 limit, each times an activation of 127, leave int32.
     std::fill(weights.choice_table.begin(), weights.choice_table.begin() + weights.width, std::int16_t{32767});
     EXPECT_THROW(NnuePolicyNetwork(weights, catalog), std::invalid_argument);
 }
 
 TEST(NnuePolicy, AWeightsFileLoadsBackUnchangedAndOnlyForItsCatalog) {
     const Catalog catalog = load_catalog();
-    const NnuePolicyWeights weights = quantize_nnue_policy(RandomPolicy(2, 44).floats());
+    const RandomPolicy source(2, 44);
+    const NnuePolicyWeights weights = quantize_nnue_policy(source.floats());
     const std::filesystem::path path = std::filesystem::temp_directory_path() / "cppsml-nnue-test-policy.nnue";
-    save_nnue_policy(weights, catalog, path);
+    write_nnue_policy_weights(source.floats(), CPPSML_CATALOG, path.string());
     EXPECT_EQ(NnuePolicyNetwork::load(path, catalog).weights(), weights);
     {
         std::ofstream out(path, std::ios::binary | std::ios::app);
         out.put('\0');
     }
     EXPECT_THROW(NnuePolicyNetwork::load(path, catalog), std::invalid_argument);
-    save_nnue_policy(weights, catalog, path);
+    write_nnue_policy_weights(source.floats(), CPPSML_CATALOG, path.string());
     const std::filesystem::path other =
         std::filesystem::path(CPPSML_CATALOG).parent_path().parent_path().parent_path().parent_path()
         / "extern/splendor-game/data/standard-catalog-v1/catalog.json";
@@ -702,7 +696,6 @@ TEST(NnueActor, EvaluatesZeroSumUtilitiesAndThePolicysLogitsAtEverySeatCount) {
             const SearchEvaluationInput input{view, choices};
             const std::vector<SearchEvaluation> evaluations = evaluator.evaluate({&input, 1});
             const std::array<float, kMaxPlayers> shares = value.win_shares(view);
-            // The engine's outcome law on the expected shares: zero-sum at every seat count.
             float total = 0.0F;
             for (std::uint8_t seat = 0; seat < seats; ++seat) {
                 EXPECT_NEAR(evaluations[0].utility[seat], (seats * shares[seat] - 1.0F) / (seats - 1.0F), 1e-5F);
@@ -713,7 +706,6 @@ TEST(NnueActor, EvaluatesZeroSumUtilitiesAndThePolicysLogitsAtEverySeatCount) {
             EXPECT_EQ(evaluations[0].policy_logits, logits);
         }
     }
-    // A value network of another row layout cannot share the policy's frames.
     const NnuePolicyNetwork policy(quantize_nnue_policy(RandomPolicy(2, 46).floats()), catalog);
     EXPECT_THROW(NnueActorEvaluator(NnueNetwork(random_weights(3, 48), catalog), policy, "mismatch"),
                  std::invalid_argument);

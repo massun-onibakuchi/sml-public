@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["markdown-it-py==4.2.0"]
 # ///
-"""Check portable Splendor skill links and backlinks, including unchanged callers."""
+"""Check Splendor skill link portability and backlinks from unchanged callers."""
 
 import argparse
 import json
@@ -17,7 +17,7 @@ from markdown_it import MarkdownIt
 
 SKILL = Path(".agents/skills/splendor-domain-knowledge")
 MARKDOWN = MarkdownIt().enable("table")
-# Inspect even file: links that a renderer would suppress.
+# Include renderer-suppressed file: links.
 MARKDOWN.validateLink = lambda _: True
 
 
@@ -53,15 +53,14 @@ def problem(root: Path, source: Path, href: str) -> str | None:
     url = urlsplit(href)
     path = unquote(url.path)
     if url.scheme in {"http", "https"} or url.netloc and not url.scheme:
-        # A web permalink to the implementation is no more portable than a local path.
         if outgoing and url.hostname in {"github.com", "raw.githubusercontent.com"}:
             parts = path.lower().strip("/").split("/")
-            if len(parts) >= 2 and parts[1] in {"sml-public", "splendor-game"}:
+            if parts[:2] in (["massun-onibakuchi", "sml"], ["massun-onibakuchi", "splendor-game"]):
                 return "cite domain knowledge, not the implementation repository"
         return None
     if url.scheme:
         return "use a relative skill link or a published HTTP(S) source" if outgoing else None
-    if not path:  # fragment in the same file
+    if not path:
         return None
 
     relative = Path(path)
@@ -78,8 +77,7 @@ def problem(root: Path, source: Path, href: str) -> str | None:
 
 
 def findings(root: Path) -> Iterator[str]:
-    # A deletion can break a backlink in a document absent from the diff. Let Git
-    # narrow the backlink scan without reading ignored build trees or submodules.
+    # Deletions can break unchanged callers. Git excludes ignored trees and submodules.
     candidates = subprocess.run(
         ["git", "grep", "--untracked", "-zlF", SKILL.name, "--", "*.md"],
         cwd=root, capture_output=True,

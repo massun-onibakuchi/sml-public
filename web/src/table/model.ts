@@ -1,6 +1,5 @@
-// The shared board's table seam (ui/static/table.js) as this view consumes it: the model the
-// board renders and the `boardTable` installer. The board owns legality and composition; a
-// view only draws the model and calls back.
+// The board's table seam (ui/static/table.js). The board owns legality; a view only draws and
+// calls back.
 
 export const COLORS = ["white", "blue", "green", "red", "black", "gold"] as const;
 export type Color = (typeof COLORS)[number];
@@ -22,21 +21,15 @@ export interface Noble {
   requirements: number[];
 }
 
-// A callback acting on the board, given the DOM node that stands for the item (the board
-// shakes it on refusal and anchors its card menu to it).
+// Given the item's DOM node: the board shakes it on refusal and anchors menus to it.
 export type Act = (node: HTMLElement) => void;
 
-// The draft's confirmation, offered while something is drafted (a take, returns, a noble).
 export interface Confirm {
   ready: boolean;
-  // The confirm button's words: what it does, or what is still missing.
   label: string;
-  // Why it is not ready, or what confirming does.
   hint: string;
-  // Whether tokens must still be given back.
   returning: boolean;
   act: () => void;
-  // Drops the whole draft.
   cancel: () => void;
 }
 
@@ -61,7 +54,7 @@ export interface MarketSlot {
   tier: number;
   card: Card | null;
   selected: boolean;
-  // What buying it would pay, per gem color with gold; null when it cannot be bought now.
+  // Per gem color with gold; null when unaffordable.
   payment: number[] | null;
   act: Act | null;
 }
@@ -69,13 +62,12 @@ export interface MarketSlot {
 export interface BankStack {
   color: Color;
   held: number;
-  // Shown in the bank: held minus the draft's take.
+  // Held minus the draft's take.
   count: number;
   taking: number;
   pickable: boolean;
   blocked: boolean;
   act: Act;
-  // Puts one taken token of this color back in the bank.
   putBack: Act;
 }
 
@@ -101,7 +93,6 @@ export interface Seat {
   giving: number[];
   returning: boolean;
   giveBack: ((color: number, node: HTMLElement) => void) | null;
-  // Keeps one token of a color the draft was giving back.
   keep: ((color: number, node: HTMLElement) => void) | null;
   bonuses: number[];
   purchases: Card[];
@@ -137,7 +128,6 @@ export interface BoardTable {
   remove(view: TableView): void;
 }
 
-// The shared board's globals this build reads: the seam, the board's toast and its API.
 export interface BoardGlobals {
   boardTable: BoardTable;
   toast(message: string, kind?: "error" | "info"): void;

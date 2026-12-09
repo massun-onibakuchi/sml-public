@@ -1,17 +1,12 @@
 """Structural variants of the U evaluator's state encoder (`architecture`, docs/specs/model-training.md).
 
-`StructuralVariants` holds the modules of the relational attention bias and the
-player-conditioned unknown-pool attention.
-`EatPolicyValueModel` registers it after every reference module, so a variant keeps the
-reference's parameter order and, seed for seed, its initial values; every output projection
-or bias table starts at zero, so a fresh variant predicts what the reference predicts. The
-gated feed forward and gated attention live in the state blocks themselves.
+Registered after reference modules; zero-initialized outputs predict as the reference.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -23,27 +18,21 @@ from splendor_ai.eat.layout import (
     PLAYER_COUNT,
     PLAYER_ROW_BASE,
     SEAT_COLUMN_BASE,
-    TIER_COLUMN_BASE,
-    TIER_COUNT,
     ZONE_COLUMNS,
 )
-from splendor_ai.eat.rows import MASKED_LOGIT, RowLayout
-
-if TYPE_CHECKING:
-    from splendor_ai.eat.model import EatPolicyValueModel
+from splendor_ai.eat.rows import RowLayout
 
 _COLUMNS = dict(ENTITY_COLUMN_BASES)
 _KIND_BASE = _COLUMNS["kind"]
 _RESERVE_ZONE_COLUMN = ZONE_COLUMNS["reserve"]
-# Relation types: each entity kind, with reserved cards apart from market cards.
+# Entity kinds, reserved cards apart.
 _ENTITY_TYPES = len(ENTITY_KINDS) + 1
 _RELATION_COUNT = _ENTITY_TYPES * _ENTITY_TYPES * 2  # (query type, key type, same owner)
 
 
 def _relations(grid: Tensor) -> Tensor:
-    """`[batch, rows, rows]` relation id of every (query, key) row pair of the padded
-    entity grid: the two rows' types and whether both belong to one seat (a seat's own row
-    and its reserved cards). It reads row content and actor-relative seats, never position."""
+    """`[batch, rows, rows]` relation ids from types and same-seat ownership, never
+    position."""
     kinds = grid[..., _KIND_BASE : _KIND_BASE + len(ENTITY_KINDS)].argmax(dim=-1)
     reserved = (grid[..., CARD_KIND_COLUMN] > 0.5) & (grid[..., _RESERVE_ZONE_COLUMN] > 0.5)
     types = torch.where(reserved, len(ENTITY_KINDS), kinds)
@@ -53,8 +42,6 @@ def _relations(grid: Tensor) -> Tensor:
 
 
 class StructuralVariants(nn.Module):
-    """The modules of the enabled structural variants; each starts inert."""
-
     def __init__(
         self, architecture: Mapping[str, Any], *, width: int, heads: int, layers: int
     ) -> None:
@@ -63,7 +50,6 @@ class StructuralVariants(nn.Module):
         self.relation_bias = None
         self.player_pool_query = None
         if architecture["relation_bias"]:
-            # One bias per relation, layer and head.
             self.relation_bias = nn.Embedding(_RELATION_COUNT, layers * heads)
             nn.init.zeros_(self.relation_bias.weight)
         if architecture["unknown_pool"] == "player_conditioned":
@@ -77,54 +63,16 @@ class StructuralVariants(nn.Module):
     def reads_grid(self) -> bool:
         return self.relation_bias is not None
 
-    def rows(
-        self,
-        model: EatPolicyValueModel,
-        embeddings: Tensor,
-        entities: RowLayout,
-        unknown_cards: Tensor,
-        pool_card_tokens: Tensor,
-    ) -> Tensor | None:
-        """What player-conditioned pooling adds to each seat's row,
-        `[batch, seats, width]`."""
+    def player_queries(self, embeddings: Tensor, entities: RowLayout) -> Tensor | None:
+        """Per-seat tier query offsets."""
+        if self.player_pool_query is None:
+            return None
         seats = slice(PLAYER_ROW_BASE, PLAYER_ROW_BASE + PLAYER_COUNT)
-        if self.player_pool_query is not None:
-            return self._player_pool(
-                model, entities.pad(embeddings)[:, seats], unknown_cards, pool_card_tokens
-            )
-        return None
-
-    def _player_pool(
-        self,
-        model: EatPolicyValueModel,
-        players: Tensor,
-        unknown_cards: Tensor,
-        pool_card_tokens: Tensor,
-    ) -> Tensor:
-        """Each tier's unknown cards pooled by a query that reads the seat's own row,
-        summed over tiers. Every seat attends the actor's unknown pool, the only one the
-        actor's view has; the seat's row decides which of those cards matter to it. The
-        pool rows, their keys and values are the reference pooling's."""
-        width = players.shape[-1]
-        normalized = model.deck_pool_norm(model.entity_embedding(pool_card_tokens))
-        keys = model.deck_pool_key(normalized)
-        queries = model.deck_queries.unsqueeze(0).unsqueeze(0) + self.player_pool_query(
-            self.player_pool_norm(players)
-        ).unsqueeze(2)
-        scores = torch.matmul(queries, keys.transpose(0, 1)) * width**-0.5
-        card_tiers = pool_card_tokens[:, TIER_COLUMN_BASE : TIER_COLUMN_BASE + TIER_COUNT] > 0.5
-        tier_masks = unknown_cards.unsqueeze(1) & card_tiers.transpose(0, 1).unsqueeze(0)
-        masks = tier_masks.unsqueeze(1)
-        # `MASKED_LOGIT` overflows float16 under autocast, so the scores widen first.
-        scores = torch.where(masks, scores.float(), MASKED_LOGIT)
-        weights = torch.exp(scores - scores.amax(dim=-1, keepdim=True)) * masks.to(scores.dtype)
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1.0e-12)
-        pooled = model.deck_pool_value(torch.matmul(weights, normalized))
-        pooled = pooled * tier_masks.any(dim=-1).unsqueeze(1).unsqueeze(-1).to(pooled.dtype)
-        return self.player_pool_output(pooled.sum(dim=2))
+        players = entities.pad(embeddings)[:, seats]
+        return self.player_pool_query(self.player_pool_norm(players))
 
     def attention_bias(self, grid: Tensor | None) -> Tensor | None:
-        """`[layers, batch, heads, rows, rows]` additive state-attention bias, or None."""
+        """`[layers, batch, heads, rows, rows]` or None."""
         if not self.reads_grid:
             return None
         relations = self.relation_bias(_relations(grid))

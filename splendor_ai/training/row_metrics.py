@@ -1,13 +1,5 @@
-"""Per-decision-row checkpoint diagnostics for offline group aggregation.
-
-The experiment's primary endpoints (group-averaged WDL Brier score, group-averaged
-policy KL) are computed offline over independent groups, not in-process aggregate
-scalars. This module runs one deterministic forward pass per prepared row of an
-arbitrary evaluation cache -- including a cache built from sources the checkpoint
-never trained on -- and publishes one immutable ``sml-checkpoint-row-metrics-v3``
-artifact: a Parquet payload, one row per decision with its MAIN/CLEANUP phase, plus a
-``manifest.json`` sidecar, atomically written.
-"""
+"""Per-decision-row checkpoint metrics (``sml-checkpoint-row-metrics-v3``) for offline group
+aggregation: Parquet rows with MAIN/CLEANUP phase plus ``manifest.json``, written atomically."""
 
 from __future__ import annotations
 
@@ -44,8 +36,7 @@ from splendor_ai.training.runtime import (
 
 ARTIFACT_CONTRACT = "sml-checkpoint-row-metrics-v3"
 
-# Fixed column order and dtype: the on-disk Parquet layout offline group
-# aggregation, reliability curves, and horizon stratification depend on.
+# On-disk layout offline analysis depends on.
 _SCHEMA = pa.schema(
     [
         ("start_coordinate", pa.uint64()),
@@ -84,8 +75,7 @@ _ROW_METRIC_COLUMNS = (
 )
 
 
-# Packed (unaligned) row-identity layout: little-endian uint64 + uint8 + uint32,
-# 13 bytes/row with no struct padding -- verified against np.dtype default packing.
+# Packed little-endian uint64 + uint8 + uint32: 13 bytes/row.
 _ROW_IDENTITY_DTYPE = np.dtype(
     [("start_coordinate", "<u8"), ("orientation", "<u1"), ("decision_ordinal", "<u4")]
 )
@@ -94,8 +84,7 @@ _ROW_IDENTITY_DTYPE = np.dtype(
 def _row_identity_sha256(
     start_coordinate: np.ndarray, orientation: np.ndarray, decision_ordinal: np.ndarray
 ) -> str:
-    """SHA-256 over the packed little-endian row-identity tuple of every row, in
-    array order -- the sidecar digest cross-unit test-set identity checks key on."""
+    """Sidecar digest, in array order, that test-set identity checks key on."""
     packed = np.empty(start_coordinate.shape[0], dtype=_ROW_IDENTITY_DTYPE)
     packed["start_coordinate"] = start_coordinate
     packed["orientation"] = orientation
@@ -104,14 +93,7 @@ def _row_identity_sha256(
 
 
 def _validate_row_metrics_cache(cache: PreparedCache, resolved_run: Mapping[str, Any]) -> None:
-    """An external evaluation cache must share extraction contracts, not sources.
-
-    Unlike ``evaluate_checkpoint`` this deliberately skips the source-identity
-    check: the whole point of a row-metrics dump is scoring a checkpoint
-    against a cache built from sources it never trained on. The cache's policy
-    target contract chooses the evaluation label (stored or noise-cleaned),
-    independently of the target the checkpoint trained on.
-    """
+    """Contracts must match; sources need not (that is the dump's purpose)."""
     inputs = cache.manifest["inputs"]
     preparation = resolved_run["preparation"]
     if (
@@ -166,7 +148,6 @@ def dump_checkpoint_row_metrics(
     device_type: str = "cpu",
     data_workers: int = 0,
 ) -> Path:
-    """Run deterministic inference over one split and publish a per-row dump."""
     validate_execution(device_type, data_workers)
     selected = (
         checkpoint

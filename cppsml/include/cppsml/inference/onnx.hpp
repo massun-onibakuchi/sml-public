@@ -11,18 +11,17 @@
 #include <utility>
 #include <vector>
 
-// Native ONNX Runtime execution of `sml-eat-onnx-interface-v4` graphs: provider resolution,
-// the interface's tensor declarations, and batched evaluation of EAT feature rows.
 namespace cppsml {
 
 class EatOnnxEvaluator {
 public:
-    // `pool_card_tokens` is the extractor's pool table (`eat_pool_card_tokens`), bound into
-    // each session's graph.
+    // `pool_card_tokens`: `eat_pool_card_tokens`, bound into each session. CPU runs on
+    // `cpu_threads` (caller included); GPU uses one.
     EatOnnxEvaluator(
         const std::string& graph_path,
         const std::string& runtime_library_path,
-        const EatPoolCardTokens& pool_card_tokens);
+        const EatPoolCardTokens& pool_card_tokens,
+        std::size_t cpu_threads = 1);
     ~EatOnnxEvaluator();
 
     EatOnnxEvaluator(EatOnnxEvaluator&&) noexcept;
@@ -30,12 +29,10 @@ public:
     EatOnnxEvaluator(const EatOnnxEvaluator&) = delete;
     EatOnnxEvaluator& operator=(const EatOnnxEvaluator&) = delete;
 
-    // Packs rows (padded to the widest) on loop; TensorRT may run contiguous row chunks.
     EvaluationBatch evaluate(
         std::span<const EatFeatureRow* const> rows, const RowLoop& loop = {}) const;
     bool uses_cuda() const;
-    // Dense CUDA graphs project every padded candidate; packed and TensorRT runs
-    // have different chunking costs.
+    // Dense CUDA graphs compute every padded candidate.
     bool uses_dense_cuda() const;
 
 private:
@@ -58,19 +55,18 @@ struct OnnxProviderSpec {
 struct OnnxExecutionInfo {
     std::string resolved_provider;
     std::string configuration;
-    // The ordered ORT chain native CPU/CUDA sessions register. Empty for TensorRT,
-    // whose options bind graph-keyed engine caches and have no Python session.
+    // Ordered ORT chain for CPU/CUDA; empty for TensorRT (graph-keyed engine caches).
     std::vector<OnnxProviderSpec> provider_chain;
 };
 
-// Resolves SML_ONNX_PROVIDER against the loaded runtime without initializing a GPU.
+// No GPU initialization.
 OnnxExecutionInfo onnx_execution_info(const std::string& runtime_library_path);
 
 std::vector<TensorInterfaceSpec> eat_onnx_input_specs();
 std::vector<TensorInterfaceSpec> onnx_output_specs();
 
-// Evaluates one batch in a fresh session, writing `[batch_size, candidate_width]` policy
-// logits, `[batch_size, 3]` WDL logits and `[batch_size]` WDL values into caller buffers.
+// Fresh session; writes `[batch_size, candidate_width]` policy logits, `[batch_size, 3]` WDL
+// logits, `[batch_size]` WDL values.
 void evaluate_eat_onnx_tensors(
     const std::string& graph_path,
     const std::string& runtime_library_path,

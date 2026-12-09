@@ -1,4 +1,4 @@
-"""Stable start-provenance group assignment for prepared PV rows."""
+"""Stable start-provenance split assignment."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def assign_groups(
     start_source: Mapping[str, Any],
     start_coordinates: Sequence[int] | np.ndarray,
 ) -> np.ndarray:
-    """One uint8 split code per coordinate, preserving input order and multiplicity."""
+    """Preserves input order and multiplicity."""
     coordinates = np.asarray(start_coordinates, dtype=np.uint64)
     if coordinates.size == 0:
         return np.empty(coordinates.shape, dtype=np.uint8)
@@ -94,8 +94,7 @@ def assign_groups(
         "start_source": start_source,
         "start_coordinate": "",
     }
-    # Only the decimal coordinate changes. Canonicalize the complete address once; the
-    # quoted uint64 decimal needs no JSON escaping. The native law hashes each address.
+    # Canonicalize once; only the escape-free decimal coordinate varies.
     prefix, suffix = canonical_json_bytes(address).split(b'"start_coordinate":""', 1)
     unique, inverse = np.unique(coordinates, return_inverse=True)
     codes = _assign_split_groups(

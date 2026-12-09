@@ -2,6 +2,7 @@
 
 #include "cppsml/common/turn_outcome.hpp"
 #include "cppsml/common/purchase.hpp"
+#include "cppsml/common/softmax.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,17 +19,11 @@ constexpr int kTakeWidth = 3;
 
 std::vector<float> softmax_float(std::vector<double> logits, const double temperature) {
     if (logits.empty()) throw std::invalid_argument("softmax input is empty");
-    const double maximum = *std::max_element(logits.begin(), logits.end());
-    if (maximum == kOutsideSupport) throw std::logic_error("a rule policy left every choice out");
-    double sum = 0.0;
-    for (double& logit : logits) {
-        logit = std::exp((logit - maximum) / temperature);
-        sum += logit;
+    if (*std::max_element(logits.begin(), logits.end()) == kOutsideSupport) {
+        throw std::logic_error("a rule policy left every choice out");
     }
-    std::vector<float> result(logits.size());
-    for (std::size_t index = 0; index < logits.size(); ++index) {
-        result[index] = static_cast<float>(logits[index] / sum);
-    }
+    softmax(std::span<const double>(logits), logits, temperature);
+    std::vector<float> result(logits.begin(), logits.end());
     const double float_sum = std::accumulate(result.begin(), result.end(), 0.0);
     if (!std::isfinite(float_sum) || float_sum <= 0.0) {
         throw std::logic_error("softmax produced an invalid float distribution");
@@ -95,7 +90,7 @@ std::uint16_t reachable_prestige(
     for (const std::optional<std::uint8_t> slot : NobleOptions(choice)) {
         noble = std::max(noble, noble_prestige(state, catalog, slot));
     }
-    return noble + (is_buy(choice.primary) ? catalog.card(*choice.primary.target_card_id).prestige : 0);
+    return noble + (is_buy(choice) ? catalog.card(*choice.target_card_id()).prestige : 0);
 }
 
 Acquisition acquisition(const Bank& bank, const PlayerState& player, const Card& card) {
@@ -107,10 +102,8 @@ Acquisition acquisition(const Bank& bank, const PlayerState& player, const Card&
         discounted += need;
         remaining[color] = std::max(0, need - player.tokens[color]);
     }
-    // A payment is tokens only, so a discounted cost above the hold cap needs bonuses first.
     if (discounted > 10) return {};
-    // Gold is the only token covering a color the bank cannot supply, so bank-blocked
-    // deficits come first; surplus gold then shortens the slowest color.
+    // Gold first covers bank-blocked colors, then the slowest color.
     int gold = player.tokens[kGold];
     for (std::size_t color = 0; color < kGemColorCount && gold > 0; ++color) {
         const int blocked = std::min(
@@ -188,11 +181,12 @@ Outlook cleanup_outlook(const State& state, const Catalog& catalog, const TurnCh
     Outlook result{
         state.bank_tokens, state.players[state.current_player], {}, {}, 0.0};
     for (std::size_t color = 0; color < kTokenColorCount; ++color) {
+        const std::uint8_t returned = cleanup.returned(color);
         result.player.tokens[color] =
-            static_cast<std::uint8_t>(result.player.tokens[color] - cleanup.returned[color]);
-        result.bank[color] = static_cast<std::uint8_t>(result.bank[color] + cleanup.returned[color]);
+            static_cast<std::uint8_t>(result.player.tokens[color] - returned);
+        result.bank[color] = static_cast<std::uint8_t>(result.bank[color] + returned);
     }
-    result.realized = noble_prestige(state, catalog, cleanup.noble_slot);
+    result.realized = noble_prestige(state, catalog, cleanup.noble_slot());
     return result;
 }
 
@@ -218,7 +212,7 @@ std::optional<int> closing_outcome(
     if (!state.endgame_triggered) {
         const int gained = decision.phase == DecisionPhase::Main
             ? reachable_prestige(state, catalog, choice)
-            : noble_prestige(state, catalog, choice.noble_slot);
+            : noble_prestige(state, catalog, choice.noble_slot());
         if (static_cast<int>(state.players[state.current_player].prestige) + gained
             < kTargetPrestige) {
             return std::nullopt;

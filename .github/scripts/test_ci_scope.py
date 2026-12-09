@@ -32,8 +32,6 @@ class ScopeTest(unittest.TestCase):
         self.assertIsNone(changed_paths({"before": "0" * 40}, "push"))
 
     def test_main_code_then_docs_push_preserves_running_checks(self):
-        # Each push routes only its own delta: A needs heavy checks, B does not.
-        # Workflow concurrency must therefore preserve A when B arrives.
         self.assertTrue(all(scope(["cppsml/src/search.cpp"]).values()))
         self.assertFalse(any(scope(["README.md"]).values()))
         workflows = Path(__file__).resolve().parents[1] / "workflows"
@@ -43,7 +41,6 @@ class ScopeTest(unittest.TestCase):
                 setting = next(line.strip() for line in workflow.splitlines()
                                if line.strip().startswith("cancel-in-progress:"))
                 self.assertEqual(setting, "cancel-in-progress: ${{ github.event_name == 'pull_request' }}")
-                # A third push must not replace a pending code push either.
                 group = next(line.strip() for line in workflow.splitlines()
                              if line.strip().startswith("group:"))
                 self.assertIn("github.event_name != 'pull_request' && github.run_id || 'automatic'", group)

@@ -1,19 +1,25 @@
 #include "cppsml/arena/arena.hpp"
 #include "cppsml/policy/action_law.hpp"
-#include "cppsml/episode/start.hpp"
-#include "arena/player_internal.hpp"
+#include "cppsml/common/start.hpp"
+#include "arena/scheduler_internal.hpp"
+#include "cppsml/common/task_pool.hpp"
+#include "splendor/detail/episode.hpp"
+#include "arena/raw_policy_internal.hpp"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
-// The starts of a run of one matchup of `player_a` against `player_b`.
 std::vector<cppsml::ArenaStartResult> run_one(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies,
@@ -32,30 +38,23 @@ std::vector<cppsml::ArenaStartResult> run_one(
 
 }  // namespace
 
-// Stage-wise greedy: the heaviest family, then its heaviest intent, then that intent's
-// first maximum logit. The tallest single logit loses to a family or an intent whose
-// members together outweigh it; ties go to the family or intent earlier in choice order;
-// excluded (-inf) choices carry no mass.
+// Excluded (-inf) choices carry no mass; ties go to the earlier family or intent.
 TEST(ArenaTest, StageGreedyTakesTheHeaviestFamilyThenIntentThenItsBestLeaf) {
     using splendor::ActionFamily;
     using splendor::ActionNode;
-    // Choice order: three payments of one card (buy intent 0), a take of one return
-    // (intent 1), a take gain with two returns (intent 2), a reservation (intent 3).
+    // Intents: buy (3 payments), take with one return, take with two returns, reserve.
     const std::vector<ActionNode> nodes{
         {ActionFamily::Buy, 0, false}, {ActionFamily::Buy, 0, false},
         {ActionFamily::Buy, 0, false}, {ActionFamily::Take, 1, false},
         {ActionFamily::Take, 2, false}, {ActionFamily::Take, 2, false},
         {ActionFamily::Reserve, 3, false}};
-    // Buy 3e^1 = 8.15 outweighs take e^1.5 + 2e^0.5 = 7.78 and reserve e^2 = 7.39.
+    // Buy 3e^1 = 8.15 > take 7.78 > reserve 7.39.
     EXPECT_EQ(cppsml::select_stage_greedy(
         std::vector<float>{1.0F, 1.0F, 1.0F, 1.5F, 0.5F, 0.5F, 2.0F}, nodes), 0U);
-    // Take e^1 + 2e^0.9 = 7.64 outweighs buy 3e^0.5 = 4.95; its two-return intent
-    // (4.92) outweighs the taller single-return intent (2.72).
+    // Take 7.64 > buy 4.95; two-return intent (4.92) beats the taller single-return one (2.72).
     EXPECT_EQ(cppsml::select_stage_greedy(
         std::vector<float>{0.5F, 0.5F, 0.5F, 1.0F, 0.9F, 0.9F, 0.0F}, nodes), 4U);
-    // Equal masses: buy and take tie at three leaves; buy appears first.
     EXPECT_EQ(cppsml::select_stage_greedy(std::vector<float>(7, 0.0F), nodes), 0U);
-    // Excluded purchases carry no mass: the reservation alone is heaviest.
     constexpr float kExcluded = -std::numeric_limits<float>::infinity();
     EXPECT_EQ(cppsml::select_stage_greedy(
         std::vector<float>{kExcluded, kExcluded, kExcluded, 0.0F, -1.0F, -1.0F, 1.5F}, nodes),
@@ -100,9 +99,6 @@ TEST(ArenaTest, RunsDeterministicRuleBasedPlayersWithoutOnnx) {
     }
 }
 
-// Matchups sharing a run's workers keep their own seeds, start indices and players: each
-// plays the games it plays alone, whichever worker and slot layout carries it, and a
-// player configuration two matchups share plays both.
 TEST(ArenaTest, MatchupsSharingARunPlayTheirOwnGames) {
     using namespace cppsml;
     const Catalog catalog = Catalog::load(
@@ -143,8 +139,8 @@ TEST(ArenaTest, CountsTurnsByArenaPlayerRatherThanBySeat) {
     using namespace cppsml;
     const Catalog catalog = Catalog::load(
         CPPSML_CATALOG);
-    // An odd ply cap gives the starting seat the extra turn, so a count indexed by
-    // seat instead of by arena player reports the same start in both rotations.
+    // An odd ply cap gives the starting seat the extra turn, exposing seat- vs player-indexed
+    // counts.
     constexpr std::uint32_t max_game_plies = 3;
     const std::vector<EpisodeStart> starts{
         {73, initial_state(catalog, cppsml::kPlayerCount, max_game_plies, 73)},
@@ -218,9 +214,6 @@ TEST(ArenaTest, RejectsInvalidRulePolicyConfigBeforePlaying) {
         std::invalid_argument);
 }
 
-// A clocked matchup records nothing and searches only open-ended; on the host's time it
-// needs one game per worker (lockstep games would share their wall time), which simulated
-// time does not; all is rejected before play.
 TEST(ArenaTest, RejectsInvalidTimeControlledMatchupsBeforePlaying) {
     using namespace cppsml;
     const Catalog catalog = Catalog::load(
@@ -232,7 +225,7 @@ TEST(ArenaTest, RejectsInvalidTimeControlledMatchupsBeforePlaying) {
         return run_arenas_from_starts(catalog, max_game_plies, "", {matchup}, concurrent_games, 1);
     };
     const ArenaMatchup clocked{
-        {{UniformRandomPolicy{}}, {UniformRandomPolicy{}}}, 1, starts, false, bank};
+        {{UniformRandomPolicy{}}, {UniformRandomPolicy{}}}, 1, starts, bank};
 
     EXPECT_NO_THROW(run(clocked, 1));
     EXPECT_THROW(run(clocked, 2), std::invalid_argument);
@@ -263,4 +256,85 @@ TEST(ArenaTest, RejectsInvalidTimeControlledMatchupsBeforePlaying) {
     ArenaMatchup crowded = clocked;
     crowded.entrants.push_back(crowded.entrants.front());
     EXPECT_THROW(run(crowded, 1), std::invalid_argument);
+}
+
+// A believing searcher on a clock pays for folding its opponent's queued choices: under
+// simulated time each tracker update costs one call of its hypothesis rows, charged once
+// to the observing player's decision alongside its search's own work.
+TEST(ArenaTest, SimulatedClockChargesBeliefUpdatesToTheObservingPlayer) {
+    using namespace cppsml;
+    // Prefers takes (and any CLEANUP), so its seat keeps a concealed reserve concealed.
+    class TakingEvaluator final : public SearchEvaluator {
+    public:
+        std::vector<SearchEvaluation> evaluate(
+            const std::span<const SearchEvaluationInput> inputs) override {
+            std::vector<SearchEvaluation> output;
+            for (const SearchEvaluationInput& input : inputs) {
+                SearchEvaluation row;
+                row.utility = zero_sum_utility(input.view.actor(), 0.0F);
+                for (const TurnChoice& choice : input.choices) {
+                    row.policy_logits.push_back(
+                        choice.is_cleanup() || choice.family() == PrimaryFamily::Take
+                            ? 0.0F
+                            : -1000.0F);
+                }
+                output.push_back(std::move(row));
+            }
+            return output;
+        }
+        std::string identity() const override { return "taking"; }
+    };
+    const Catalog catalog = Catalog::load(CPPSML_CATALOG);
+    constexpr std::uint32_t max_game_plies = 16;
+    // Seat 0 blind-reserves and both seats take until seat 0 moves again, concealing one
+    // card: every later take of seat 0 is a tracker update for seat 1.
+    const detail::EpisodeSeeds seeds(20261201);
+    Decision decision{initial_state(catalog, kPlayerCount, max_game_plies, 7), DecisionPhase::Main};
+    const auto play_preferring = [&](const PrimaryFamily family) {
+        const std::vector<TurnChoice> choices = decision_choices(decision, max_game_plies, catalog);
+        const auto preferred = std::find_if(choices.begin(), choices.end(), [&](const TurnChoice& choice) {
+            return choice.is_main() && choice.family() == family;
+        });
+        EXPECT_FALSE(detail::play_choice(
+            decision, preferred == choices.end() ? choices.front() : *preferred, seeds,
+            max_game_plies, catalog));
+    };
+    play_preferring(PrimaryFamily::ReserveBlind);
+    while (decision.state.current_player != 1) play_preferring(PrimaryFamily::Take);
+    while (decision.state.current_player != 0) play_preferring(PrimaryFamily::Take);
+    ASSERT_EQ(decision.phase, DecisionPhase::Main);
+    ASSERT_TRUE(decision.state.players[0].reserves[0] && decision.state.players[0].reserves[0]->concealed);
+
+    const ModelSearchArenaPlayer believer{
+        ActorSource{EatOnnxActorFiles{"unused.onnx", PolicyLaw::Leaf}, "taking"},
+        PuctSearchConfig{8, 1.0, 0.0, {}, {}, true}, SearchBeliefConfig{1.0, 0.0}};
+    EXPECT_TRUE(validate_clocked_arena_player(believer));
+    constexpr SimulatedTime cost{1.0, 10.0, 100.0};
+    const ArenaMatchup matchup{
+        {{believer}, {believer}}, 5, {{1, decision.state}},
+        ArenaClock{TimeControl{ClockKind::Bank, {60'000, 60'000}}, cost}};
+    WorkerMatchup schedule{matchup};
+    schedule.actors[0] = 0;
+    schedule.actors[1] = 0;
+    ArenaGameResult game;
+    const std::vector<ArenaJob> jobs{ArenaJob{schedule, 0, 0, matchup.starts.front(), game}};
+    const std::vector<std::shared_ptr<SearchEvaluator>> evaluators{
+        std::make_shared<TakingEvaluator>()};
+    TaskPool pool(0);
+    TaskPool actor_pool(0);
+    play_jobs(catalog, max_game_plies, evaluators, jobs, 1, pool, actor_pool);
+
+    ASSERT_EQ(game.work.size(), 2U);
+    const ArenaPlayerWork& observer = game.work[1];
+    ASSERT_GT(observer.belief_calls, 0U);
+    EXPECT_GT(observer.belief_evaluations, observer.belief_calls);
+    for (const ArenaPlayerWork& work : game.work) {
+        ASSERT_GT(work.simulations, 0U);
+        const double search_ms = cost.simulation_ms * static_cast<double>(work.simulations)
+            + cost.evaluation_ms * static_cast<double>(work.evaluations)
+            + cost.call_ms * static_cast<double>(work.evaluator_calls);
+        const double belief_ms = cost.evaluation_ms * static_cast<double>(work.belief_evaluations)
+            + cost.call_ms * static_cast<double>(work.belief_calls);
+        EXPECT_EQ(work.clock_ms, static_cast<std::uint64_t>(search_ms + belief_ms));
+    }
 }

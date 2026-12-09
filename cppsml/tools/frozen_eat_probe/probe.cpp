@@ -31,8 +31,8 @@ public:
             auto d = batches.decision(j, 160, catalog_, "frozen EAT probe");
             if (d.phase != DecisionPhase::Main || starts.size() >= static_cast<size_t>(ids.size()))
                 throw std::runtime_error("MAIN decisions and coordinates required");
-            // The canonical fixed-state driver takes complete starts and projects them
-            // back to the actor before search. No completion may alter the observation.
+            // The driver projects complete starts back to the actor; completion must not alter
+            // the observation.
             const auto other = next_seat(d.state, d.state.current_player);
             if (!knows_own_reserves(d.state, other)) {
                 auto original = d.state;

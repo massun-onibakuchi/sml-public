@@ -396,7 +396,7 @@ def _state_path(root: Path, session_id: str) -> Path:
 
 
 def _finding_key(finding: Finding) -> str:
-    # Line numbers shift as code around a gate changes; the gate itself does not.
+    # Exclude line numbers so surrounding edits preserve gate identity.
     identity = f"{finding.path}\0{finding.label}\0{finding.source}"
     return hashlib.sha256(identity.encode()).hexdigest()
 
@@ -404,7 +404,6 @@ def _finding_key(finding: Finding) -> str:
 def _unreported(
     root: Path, session_id: str | None, findings: Sequence[Finding]
 ) -> list[Finding]:
-    """Drop findings this session was already told about, and remember the rest."""
     if not session_id or not findings:
         return list(findings)
     marker = _state_path(root, session_id)
@@ -455,8 +454,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--session-id",
         help="report each finding at most once per session (hook mode reads stdin)",
     )
-    # Intermixed: before Python 3.12.x, `parse_args` binds both optional
-    # positionals before `--session-id` and rejects trailing paths.
+    # Before Python 3.12, parse_args binds both positionals before --session-id, rejecting trailing
+    # paths.
     args = parser.parse_intermixed_args(argv)
 
     root_raw = _git(Path.cwd(), "rev-parse", "--show-toplevel")

@@ -4,8 +4,7 @@ cdef extern from "cppsml/policy/action_law.hpp" namespace "cppsml":
 
 
 cdef StageReference _stage_reference_of(null_share):
-    """The declared stage reference: uniform per stage, the null holding `null_share` of
-    the take family when it is not None (validated natively where it is used)."""
+    """Uniform per stage; a non-None `null_share` is the null's share of the take family."""
     cdef StageReference reference
     if null_share is not None:
         reference.null_share = <double>null_share
@@ -20,11 +19,8 @@ cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
 
 
 def _stage_reference(candidate_offsets, tree_family, tree_intent, null_take, null_share):
-    """Every recorded decision's stage reference (`write_stage_reference`) under the
-    declared reference with `null_share` (None: the null is an ordinary gain): float32
-    `[candidates, 3]` log masses of each candidate's family, intent within its family and
-    parameter within its intent, written natively from the row columns."""
-    import numpy as np
+    """Float32 `[candidates, 3]` stage-reference log masses (family, intent in family,
+    parameter in intent); `null_share` None makes the null an ordinary gain."""
     offsets = np.ascontiguousarray(candidate_offsets, dtype=np.int64)
     family = np.ascontiguousarray(tree_family, dtype=np.uint8)
     intent = np.ascontiguousarray(tree_intent, dtype=np.uint16)

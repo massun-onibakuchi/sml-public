@@ -1,5 +1,3 @@
-/* The 3D table's canvas and DOM layer (overlay.ts); colors come from ui/static/palette.css. */
-
 .table-canvas {
   position: absolute; inset: 0; width: 100%; height: 100%; display: block;
   border-radius: 10px; cursor: grab; touch-action: pan-y;
@@ -9,7 +7,7 @@
 .table-overlay { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 10px; }
 .table-group { display: contents; }
 
-/* Proxies: invisible over their pieces (the pieces answer touch), ringed when focused by keyboard. */
+/* Invisible over their pieces; ringed on keyboard focus. */
 .table-proxy {
   position: absolute; left: 0; top: 0; margin: 0; padding: 0; border: 0; border-radius: 8px;
   background: transparent; pointer-events: auto; cursor: pointer; min-height: 0;
@@ -22,7 +20,6 @@
 .table-proxy:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .table-proxy.peeking { z-index: 1; }
 
-/* Labels mark a point: their box hangs above it, centred. */
 .table-label { position: absolute; left: 0; top: 0; pointer-events: none; }
 .table-label > span[aria-hidden] {
   display: inline-block; translate: -50% -100%; white-space: nowrap;
@@ -32,7 +29,7 @@
 .table-label.tl-small > span[aria-hidden] { font-size: 11px; padding: 0 5px; }
 .table-label.tl-side > span[aria-hidden] { translate: 0 -50%; }
 .table-label.tl-below > span[aria-hidden] { translate: -50% 0; }
-/* An empty stack or bonus shows nothing; screen readers still hear its count. */
+/* Screen readers still hear a zero count. */
 .table-label.tl-zero > span[aria-hidden] { display: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .table-label.tl-deck > span[aria-hidden] { translate: -50% -50%; font-size: 15px; background: color-mix(in srgb, var(--lapis-900) 80%, transparent); border-color: var(--pyrite); color: var(--pyrite); }
@@ -45,9 +42,7 @@
 .table-label.tl-bonus.tl-red > span[aria-hidden] { background: var(--gem-red); color: var(--gem-red-ink); }
 .table-label.tl-bonus.tl-black > span[aria-hidden] { background: var(--gem-black); color: var(--gem-black-ink); }
 
-/* The confirm dock: the draft's Confirm and Cancel at the right end of the shown seat's plate row, kept inside the
-   table (overlay.ts). Its frame takes the draft's signal: ok when the move is ready, caution while tokens must still go
-   back, the room's line while picking goes on. */
+/* The dock's frame takes the draft's signal: ok when ready, caution while tokens must go back. */
 .table-dock {
   position: absolute; left: 0; top: 0; pointer-events: auto;
   display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 10px; white-space: nowrap;
@@ -62,7 +57,6 @@
 .table-dock.returning { border-color: var(--caution); }
 .table-dock.returning button.primary:disabled { color: var(--text); opacity: 1; background: var(--caution-ground); border-color: var(--caution); }
 
-/* A seat's plate: name, tags, points and tokens, standing above its holdings. */
 .table-plate {
   position: absolute; left: 0; top: 0; translate: 0 calc(-100% - 4px); pointer-events: none;
   display: flex; align-items: center; gap: 8px; white-space: nowrap;

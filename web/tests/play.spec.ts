@@ -39,8 +39,7 @@ async function humanTurn(page: Page): Promise<State> {
   }
 }
 
-// Plays the human's decision through the worker API: a purchase when one is legal, which
-// ends the game sooner, else the first legal choice.
+// A purchase when legal (ends the game sooner), else the first choice.
 async function playByApi(page: Page, current: State): Promise<void> {
   const choice = current.choices.find((item) => item.family?.startsWith("buy")) ?? current.choices[0];
   await page.evaluate(
@@ -71,7 +70,7 @@ test("a human plays, reviews and exports a whole game", async ({ page }, testInf
   await expect(by("status")).toHaveText("Running");
 
   await humanTurn(page);
-  // The board polls the worker: compose once it shows the decision, not merely once it exists.
+  // Compose once the board shows the decision.
   await expect(by("btn-confirm")).toBeVisible();
   if (testInfo.project.name === "android" || testInfo.project.name === "ios") {
     await by("btn-pause").click();
@@ -96,7 +95,7 @@ test("a human plays, reviews and exports a whole game", async ({ page }, testInf
   await by("menu-reserve").click();
   await expect.poll(async () => (await state(page)).revision).not.toBe(current.revision);
 
-  // A deck reservation reveals the draw to its owner, not in the replayable action.
+  // The draw is revealed to its owner, not in the replayable action.
   current = await humanTurn(page);
   const reserves = by(`p${current.perspective}-reserves`).locator("[data-card]");
   await expect(reserves).toHaveCount(1);
@@ -133,12 +132,35 @@ test("a human plays, reviews and exports a whole game", async ({ page }, testInf
   await expect(by("review-label")).toContainText("Reviewing position 1");
   await by("btn-live").click();
 
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async write([item]: ClipboardItem[]) {
+          if (!navigator.userActivation.isActive) throw new Error("missing user activation");
+          const blob = await item.getType("text/plain");
+          document.body.dataset.copiedLog = await blob.text();
+        },
+      },
+    });
+  });
+  await by("btn-copy-json").click();
+  await expect(by("toast")).toHaveText("Copied the JSON log.");
+  const copied = JSON.parse((await page.locator("body").getAttribute("data-copied-log"))!);
+  expect(copied.game_id).toBe(gameId);
+
+  await page.evaluate(() => {
+    navigator.clipboard.write = async () => { throw new DOMException("denied", "NotAllowedError"); };
+  });
+  await by("btn-copy-json").click();
+  await expect(by("toast")).toContainText("Use the .json download instead");
+
   const download = page.waitForEvent("download");
   await by("dl-json").click();
   const path = testInfo.outputPath("match-log.json");
   await (await download).saveAs(path);
   const log = JSON.parse(readFileSync(path, "utf8"));
-  expect(log.game_id).toBe(gameId);
+  expect(log).toEqual(copied);
   expect(log.result).toEqual(current.result);
   const blind = (log.steps as LogStep[]).find((step) => step.actor === 0 && step.choice.family === "reserve_blind");
   expect(blind?.choice.tier).toBe(2);
@@ -198,7 +220,7 @@ test("Tonkotsu and Lapis play searched moves in the same match", async ({ page }
   await by("set-create").click();
   await by("btn-start").click();
 
-  // A log entry alone could be a forced move. Require real search from both seats.
+  // Forced moves don't count: require search from both seats.
   await expect.poll(async () => {
     const current = await state(page) as State & { log: { search?: { root_visits: number; seat: number } }[] };
     expect(current.error, "AI vs AI match error").toBeNull();
@@ -207,7 +229,7 @@ test("Tonkotsu and Lapis play searched moves in the same match", async ({ page }
   await by("btn-pause").click();
   await expect(by("btn-pause")).toHaveText("Resume");
 
-  // Both agents estimate P1's win chance. At the opening only one has searched.
+  // At the opening only one agent has searched.
   type Report = { seat: number; seat_value?: number };
   const paused = await state(page) as State & { log: { search: Report | null }[]; thinking: { live: Report | null } };
   const reports = [...paused.log.map((step) => step.search), paused.thinking.live].flatMap((r) => {
@@ -218,4 +240,30 @@ test("Tonkotsu and Lapis play searched moves in the same match", async ({ page }
   await expect(by("win-estimate")).toHaveText([0, 1].map((seat) => reports.findLast((r) => r.seat === seat)!.percent));
   await by("btn-first").click();
   await expect(by("win-estimate")).toHaveText([0, 1].map((seat) => seat === reports[0].seat ? reports[0].percent : "—"));
+});
+
+test("a rejected game file leaves the current game resumable", async ({ page }) => {
+  const by = (id: string) => page.getByTestId(id);
+  await page.goto("/#/play");
+  await by("set-seat-1").selectOption("human");
+  await by("set-create").click();
+  await by("btn-start").click();
+  await expect(by("status")).toHaveText("Running");
+  const before = await state(page);
+  await by("btn-settings").click();
+  await by("restore-advanced").click();
+  await by("restore-file").setInputFiles({
+    name: "not-a-match.json", mimeType: "application/json", buffer: Buffer.from("{}"),
+  });
+  await by("restore-upload").click();
+  await expect(by("set-error")).toContainText("Restore failed");
+  await by("set-cancel").click();
+  await expect(by("btn-pause")).toHaveText("Resume");
+  await by("btn-pause").click();
+  await expect(by("status")).toHaveText("Running");
+  const resumed = await state(page);
+  expect(resumed.settings.game_id).toBe(before.settings.game_id);
+  expect(resumed.choices).toEqual(before.choices);
+  await playByApi(page, resumed);
+  await expect.poll(async () => (await state(page)).revision).toBeGreaterThan(before.revision);
 });

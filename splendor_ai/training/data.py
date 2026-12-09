@@ -12,17 +12,13 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from splendor_ai.bindings._cppsml import _training_row_permutation
 from splendor_ai.preparation.cache import PreparedCache, open_prepared_cache
 
-# Evaluation has no backward/optimizer state, so it can use a wider batch than
-# training without changing the resolved run.  Keep this local to the loader
-# rather than adding an execution-only field to the training contract.
+# Evaluation has no backward state; loader-local, not a run-contract field.
 _EVALUATION_BATCH_MULTIPLIER = 4
 _EVALUATION_BATCH_MAXIMUM = 2048
 
 
 class _PreparedRows(Dataset[dict[str, np.ndarray]]):
-    """A compact split view of the cache whose items are whole batches: each index is an
-    array of positions into `rows` (`_RowBatches`), fetched with one cache lookup that
-    preserves its order and keeps candidate payloads packed until after device transfer."""
+    """Items are whole batches, fetched in order with one cache lookup each."""
 
     def __init__(
         self,
@@ -42,7 +38,7 @@ class _PreparedRows(Dataset[dict[str, np.ndarray]]):
         return self.cache.batch(self.rows[positions])
 
     def __getstate__(self) -> dict[str, Any]:
-        """Pass only cache identity to spawned workers, not mapped arrays."""
+        """Cache identity only, not mapped arrays."""
         state: dict[str, Any] = {
             "cache_root": self.cache.root,
             "cache_key": self.cache.cache_key,
@@ -63,10 +59,7 @@ class _PreparedRows(Dataset[dict[str, np.ndarray]]):
 
 
 class _RowBatches(Sampler[np.ndarray]):
-    """Positions `[0, row_count)` as consecutive `batch_size` slices, one index array per
-    batch and never one Python integer per row: in order, or with a `sample_order_seed`
-    in the epoch's native training row order (`set_epoch`). `set_batch_offset` makes the
-    next iteration start at that batch, resuming an interrupted epoch."""
+    """One index array per batch; `set_batch_offset` resumes an epoch."""
 
     def __init__(
         self, row_count: int, batch_size: int, sample_order_seed: int | None = None
@@ -95,7 +88,7 @@ class _RowBatches(Sampler[np.ndarray]):
             yield order[start : start + self.batch_size]
 
     def __len__(self) -> int:
-        # Full-epoch length: Lightning restores and advances absolute batch_idx.
+        # Full epoch: Lightning restores absolute batch_idx.
         return -(-self.row_count // self.batch_size)
 
 
@@ -148,7 +141,7 @@ class _StatefulTrainingLoader(DataLoader):
 
 
 class _TensorBatchCollator:
-    """Convert a cache batch to tensors; module-level for spawn pickling."""
+    """Module-level for spawn pickling."""
 
     def __call__(self, batch: Mapping[str, np.ndarray]) -> dict[str, torch.Tensor]:
         if not isinstance(batch, Mapping):
@@ -157,7 +150,6 @@ class _TensorBatchCollator:
 
 
 def _collator() -> _TensorBatchCollator:
-    """Return a spawn-picklable collator for a batched prepared dataset."""
     return _TensorBatchCollator()
 
 

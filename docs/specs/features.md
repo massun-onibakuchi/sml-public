@@ -16,9 +16,10 @@ temporary excess holdings and reached target; do not coerce it into a MAIN state
 
 ### Privileged view
 
-A training-only `reveal` view uses the same layout and candidate tensors. It fills other
-seats' concealed card attributes and reduces the unknown pool to the physical deck
-(`U == D`). [Observations](../../extern/splendor-game/docs/specs/observations.md#observation) owns permission to use it.
+A `reveal` view uses the same layout and candidate tensors. It fills other
+seats' concealed card attributes, keeps their concealment flags, and reduces the unknown
+pool to the physical deck (`U == D`). Training reads it of recorded worlds; a search reads
+it only of its own simulated worlds ([world-valued leaves](search.md#world-valued-leaves)). [Observations](../../extern/splendor-game/docs/specs/observations.md#observation) owns permission to use it.
 
 The public extractor validates external decisions; the search adapter trusts
 producer-valid successors and hidden worlds from its validated root. Its input is any

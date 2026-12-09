@@ -21,11 +21,10 @@ using internal::is_buy;
 using internal::known_market_and_player_reserve_cards;
 using internal::noble_prestige;
 
-// Every constant below is part of the sampled distribution: changing one changes the policy
-// and requires a new contract identifier.
-constexpr double kPlanDiscount = 0.95;  // value retained per own turn of waiting
+// Every constant is contract-bound.
+constexpr double kPlanDiscount = 0.95;
 constexpr std::array<double, 2> kPlanWeights{1.0, 0.35};
-constexpr double kSnipeRisk = 0.6;  // value retained while the opponent can buy it first
+constexpr double kSnipeRisk = 0.6;  // Fraction of contested card value retained.
 constexpr double kNominalValue = 1.0;
 constexpr double kOpponentDiscount = 0.85;
 constexpr double kDenialWeight = 0.6;
@@ -34,21 +33,19 @@ constexpr double kReserveOccupancy = 0.25;
 constexpr double kBlockValue = 800.0;
 constexpr double kDecisiveValue = 1000.0;
 constexpr double kEndgameValue = 30.0;
-constexpr std::uint16_t kMaxTurnPrestige = 8;  // a five-prestige card plus a three-prestige noble
-constexpr int kMaxAnchorCost = 10;  // a payment never exceeds the ten-token hold cap
+constexpr std::uint16_t kMaxTurnPrestige = 8;  // five-prestige card + three-prestige noble
+constexpr int kMaxAnchorCost = 10;
 constexpr int kNoAnchor = std::numeric_limits<int>::max();
-constexpr double kLogitScale = 10.0;  // one prestige point is ten logits
+constexpr double kLogitScale = 10.0;
 
-// Tokens still missing to pay for the card after bonuses, held colors, and held gold. It
-// changes only through the owner's own actions: the opponent cannot touch it.
+// Only the owner's actions change it.
 int deficit(const PlayerState& player, const Card& card) {
     const CardCostSummary cost = card_cost_summary(player, card);
     if (cost.discounted_cost > kMaxAnchorCost) return kNoAnchor;
     return cost.affordability_gap;
 }
 
-// The anchor is the reserved card closest to affordable. A reserved card stays until its owner
-// buys it, so the anchor is the policy's memory across turns.
+// The policy's memory across turns.
 int anchor_deficit(const PlayerState& player, const Catalog& catalog) {
     int result = kNoAnchor;
     for (const auto& slot : player.reserves) {
@@ -57,15 +54,13 @@ int anchor_deficit(const PlayerState& player, const Catalog& catalog) {
     return result;
 }
 
-// What the actor's position is worth after a candidate: the best two scoring cards it could
-// buy next, each discounted by the own turns it still needs. Market cards the opponent can
-// already afford may be gone before then; reserved cards cannot.
+// Opponent-affordable market cards are at risk; reserved cards are not.
 struct Position {
     const State& state;
     const Catalog& catalog;
     Bank bank;
     PlayerState player;
-    std::optional<std::uint16_t> removed;  // a market card the candidate takes off the board
+    std::optional<std::uint16_t> removed;
     std::optional<std::uint8_t> claimed_slot;
 };
 
@@ -98,8 +93,6 @@ double plan_value(const Position& position) {
     for (const auto& slot : position.player.reserves) {
         if (slot && slot->card_id) consider(*slot->card_id, true);
     }
-    // Nothing scoring is reachable: the ability to buy anything stands in, so enabling
-    // purchases keep a direction.
     if (best[0] == 0.0) return nominal;
     double result = 0.0;
     for (std::size_t index = 0; index < best.size(); ++index) {
@@ -108,8 +101,6 @@ double plan_value(const Position& position) {
     return result;
 }
 
-// The opponent's best next scoring purchase at the bank the actor leaves behind, without the
-// market card and the noble the actor's candidate takes.
 double opponent_threat(
     const State& state,
     const Catalog& catalog,
@@ -132,8 +123,7 @@ double opponent_threat(
     return result;
 }
 
-// Fallback potential: the fewest tokens still missing for any known card. The opponent can
-// raise it only by taking a market card off the board, which happens finitely often.
+// Opponent raises it only by removing market cards.
 int known_deficit(const State& state, const Catalog& catalog, const PlayerState& player) {
     int result = anchor_deficit(player, catalog);
     for (const auto card_id : state.market_card_ids) {
@@ -151,12 +141,11 @@ struct Context {
     int known{};
 };
 
-// Support tiers: the policy samples only among the candidates of the lowest tier present.
 enum class Tier : std::uint8_t {
-    Progress,       // purchases, closing plies, blocks, and anchor-deficit reductions
-    KnownProgress,  // non-purchases that reduce the known-card deficit
-    Token,          // any other take or reservation
-    Idle,           // no-op token exchange or forced pass
+    Progress,
+    KnownProgress,
+    Token,
+    Idle,
 };
 
 struct Scored {
@@ -164,13 +153,10 @@ struct Scored {
     double utility{};
 };
 
-// The better of two scores: the lower tier, then the greater utility.
 bool ranks_before(const Scored& left, const Scored& right) {
     return left.tier != right.tier ? left.tier < right.tier : left.utility > right.utility;
 }
 
-// The utility both phases share: prestige realized this turn, the plan it leaves, and the
-// denial of the opponent's threat, with the endgame bonus once the turn reaches the target.
 double turn_utility(
     const Context& context,
     const internal::Outlook& after,
@@ -197,7 +183,6 @@ double turn_utility(
     return utility;
 }
 
-// A MAIN choice's score with its turn claiming `noble_slot`.
 Scored score_main(
     const Context& context,
     const Primary& primary,
@@ -212,7 +197,6 @@ Scored score_main(
     const std::optional<std::uint16_t> removed = from_market
         ? primary.target_card_id
         : std::nullopt;
-    // A noble visits after any action, not only after a purchase.
     const double realized = noble_prestige(state, catalog, noble_slot)
         + (buy ? catalog.card(*primary.target_card_id).prestige : 0.0);
     double utility = turn_utility(context, after, realized, removed, noble_slot);
@@ -230,20 +214,19 @@ Scored score_main(
             tier = Tier::Progress;
         } else if (reserve_count(actor) + 1 == kReserveSlotsPerPlayer
                    && deficit(after.player, catalog.card(*primary.target_card_id)) > 0) {
-            // The last slot is the only way to gold when the bank's colors run dry, so it is
-            // filled only by a card the reservation makes affordable.
+            // Last slot (only gold source when colors run dry): only for a card it makes
+            // affordable.
             tier = Tier::Token;
         }
     }
     return {tier, utility};
 }
 
-// A CLEANUP choice's score: its return and noble against the board the draw left.
 Scored score_cleanup(const Context& context, const TurnChoice& cleanup) {
     const internal::Outlook after =
         internal::cleanup_outlook(context.state, context.catalog, cleanup);
     return {Tier::Progress,
-            turn_utility(context, after, after.realized, std::nullopt, cleanup.noble_slot)};
+            turn_utility(context, after, after.realized, std::nullopt, cleanup.noble_slot())};
 }
 
 }  // namespace
@@ -274,20 +257,15 @@ std::vector<float> internal::reserve_anchor_law(
         } else if (decision.phase == DecisionPhase::Cleanup) {
             scored[index] = score_cleanup(context, choice);
         } else {
+            const Primary primary = choice.primary();
             for (const std::optional<std::uint8_t> noble : internal::NobleOptions(choice)) {
-                const Scored option = score_main(context, choice.primary, noble);
+                const Scored option = score_main(context, primary, noble);
                 if (!scored[index] || ranks_before(option, *scored[index])) scored[index] = option;
             }
         }
     }
-    // The anchor deficit is a nonnegative integer that only the actor's own purchases raise,
-    // so while an anchor-reducing action or a purchase exists, own turns without a purchase
-    // are bounded by the deficit plus the reservation that creates the anchor. Two admitted
-    // exceptions can raise it without a purchase: a win-blocking reservation (bounded by the
-    // reserve slots) and the lower tiers, used only when neither a purchase nor an anchor
-    // reduction exists (every reserved card out of reach, a starved bank, no gold). The
-    // known-card deficit bounds that fallback until the opponent removes a market card. A
-    // CLEANUP's choices share one tier: its return only completes the turn MAIN chose.
+    // Termination: the anchor deficit rises only by own purchases; exceptions are slot-bounded
+    // blocks and lower tiers, bounded by the known-card deficit.
     Tier lowest = Tier::Idle;
     for (const std::optional<Scored>& row : scored) {
         if (row) lowest = std::min(lowest, row->tier);

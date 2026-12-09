@@ -5,101 +5,162 @@ cdef extern from "cppsml/search/search.hpp" namespace "cppsml":
         void request() noexcept
 
 cdef extern from "cppsml/play/turn.hpp" namespace "cppsml":
-    cppclass TurnFeatures:
-        vector[float] entity_tokens
-        vector[uint8_t] entity_masks
-        vector[uint8_t] unknown_cards
-        vector[float] pool_card_tokens
-        vector[float] decision_context
-        vector[float] candidate_action_tokens
-        vector[int64_t] entity_reference_indices
-        vector[uint8_t] eligible_nobles
     cppclass TurnSearchRoot:
         pass
     cppclass TurnSearchReport:
         size_t selected_index
-        vector[uint64_t] visit_counts
-        vector[double] policy_target
-        vector[optional[double]] mean_action_values
         float root_evaluator_value
         float root_value
         uint32_t completed_simulations
         bint reused_tree
-    TurnFeatures turn_features(const NativeTurnEpisode&, bint) except +
-    vector[double] turn_exploration_law(const NativeTurnEpisode&, const StageReference&) except +
-    cppclass NativeTurnSearchPlayer "cppsml::TurnSearchPlayer":
-        NativeTurnSearchPlayer(
-            const string&, uint32_t, const ActorSource&, const string&, const SearchConfig&,
-            uint32_t) except +
-        TurnSearchReport search(
-            const TurnSearchRoot&, const SearchStop&, uint32_t, SearchLimit*) except + nogil
-        void warm(const TurnSearchRoot&) except + nogil
-        const NativeCatalog& catalog()
     string report_summary(
         const TurnSearchReport&, const TurnSearchRoot&, uint8_t, const NativeCatalog&) except +
     uint64_t root_visits(const TurnSearchReport&)
 
+cdef extern from "cppsml/play/turn_player.hpp" namespace "cppsml":
+    cppclass NativeTurnSearchPlayer "cppsml::TurnSearchPlayer":
+        NativeTurnSearchPlayer(
+            const string&, uint32_t, uint8_t, const ActorSource&, const string&,
+            const SearchConfig&, const optional[SearchBeliefConfig]&, uint32_t) except +
+        TurnSearchReport search(
+            const TurnSearchRoot&, const SearchStop&, uint32_t, SearchLimit*) except + nogil
+        void warm(const TurnSearchRoot&) except + nogil
+        const NativeCatalog& catalog()
+
 cdef extern from *:
     """
+    #include "cppsml/eat/features.hpp"
+    #include "cppsml/policy/action_law.hpp"
+    #include "splendor/action_tree.hpp"
+    #include <algorithm>
+    #include <stdexcept>
+
     static cppsml::TurnSearchRoot* sml_new_search_root(
         const splendor::TurnEpisode& episode) {
         return new cppsml::TurnSearchRoot(cppsml::turn_search_root(episode));
     }
-    """
-    TurnSearchRoot* sml_new_search_root(const NativeTurnEpisode&) except +
 
-cdef object _turn_features(const TurnFeatures& row):
-    """One decision's `sml-eat-semantic-v5` tensors as a batch row."""
-    import numpy as np
-    layout = dict(EAT_LAYOUT)
-    count = row.candidate_action_tokens.size() // layout["candidate_width"]
-    return {
-        "entity_tokens": _row_array(
-            row.entity_tokens.data(), row.entity_tokens.size(), np.float32,
-            (layout["entity_count"], layout["entity_width"])),
-        "entity_masks": _row_array(
-            row.entity_masks.data(), row.entity_masks.size(), np.bool_,
-            (row.entity_masks.size(),)),
-        "unknown_cards": _row_array(
-            row.unknown_cards.data(), row.unknown_cards.size(), np.bool_,
-            (layout["card_count"],)),
-        "pool_card_tokens": _row_array(
-            row.pool_card_tokens.data(), row.pool_card_tokens.size(), np.float32,
-            (layout["card_count"], layout["entity_width"])),
-        "decision_context": _row_array(
-            row.decision_context.data(), row.decision_context.size(), np.float32,
-            (row.decision_context.size(),)),
-        "candidate_action_tokens": _row_array(
-            row.candidate_action_tokens.data(), row.candidate_action_tokens.size(),
-            np.float32, (count, layout["candidate_width"])),
-        "entity_reference_indices": _row_array(
-            row.entity_reference_indices.data(), row.entity_reference_indices.size(),
-            np.int64, (count, layout["reference_width"])),
-        "eligible_nobles": _row_array(
-            row.eligible_nobles.data(), row.eligible_nobles.size(), np.bool_,
-            (count, layout["visible_noble_count"])),
+    static std::size_t sml_turn_choice_count(const splendor::TurnEpisode& episode) {
+        if (episode.is_terminal()) throw std::logic_error("a finished episode has no decision");
+        return episode.legal_choices().size();
     }
 
-cdef class AnalysisEpisode(Episode):
-    """AI feature and search adapters over an independently owned native game."""
+    static void sml_write_turn_features(
+        const splendor::TurnEpisode& episode, bool privileged,
+        float* entity_tokens, std::uint8_t* entity_masks, std::uint8_t* unknown_cards,
+        float* pool_card_tokens, float* decision_context, float* candidate_tokens,
+        std::int64_t* reference_indices, std::uint8_t* eligible_nobles) {
+        if (episode.is_terminal()) throw std::logic_error("a finished episode has no decision");
+        cppsml::EatFeatureRow row;
+        const splendor::PlayerView view = privileged
+            ? splendor::reveal(episode.world())
+            : episode.view(episode.current_player());
+        const auto& choices = episode.legal_choices();
+        cppsml::extract_eat_features(
+            view, choices, episode.max_game_plies(), episode.catalog(), row);
+        for (std::size_t entity = 0; entity < cppsml::kEatEntityCount; ++entity) {
+            entity_tokens = std::copy(
+                row.entity_tokens[entity].begin(), row.entity_tokens[entity].end(), entity_tokens);
+            entity_masks[entity] = row.entity_masks[entity] ? 1 : 0;
+        }
+        for (std::size_t card = 0; card < splendor::kCardCount; ++card) {
+            unknown_cards[card] = row.unknown_cards[card] ? 1 : 0;
+        }
+        for (const auto& card : cppsml::eat_pool_card_tokens(episode.catalog())) {
+            pool_card_tokens = std::copy(card.begin(), card.end(), pool_card_tokens);
+        }
+        std::copy(row.decision_context.begin(), row.decision_context.end(), decision_context);
+        for (std::size_t index = 0; index < choices.size(); ++index) {
+            candidate_tokens = std::copy(
+                row.candidate_action_tokens[index].begin(),
+                row.candidate_action_tokens[index].end(), candidate_tokens);
+            reference_indices = std::copy(
+                row.entity_reference_indices[index].begin(),
+                row.entity_reference_indices[index].end(), reference_indices);
+            for (const bool eligible : row.eligible_nobles[index]) {
+                *eligible_nobles++ = eligible ? 1 : 0;
+            }
+        }
+    }
 
+    static void sml_write_turn_exploration_law(
+        const splendor::TurnEpisode& episode, const cppsml::StageReference& reference,
+        double* out) {
+        if (episode.is_terminal()) throw std::logic_error("a finished episode has no decision");
+        const std::vector<double> law = cppsml::exploration_law(
+            splendor::action_tree(episode.legal_choices()), reference);
+        std::copy(law.begin(), law.end(), out);
+    }
+    """
+    TurnSearchRoot* sml_new_search_root(const NativeTurnEpisode&) except +
+    size_t sml_turn_choice_count(const NativeTurnEpisode&) except +
+    void sml_write_turn_features(
+        const NativeTurnEpisode&, bint,
+        float*, uint8_t*, uint8_t*, float*, float*, float*, int64_t*, uint8_t*,
+    ) except + nogil
+    void sml_write_turn_exploration_law(
+        const NativeTurnEpisode&, const StageReference&, double*,
+    ) except + nogil
+
+
+cdef dict _turn_features(const NativeTurnEpisode& episode, bint privileged):
+    cdef size_t count = sml_turn_choice_count(episode)
+    layout = _EAT_LAYOUT
+    out = {
+        "entity_tokens": np.empty(
+            (layout["entity_count"], layout["entity_width"]), dtype=np.float32
+        ),
+        "entity_masks": np.empty(layout["entity_count"], dtype=np.bool_),
+        "unknown_cards": np.empty(layout["card_count"], dtype=np.bool_),
+        "pool_card_tokens": np.empty(
+            (layout["card_count"], layout["entity_width"]), dtype=np.float32
+        ),
+        "decision_context": np.empty(layout["decision_context_width"], dtype=np.float32),
+        "candidate_action_tokens": np.empty(
+            (count, layout["candidate_width"]), dtype=np.float32
+        ),
+        "entity_reference_indices": np.empty(
+            (count, layout["reference_width"]), dtype=np.int64
+        ),
+        "eligible_nobles": np.empty(
+            (count, layout["visible_noble_count"]), dtype=np.bool_
+        ),
+    }
+    cdef float* entity_tokens = <float*>_data(out["entity_tokens"])
+    cdef uint8_t* entity_masks = <uint8_t*>_data(out["entity_masks"])
+    cdef uint8_t* unknown_cards = <uint8_t*>_data(out["unknown_cards"])
+    cdef float* pool_card_tokens = <float*>_data(out["pool_card_tokens"])
+    cdef float* decision_context = <float*>_data(out["decision_context"])
+    cdef float* candidate_tokens = <float*>_data(out["candidate_action_tokens"])
+    cdef int64_t* reference_indices = <int64_t*>_data(out["entity_reference_indices"])
+    cdef uint8_t* eligible_nobles = <uint8_t*>_data(out["eligible_nobles"])
+    with nogil:
+        sml_write_turn_features(
+            episode, privileged, entity_tokens, entity_masks, unknown_cards,
+            pool_card_tokens, decision_context, candidate_tokens, reference_indices,
+            eligible_nobles,
+        )
+    return out
+
+
+cdef class AnalysisEpisode(Episode):
     def features(self):
-        """The decision's `sml-eat-semantic-v5` tensors for one batch row."""
-        return _turn_features(turn_features(self._episode[0], False))
+        """`sml-eat-semantic-v5` tensors for one batch row."""
+        return _turn_features(self._episode[0], False)
 
     def privileged_features(self):
-        """The decision's tensors as a training-time critic may see them: every seat's
-        concealed reserve identified, the unknown pool reduced to the physical deck.
-        Never a policy's input."""
-        return _turn_features(turn_features(self._episode[0], True))
+        """Critic-only, never a policy input: concealed reserves revealed, unknown pool is the deck."""
+        return _turn_features(self._episode[0], True)
 
     def exploration_law(self, null_share=None):
-        """The actor-view exploration law q under the stage reference with `null_share`,
-        aligned with `choices()`."""
-        import numpy as np
-        cdef vector[double] law = turn_exploration_law(
-            self._episode[0], _stage_reference_of(null_share))
-        return _row_array(law.data(), law.size(), np.float64)
+        """Actor-view exploration law q, aligned with `choices()`."""
+        cdef size_t count = sml_turn_choice_count(self._episode[0])
+        cdef StageReference reference = _stage_reference_of(null_share)
+        out = np.empty(count, dtype=np.float64)
+        cdef double* out_ptr = <double*>_data(out)
+        with nogil:
+            sml_write_turn_exploration_law(self._episode[0], reference, out_ptr)
+        return out
 
 cdef class _TurnSearchRoot:
     cdef TurnSearchRoot* _root
@@ -113,14 +174,14 @@ cdef class _TurnSearchRoot:
 
 
 def search_root(Episode episode not None):
-    """Detach the actor's native view without passing game data through Python."""
+    """Detach the actor's view natively."""
     cdef _TurnSearchRoot root = _TurnSearchRoot.__new__(_TurnSearchRoot)
     root._root = sml_new_search_root(episode._episode[0])
     return root
 
 
 cdef class _SearchStop:
-    """Ends one open-ended search; `request` is safe from any thread."""
+    """`request` is thread-safe."""
 
     cdef SearchStop* _stop
 
@@ -133,14 +194,11 @@ cdef class _SearchStop:
     def request(self):
         self._stop.request()
 
-# Why a `_TurnTimer` ended its decision's search, by native `TurnTimerEnd` code.
 _TURN_TIMER_ENDS = (None, "budget", "settled", "resolved")
 
 
 cdef class _TurnTimer:
-    """One clocked decision's native search limit (`cppsml::TurnTimer`), built from the
-    running clock at `now_ms` when the decision's search starts: it ends the search by
-    the default time allocation and serves every search slice over that decision."""
+    """Search limit from the clock at `now_ms`, shared by the decision's slices."""
 
     cdef TurnTimer* _timer
 
@@ -151,37 +209,30 @@ cdef class _TurnTimer:
         del self._timer
 
     def end(self):
-        """Why the timer ended the search: `budget`, `settled`, `resolved`, or `None`
-        while it has not."""
+        """`budget`, `settled`, `resolved`, or `None` while running."""
         return _TURN_TIMER_ENDS[sml_turn_timer_end(self._timer[0])]
 
 
 cdef class _TurnSearchPlayer:
-    """A published actor searching detached native decisions, one search at a time.
-
-    Each search is open-ended: it runs without the GIL until its stop is requested or
-    its timer, if any, ends it, and its root can produce a result, or until the root's
-    aggregate visits reach the limit. The tree is kept, and the next search re-roots into
-    it; a search whose root is not in the kept tree (`reused_tree` false) draws as a newly
-    constructed player's would. `leaf_batch` simulations descend per evaluator call
-    (search spec, leaf batches). `actor` is the actor's `native` description.
-    """
+    """One seat's searches of detached decisions without the GIL until stopped, timed out, or
+    at the visit limit; keeps the tree and, with a `belief`, its posterior over other seats'
+    concealed reserves. A root outside the tree (`reused_tree` false) draws as a fresh player."""
 
     cdef NativeTurnSearchPlayer* _player
 
-    def __cinit__(self, str catalog_path, uint32_t max_game_plies, dict actor,
-                  str runtime_library_path, dict search, uint32_t leaf_batch):
+    def __cinit__(self, str catalog_path, uint32_t max_game_plies, uint8_t seat, dict actor,
+                  str runtime_library_path, dict search, object belief, uint32_t leaf_batch):
         cdef SearchConfig config = _search_config(search)
+        cdef optional[SearchBeliefConfig] native_belief = _search_belief(belief)
         self._player = new NativeTurnSearchPlayer(
-            catalog_path.encode("utf-8"), max_game_plies, _actor_source(actor),
-            runtime_library_path.encode("utf-8"), config, leaf_batch)
+            catalog_path.encode("utf-8"), max_game_plies, seat, _actor_source(actor),
+            runtime_library_path.encode("utf-8"), config, native_belief, leaf_batch)
 
     def __dealloc__(self):
         del self._player
 
     def warm(self, _TurnSearchRoot root not None):
-        """Evaluate `root` once outside any search: the model's first evaluation builds
-        its session, which a clocked match pays for before its clock runs."""
+        """Build the model session before a clocked match's clock runs."""
         if root._root == NULL:
             raise ValueError("search_root must create the root")
         with nogil:
@@ -189,9 +240,8 @@ cdef class _TurnSearchPlayer:
 
     def search(self, _TurnSearchRoot root not None, _SearchStop stop not None,
                uint32_t root_visit_limit, uint8_t seat, _TurnTimer timer=None):
-        """One slice: its report for display in `seat`'s perspective as JSON text
-        (`report_summary`), the simulations it completed, the root's aggregate visits and
-        the selected choice index."""
+        """Run one slice; returns (`seat`-perspective JSON `report_summary`, completed
+        simulations, root visits, selected choice index)."""
         if root._root == NULL:
             raise ValueError("search_root must create the root")
         cdef TurnSearchReport report

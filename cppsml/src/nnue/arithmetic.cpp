@@ -10,10 +10,8 @@
 namespace cppsml::nnue_internal {
 namespace {
 
-// Rows of one group exclude one another. From each pool take its K largest
-// group magnitudes per lane, in descending order. Work on contiguous lane
-// tiles: the K rows of top values stay in L1 and min/max vectorize across lanes.
-// Unlike a heap per lane, storage doesn't grow with either width or pool size.
+// Groups are exclusive: per pool take the K largest group magnitudes per lane. Lane tiles keep
+// the top-K in L1 and vectorize; storage independent of width and pool size.
 template <typename Magnitude, typename Sum, typename Weight>
 Sum accumulator_bound(const NnueRowLayout& layout, const std::uint32_t width,
                       const std::span<const Weight> table, const std::span<const Weight> bias) {
@@ -71,7 +69,7 @@ std::int64_t integer_accumulator_bound(
     if (table.size() != static_cast<std::size_t>(layout.size()) * width || bias.size() != width) {
         throw std::invalid_argument("NNUE weights do not have their layout's shape");
     }
-    // Even 32768 at every possible uint16 row id, plus the bias, fits uint32.
+    // 32768 at every uint16 row id plus bias fits uint32.
     return accumulator_bound<std::uint16_t, std::uint32_t>(layout, width, table, bias);
 }
 
@@ -87,8 +85,8 @@ std::uint8_t quantize_accumulator(
     const double reach = accumulator_bound<double, double>(layout, width, table, bias);
     integer_table.resize(table.size());
     integer_bias.resize(bias.size());
-    // Rounding moves the bound by at most half a unit per active row, so the float bound
-    // only proposes a fraction; the integer bound of the rounded table decides.
+    // Float bound only proposes a fraction (rounding moves it up to half a unit per row); the
+    // integer bound decides.
     for (int fraction = kMaxFractionBits; fraction >= 0; --fraction) {
         const double scale = std::ldexp(static_cast<double>(kActivation), fraction);
         if (reach * scale > static_cast<double>(kLaneLimit)) continue;
@@ -190,9 +188,8 @@ std::uint8_t quantize_rows(const std::span<const float> rows, const std::size_t 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 constexpr std::uint32_t kTileLanes = 256;
 
-// Keep a tile of the accumulator in registers across sparse rows. Prefetch the
-// next source cache lines by row ID; only the clipped sum is stored. The loader's
-// absolute lane bound guarantees every intermediate int16 sum is representable.
+// Tile stays in registers; prefetch by row ID. Validated lane bound keeps every int16
+// intermediate representable.
 __attribute__((target("avx2")))
 static void accumulate_tiles(const std::int16_t* table, const std::int16_t* bias,
                              const std::uint16_t* rows, std::size_t count, std::uint32_t width,
@@ -238,8 +235,7 @@ void accumulate(const std::int16_t* table, const std::int16_t* bias, const std::
     const auto row = [&](const std::size_t index) {
         return table + static_cast<std::size_t>(rows[index]) * width;
     };
-    // Stream four sparse rows per pass over the destination. The validated absolute
-    // lane bound covers every partial sum; only the final sum is shifted and clipped.
+    // Four rows per pass; lane bound covers partial sums; shift and clip only at the end.
     std::size_t index = 0;
     for (; index + 4 <= count; index += 4) {
         const auto *a = row(index), *b = row(index + 1), *c = row(index + 2), *d = row(index + 3);

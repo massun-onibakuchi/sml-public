@@ -1,12 +1,7 @@
-"""Scalar field decoders shared by every artifact, request, and manifest contract.
+"""Scalar decoders for stored JSON fields.
 
-Every decoder reports a type violation as ``ValueError`` rather than ``TypeError``:
-these fields arrive from stored JSON, where a wrong type is a contract violation
-and not a caller bug.
-
-``uint`` accepts only a JSON number, ``decimal_uint`` only the canonical decimal
-string encoding of one, and ``json_uint`` either. A call site picks the entry
-point matching the encoding its own contract declares.
+A bad type raises ``ValueError`` (a contract violation, not a caller bug). ``uint`` takes a JSON
+number, ``decimal_uint`` its canonical decimal string, ``json_uint`` either.
 """
 
 from __future__ import annotations
@@ -26,14 +21,12 @@ def closed(value: Any, fields: set[str], name: str) -> Mapping[str, Any]:
 
 
 def sha256_digest(value: Any, name: str) -> str:
-    """Return one lowercase hexadecimal SHA-256 digest."""
     if not isinstance(value, str) or not _SHA256.fullmatch(value):
         raise ValueError(f"{name} must be a sha256 digest")
     return value
 
 
 def artifact_ref(value: Any, kinds: str | Collection[str], name: str) -> dict[str, str]:
-    """Return one closed `{kind, payload_sha256}` reference of an accepted kind."""
     closed(value, {"kind", "payload_sha256"}, name)
     accepted = (kinds,) if isinstance(kinds, str) else kinds
     if value["kind"] not in accepted:
@@ -65,13 +58,7 @@ def decimal_uint(value: Any, bits: int, name: str, *, positive: bool = False) ->
 
 def json_uint(value: Any, bits: int, name: str, *, positive: bool = False) -> int:
     if isinstance(value, str):
-        if (
-            not value.isascii()
-            or not value.isdecimal()
-            or (value != "0" and value.startswith("0"))
-        ):
-            raise ValueError(f"{name} must be a canonical uint{bits}")
-        value = int(value)
+        return decimal_uint(value, bits, name, positive=positive)
     return uint(value, bits, name, positive=positive)
 
 
@@ -88,7 +75,7 @@ def finite(
         raise ValueError(f"{name} must be a finite float64")
     try:
         result = float(value)
-    except OverflowError:  # an integer beyond float64
+    except OverflowError:
         result = math.inf
     if not math.isfinite(result) or (positive and result <= 0) or (nonnegative and result < 0):
         bound = " and positive" if positive else " and nonnegative" if nonnegative else ""

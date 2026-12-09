@@ -28,27 +28,46 @@ run each revision in a separate process with its own built extension and `PYTHON
 ### Colab
 
 Use the [campaign example](../scripts/colab/campaign.py) to stage source and inputs, launch
-and fetch outputs. Use new object keys for changed inputs. Keep the GCS signing key on the
-controller; the VM uses signed URLs. Include bootstrap and upload in the campaign deadline.
+and fetch outputs. `stage-dir` refuses existing object keys; use a fresh key when
+publishing inputs, or reference the existing key in a plan without restaging.
+Use `campaign.py plan --cpu` (optionally `--high-mem`) for CPU-only units; those
+sessions still count against the host-wide allocation limit. `SML_COLAB_MAX_ALLOCATIONS`
+(default 2) is a local cap, not an account-tier GPU concurrency guarantee (an account may
+permit only one L4 at a time); `runner.py run` waits on server session-limit refusals up to
+`--wait-seconds`. Stage and fetch GCS archives through `scripts/colab/transport.py` rather
+than raw `gsutil` or `gcloud storage cp` so object presence and SHA-256 digests are verified
+after transfer. Keep the GCS signing key on
+the controller; the VM uses signed URLs. Include bootstrap and upload in the campaign deadline.
 
 After interruption, rerun the **same plan** to resume. To abandon a held allocation, use
 `runner.py reconcile CAMPAIGN_ID` and confirm its absence with `colab sessions`. See the
 [remote campaign contract](specs/experiment-system.md#remote-campaign-execution).
 
+To queue follow-up work on a held VM, append units with `campaign.py plan --extend` to the
+plan its controller is driving; each unit may set its own `hours`. Units appended after the
+controller has finished its last unit need a new allocation.
+
+If Colab cannot assign a GPU, check `colab sessions` and the runner log. If session
+creation failed before any unit started and left an unresolved ledger, run
+`runner.py reconcile CAMPAIGN_ID` before retrying the same plan. Reconciliation stops
+any allocation it finds for that campaign; do not use it to resume a held unit.
+For a sustained capacity outage, choose another host.
+
 ### Kaggle
 
-Stage with [`prepare.py`](../scripts/kaggle/prepare.py) (`--help` for options). Attach datasets
+Check remaining weekly GPU quota with `scripts/kaggle/kaggle quota` before staging a GPU
+run; exhausted quota leaves kernels `QUEUED` without logs. Stage with
+[`prepare.py`](../scripts/kaggle/prepare.py) (`--help` for options). Attach datasets
 and saved outputs already on Kaggle rather than rebundling them. For native-only A/Bs, use
 `--native-entry` and link the driver against CMake targets from each staged tree.
 
-Wait for `kaggle datasets status` to report `ready` before pushing the kernel. Every
-`kaggle kernels push` starts a run. Write results under `SML_OUTPUT` and finish before the
-session limit so Kaggle can save them. Collect self-play in bounded chunks with distinct
-execution roots.
+Wait for `datasets status` to report `ready` before pushing the kernel. Every `kernels push`
+starts a run. Write results under `SML_OUTPUT` and finish before the session limit so Kaggle
+can save them. Collect self-play in bounded chunks with distinct execution roots.
 
 Download and verify the saved output. See the [Python entry recipe](../scripts/kaggle/python_entry.py)
 for bundling study scripts and resuming from a saved run. Use Kaggle's session controls to
-cancel; `kaggle kernels delete` deletes notebook content, not just the run.
+cancel; `kernels delete` deletes notebook content, not just the run.
 
 ### Paid GPU host setup
 
@@ -111,15 +130,22 @@ Verify that the VM and any temporary disks are gone after release.
 Start with the workload's default workers, concurrent games and leaf batch. When tuning,
 measure complete units under the intended host load and check peak RAM and VRAM.
 
-Start with packed CUDA EP for batched candidate-pool actors on L4/T4 and for GPU
-PPO rollouts, where each new actor would need a new TensorRT engine. For single-game
-latency, benchmark `sml export-onnx --row-layout dense` with the same actor and leaf
-batch. Include `SML_ONNX_PROVIDER=cpu` even on a GPU host: GPU dispatch can cost
-more than the computation at batch one. TensorRT is a candidate for a **fixed**
-actor only when the whole graph passes
+For canonical candidate-pool EAT on Kaggle T4, start with **packed mixed** for
+batched collection (128 concurrent games) and **dense mixed** for single-game
+PUCT at leaf batch 16. Set `SML_ONNX_PROVIDER=cuda-fp16` both when exporting and
+when opening the actor. Use `sml export-onnx --row-layout packed` for the former
+workload or `--row-layout dense` for the latter. Existing actors are not converted on load.
+On the trained L6-P actor, leaf batch 1 showed no measurable speedup. Do not
+increase the leaf batch just to match the benchmark; it changes the search.
+
+On L4 start with packed CUDA EP for batched actors and GPU PPO rollouts. Compare
+the qualified mixed export on the actual actor and batch before adopting T4 settings.
+For single-game latency include CPU with a strict actor: dispatch can dominate at
+batch one. TensorRT is a candidate for a **fixed** actor only when the whole graph passes
 the [provider parity gates](specs/model-training.md#u-verification-weights-and-graph-interface)
 at boundary shapes and enough calls amortize the engine build. Check the raw policy
 logit at `K=1`: a one-choice softmax always returns one and hides engine errors.
+Narrower TensorRT profiles built on T4 for RX-class workloads but failed that gate.
 
 ### Timed arenas
 

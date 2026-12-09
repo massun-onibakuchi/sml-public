@@ -80,7 +80,6 @@ def _source_request(*, group_count: int = 1) -> dict:
 
 
 def _two_way_split(source) -> dict:
-    """A train/test-only split (no validation bucket) with both buckets nonempty."""
     coordinates = source.episodes["start_coordinate"].to_pylist()[::2]
     for seed in range(1000):
         candidate = {
@@ -186,6 +185,17 @@ def test_training_resolution_identity_permutation_and_schedule() -> None:
     invalid["optimization"]["schedule"]["warmup_steps"] = 1
     with pytest.raises(ValueError, match="warmup_steps"):
         training_steps(resolve_training_run(invalid), 5)
+
+
+@pytest.mark.parametrize("seed", [None, True, -1, 2**64, "not-a-seed"])
+def test_standalone_training_requires_a_valid_sample_order_seed(seed) -> None:
+    raw = _run("0" * 64)
+    if seed is None:
+        del raw["optimization"]["sample_order_seed"]
+    else:
+        raw["optimization"]["sample_order_seed"] = seed
+    with pytest.raises(ValueError, match="optimization|sample_order_seed"):
+        resolve_training_run(raw)
 
 
 def test_resumed_loader_yields_exact_suffix_without_discarding_batches() -> None:
@@ -302,9 +312,7 @@ def test_learner_clips_gradients_consumed_by_fused_and_unfused_optimizers() -> N
             )
         )
 
-    # The fused kernel scales every gradient as it reads it, so the coefficient
-    # rides in the optimizer's gradient scale instead of a second pass over the
-    # gradients; what the update consumes is clipped either way.
+    # The fused kernel applies the coefficient as a gradient scale.
     assert clipped_norm(optimizer.grad_scale) == pytest.approx(1.0, abs=1e-4)
     unfused = torch.optim.AdamW(module.parameters(), lr=1e-3)
     for parameter in module.parameters():
@@ -346,11 +354,9 @@ def test_step_metrics_are_emitted_at_the_fixed_diagnostic_cadence() -> None:
 
     for step in range(130):
         trainer.global_step = step
-        module._optimizer_window_sums = {
-            "loss": torch.tensor(float(step + 1)),
-            "policy_loss": torch.tensor(float(step + 2)),
-            "value_loss": torch.tensor(float(step + 3)),
-        }
+        module._optimizer_window_sums = torch.tensor(
+            [float(step + 1), float(step + 2), float(step + 3)]
+        )
         module._optimizer_window_rows = 1
         module.on_before_optimizer_step(optimizer)
     assert len(experiment.scalars) == 3 * 4
@@ -608,9 +614,7 @@ class _StubCheckpoint:
 
 
 def test_unselectable_training_names_the_metrics_it_observed() -> None:
-    """A run that selects nothing must say whether validation never ran or every
-    loss diverged: an A100 compile path once burned a whole step budget and the
-    bare message could not distinguish the two."""
+    """The error must say whether validation never ran or every loss diverged."""
     publisher = fit_module._SelectionPublisher()
     publisher.select_terminal(float("nan"), _StubCheckpoint())
 
@@ -619,21 +623,19 @@ def test_unselectable_training_names_the_metrics_it_observed() -> None:
     assert math.isnan(publisher.observed_losses[0])
 
 
-def test_checkpoint_publish_cleans_invalid_artifact_after_reopen_failure(
+def test_invalid_checkpoint_is_never_visible_at_the_public_locator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     resolved = resolve_training_run(_run("0" * 64, max_steps=1))
     destination = tmp_path / "checkpoint"
-    reopen_calls: list[Path] = []
 
     def reject(path: str | Path):
         path = Path(path)
-        reopen_calls.append(path)
-        assert path.is_dir()
         assert (path / "manifest.json").is_file()
+        assert not destination.exists()
         raise ValueError("invalid published checkpoint")
 
-    monkeypatch.setattr(checkpoint_module, "open_learner_checkpoint", reject)
+    monkeypatch.setattr(checkpoint_module, "_published", reject)
     trainer = SimpleNamespace(
         save_checkpoint=lambda path: Path(path).write_bytes(b"checkpoint")
     )
@@ -647,7 +649,6 @@ def test_checkpoint_publish_cleans_invalid_artifact_after_reopen_failure(
             progress={"epoch_index": 0, "next_batch_index": 1, "optimizer_step": 1},
         )
 
-    assert reopen_calls == [destination]
     assert not destination.exists()
 
 
@@ -661,8 +662,7 @@ def test_fresh_training_publishes_reopenable_interval_latest_and_selected_checkp
         [source.root], SPLIT, tmp_path / "cache", catalog_path=CATALOG
     )
     run = _run(source.manifest["payload_sha256"], max_steps=3)
-    # Two batches per epoch keeps the epoch-boundary progress coordinates below
-    # independent of how many rows the corpus happens to produce.
+    # Two batches per epoch fix the epoch-boundary progress coordinates.
     train_rows = int(cache.rows("train").size)
     run["optimization"]["batch_size"] = (train_rows + 1) // 2
     resolved = resolve_training_run(run)
@@ -816,8 +816,7 @@ def test_fresh_training_publishes_reopenable_interval_latest_and_selected_checkp
     assert warm.manifest["progress"]["optimizer_step"] == "1"
     for name, value in payload["state_dict"].items():
         assert torch.equal(value, warm_payload["state_dict"][name])
-    # Warm start continues the parent's AdamW moments and step counters under the
-    # child's own hyperparameters, without writing through to the parent's state.
+    # Warm start continues parent moments without writing through.
     parent_steps = {
         index: float(state["step"])
         for index, state in payload["optimizer_states"][0]["state"].items()
@@ -832,8 +831,7 @@ def test_fresh_training_publishes_reopenable_interval_latest_and_selected_checkp
     for index, state in checkpoint.optimizer_state()["state"].items():
         for name, value in state.items():
             assert torch.equal(value, parent_state[index][name])
-    # One AdamW step from the parent's moments: with g = (m - b1 m0) / (1 - b1),
-    # v - b2 v0 must equal (1 - b2) g^2; fresh moments (m0 = v0 = 0) violate it.
+    # g = (m - b1 m0) / (1 - b1); fresh moments break v - b2 v0 = (1 - b2) g^2.
     beta1, beta2 = warm_run["optimization"]["adamw"]["betas"]
     for index, state in warm_optimizer["state"].items():
         m0, v0 = parent_state[index]["exp_avg"], parent_state[index]["exp_avg_sq"]
@@ -911,7 +909,7 @@ def test_resume_with_gradient_accumulation_does_not_republish_resumed_step(
         str(tmp_path / "logs" / training_identity(resolved) / "fit")
     ).Reload()
     for name in ("loss", "policy_loss", "value_loss"):
-        # Two batches form the first epoch's single accumulated optimizer step.
+        # Two batches form one accumulated step.
         expected = [torch.cat([rows[name] for rows in observed[:2]]).mean().item()]
         actual = [
             event.value for event in initial_events.Scalars(f"train/{name}_step")
@@ -1196,7 +1194,7 @@ def test_row_metrics_dump_preserves_rng(tmp_path: Path) -> None:
     states = [backend.get_rng_state() for backend in backends]
     cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     try:
-        # Distinguish the caller's stream from the checkpoint initialization seed.
+        # Distinct from the checkpoint init seed.
         torch.manual_seed(98765)
         expected = [backend.get_rng_state() for backend in backends]
         dump_checkpoint_row_metrics(
@@ -1452,9 +1450,9 @@ def test_dump_checkpoint_row_metrics_row_identity_sha256_stable_across_dumps_and
     train_digest = json.loads((train_dump / "manifest.json").read_bytes())["row_identity_sha256"]
 
     assert re.fullmatch(r"[0-9a-f]{64}", first_digest)
-    # Same cache, same split -> byte-identical row-identity arrays -> identical digest.
+    # Same cache and split: same digest.
     assert second_digest == first_digest
-    # Different split selects a disjoint row set -> the digest must change.
+    # A disjoint split changes the digest.
     assert train_digest != first_digest
 
 
@@ -1499,9 +1497,7 @@ def test_dump_checkpoint_row_metrics_scores_a_cache_built_from_untrained_sources
         catalog_path=CATALOG,
     )
 
-    # evaluate_checkpoint enforces the cache was built from the checkpoint's own
-    # sources; the whole point of dump_checkpoint_row_metrics is to score a cache
-    # that fails that check.
+    # evaluate_checkpoint rejects caches from other sources; this dump must not.
     with pytest.raises(ValueError, match="prepared cache sources do not match"):
         evaluate_checkpoint(
             checkpoint, external_cache, tmp_path / "rejected-logs", split="test"

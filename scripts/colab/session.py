@@ -1,22 +1,7 @@
 #!/usr/bin/env python3
-"""Exact-endpoint lifecycle control for paid Colab allocations.
-
-Command failure is inconclusive. Authoritative assignment state determines
-allocation existence; reconnect and release always target the expected
-server-issued endpoint.
-
-`colab_cli` remains isolated in subprocesses because it is operator tooling,
-not a project dependency.
-
-Several allocations may be live at once, up to `SML_COLAB_MAX_ALLOCATIONS`
-(default 2) server-listed assignments. Creations serialize on one host-wide
-lock and leave a durable pending-creation record until their assignment is
-named. A creation that ends without a named assignment (failure, timeout, or
-a killed controller whose `colab new` lived on) is resolved by the next lock
-holder once no `colab new` for it runs: the sole unnamed assignment absent
-from its pre-creation listing is bound to its name. No other path claims an
-unnamed assignment, so one campaign's orphan is never attributed to another.
-"""
+"""Manage paid allocations by server-issued endpoint. Only authoritative assignment state proves
+loss; never replace an expected allocation on command failure. SML_COLAB_MAX_ALLOCATIONS caps
+host-wide creation."""
 
 from __future__ import annotations
 
@@ -27,52 +12,83 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
-# `--project` resolves the colab group from this checkout whatever the controller's cwd;
-# relative paths in a command still resolve from that cwd.
-_UV_COLAB = ("uv", "run", "--project", str(Path(__file__).resolve().parents[2]), "--group", "colab")
+from session_listing import SessionRecord, parse_session_listing
+
+# Isolated frozen colab-only env avoids rebuilding the native project while it is mid-edit.
+_UV_COLAB = (
+    "uv",
+    "run",
+    "--isolated",
+    "--frozen",
+    "--project",
+    str(Path(__file__).resolve().parents[2]),
+    "--only-group",
+    "colab",
+    "--python",
+    "3.12",
+)
 _CLI_PREFIX = (*_UV_COLAB, "colab")
 _CONTROL_PROCESS_GRACE_SECONDS = 15.0
 _METADATA_TIMEOUT_SECONDS = 60.0
 _NEW_TIMEOUT_SECONDS = 300.0
 _STOP_TIMEOUT_SECONDS = 180.0
-# A reclaimed VM is noticed only when a cell returns. Keep control cells short and run
-# long jobs detached, polling them as in `runner.py`; bootstrap fits inside this bound.
+# Reclamation is detected only on cell return. Keep cells short; detach and poll long jobs.
 MAX_EXEC_SECONDS = 600.0
-# Matches `.agents/hooks/colab-session-monitor.py`'s NO_ACTIVE_SESSIONS constant.
-NO_ACTIVE_SESSIONS = "[colab] No active sessions found on server."
 
 _ALLOCATION_LIMIT_ENV = "SML_COLAB_MAX_ALLOCATIONS"
 _DEFAULT_ALLOCATION_LIMIT = 2
 _CREATION_LOCK_PATH = Path.home() / ".config/sml-colab/creation.lock"
 _PENDING_CREATION_PATH = Path.home() / ".config/sml-colab/pending-creation.json"
 
-# The CLI's terminal-loss wording; on its own it is not proof the VM is gone.
+# CLI loss wording alone does not prove reclamation.
 _LOST_SIGNATURE_PATTERNS = (
     re.compile(r"session\s+'[^']*'\s+appears to be lost", re.IGNORECASE),
     re.compile(r"session\s+'[^']*'\s+not found\.", re.IGNORECASE),
     re.compile(r"\b40[14]\b"),
 )
 
-# `[name] endpoint | Hardware: A100 | ...`; an orphaned assignment with no
-# local binding lists `?` as the name.
-_SESSION_LINE = re.compile(r"^\[(?P<name>[^\]]+)\]\s+(?P<endpoint>\S+)\s*\|\s*(?P<rest>.+)$")
-
-# The server refusing `colab new` at the account's session limit; it allocates nothing.
 _SESSION_LIMIT_REFUSAL = re.compile(r"too many active sessions", re.IGNORECASE)
+# Typer may wrap inside the assignment URL.
+_ASSIGN_UNAVAILABLE = re.compile(
+    r"Failedtoissuerequest(?:GET|POST)https://[^:]+/assign\?[^:]+:"
+    r"(?:ServiceUnavailable|TooManyRequests)$"
+)
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
 
-def _invoke(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(
-        list(argv), capture_output=True, text=True, timeout=_METADATA_TIMEOUT_SECONDS
+def _bounded_run(argv: Sequence[str], timeout: float, input: str | None = None) -> "subprocess.CompletedProcess[str]":
+    """`subprocess.run` whose timeout or interruption kills the whole process group: killing only
+    the `uv run` wrapper leaves its colab client running."""
+    process = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = process.communicate(input, timeout=timeout)
+    except BaseException as error:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        stdout, stderr = process.communicate()
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise subprocess.TimeoutExpired(process.args, timeout, output=stdout, stderr=stderr) from None
+        raise
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
+def _invoke(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    return _bounded_run(argv, _METADATA_TIMEOUT_SECONDS)
 
 
 def _cli_argv(args: Sequence[str]) -> list[str]:
@@ -80,7 +96,15 @@ def _cli_argv(args: Sequence[str]) -> list[str]:
 
 
 class CreationRefused(RuntimeError):
-    """Creation was refused before or by `colab new`: nothing was allocated."""
+    """Refused before or by `colab new`; nothing allocated."""
+
+
+class CapacityUnavailable(CreationRefused):
+    """No assignment owned by this attempt."""
+
+
+class AssignmentServiceUnavailable(CapacityUnavailable):
+    """Throttling or outage; no new endpoint."""
 
 
 def is_disabled_gpu(gpu: str | None) -> bool:
@@ -114,7 +138,7 @@ def allocation_limit() -> int:
 
 
 def creation_running(name: str) -> bool:
-    """A `colab new` can outlive the controller that started it."""
+    """`colab new` can outlive its controller."""
     listing = subprocess.run(["ps", "-e", "-o", "args="], capture_output=True, text=True, check=True)
     needle = f"colab new --session {name}"
     return any(
@@ -134,21 +158,14 @@ def _write_pending_creation(name: str, baseline: Sequence[str]) -> None:
         raise
 
 
-# Adoption needs the installed package's own state/client wiring: the CLI's
-# text output never carries a session's proxy token.
+# Adoption needs the installed client; CLI output omits proxy tokens.
 _ADOPT_PYTHON_ARGV = (*_UV_COLAB, "python", "-")
 
 ScriptRunner = Callable[[Sequence[str], str], "subprocess.CompletedProcess[str]"]
 
 
 def _invoke_script(argv: Sequence[str], script: str) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(
-        list(argv),
-        input=script,
-        capture_output=True,
-        text=True,
-        timeout=_METADATA_TIMEOUT_SECONDS,
-    )
+    return _bounded_run(argv, _METADATA_TIMEOUT_SECONDS, input=script)
 
 
 class Outcome(enum.Enum):
@@ -174,25 +191,6 @@ class RunResult:
         }
 
 
-@dataclass(frozen=True)
-class SessionRecord:
-
-    name: str
-    endpoint: str
-    fields: dict[str, str]
-
-    @property
-    def hardware(self) -> str | None:
-        return self.fields.get("Hardware")
-
-    @property
-    def shape(self) -> str | None:
-        return self.fields.get("Shape")
-
-    def to_dict(self) -> dict[str, object]:
-        return {"name": self.name, "endpoint": self.endpoint, "fields": dict(self.fields)}
-
-
 def _looks_lost(result: "subprocess.CompletedProcess[str]") -> bool:
     if result.returncode == 0:
         return False
@@ -201,25 +199,7 @@ def _looks_lost(result: "subprocess.CompletedProcess[str]") -> bool:
 
 
 class AllocationGone(RuntimeError):
-    """The expected endpoint is absent from an authoritative assignment list."""
-
-
-def _parse_sessions_output(stdout: str) -> list[SessionRecord]:
-    records = []
-    for raw_line in stdout.splitlines():
-        line = raw_line.strip()
-        if not line or line == NO_ACTIVE_SESSIONS:
-            continue
-        match = _SESSION_LINE.match(line)
-        if match is None:
-            continue
-        fields: dict[str, str] = {}
-        for part in match.group("rest").split("|"):
-            key, sep, value = part.strip().partition(":")
-            if sep:
-                fields[key.strip()] = value.strip()
-        records.append(SessionRecord(name=match.group("name"), endpoint=match.group("endpoint"), fields=fields))
-    return records
+    """Expected endpoint absent from an authoritative listing."""
 
 
 def _named(records: Sequence[SessionRecord], name: str) -> SessionRecord | None:
@@ -227,18 +207,16 @@ def _named(records: Sequence[SessionRecord], name: str) -> SessionRecord | None:
 
 
 def _try_list(invoke: Runner) -> list[SessionRecord] | None:
-    """None when the listing itself failed: inconclusive, never proof of absence."""
+    """None means listing failed, not endpoint absent."""
     try:
         result = invoke(_cli_argv(["sessions"]))
     except Exception:
         return None
-    return _parse_sessions_output(result.stdout) if result.returncode == 0 else None
+    return parse_session_listing(result.stdout) if result.returncode == 0 else None
 
 
 @dataclass(frozen=True)
 class ReconnectResult:
-    """Authoritative state of one expected server-side assignment."""
-
     alive: bool
     name: str
     endpoint: str
@@ -248,7 +226,6 @@ class ReconnectResult:
 
 
 def _reconnect_script(name: str, endpoint: str) -> str:
-    """Bind the server's current proxy credentials to the expected endpoint."""
     return (
         "import json\n"
         "from colab_cli.common import State\n"
@@ -289,7 +266,6 @@ def reconnect(
     *,
     script_runner: ScriptRunner | None = None,
 ) -> ReconnectResult:
-    """Refresh credentials and local state for one exact allocation endpoint."""
     invoke_script = script_runner or _invoke_script
     result = invoke_script(_ADOPT_PYTHON_ARGV, _reconnect_script(name, endpoint))
     if result.returncode != 0:
@@ -337,10 +313,8 @@ def run(
     runner: Runner | None = None,
     script_runner: ScriptRunner | None = None,
 ) -> RunResult:
-    """Run one CLI command, replaying only when explicitly allowed.
-
-    An expected endpoint is checked and rebound before replay.
-    """
+    """Replay requires explicit permission and, if an endpoint is expected, checking and rebinding
+    it first."""
     invoke = runner or _invoke
     argv = _cli_argv(args)
 
@@ -372,7 +346,10 @@ def sessions(*, runner: Runner | None = None) -> list[SessionRecord]:
     result = run(["sessions"], runner=runner)
     if result.returncode != 0:
         raise RuntimeError(f"colab sessions failed (exit {result.returncode}): {(result.stderr or result.stdout).strip()}")
-    return _parse_sessions_output(result.stdout)
+    records = parse_session_listing(result.stdout)
+    if records is None:
+        raise RuntimeError("unrecognized colab sessions output")
+    return records
 
 
 def ensure(
@@ -402,7 +379,7 @@ def ensure(
             return existing
         if len(current) >= limit:
             listed = ", ".join(sorted(f"{record.name}@{record.endpoint}" for record in current))
-            raise CreationRefused(
+            raise CapacityUnavailable(
                 f"refusing to create session {name!r}: {len(current)} assignments are live "
                 f"({listed}); {_ALLOCATION_LIMIT_ENV} is {limit}"
             )
@@ -416,14 +393,20 @@ def ensure(
                 list(argv), capture_output=True, text=True, timeout=_NEW_TIMEOUT_SECONDS
             )
         )
-        # Any exit short of a named assignment leaves the record for resolution.
         _write_pending_creation(name, [record.endpoint for record in current])
         result = run(new_args, session=name, retry=False, runner=invoke)
         if result.returncode != 0:
             output = (result.stderr or result.stdout).strip()
             if _SESSION_LIMIT_REFUSAL.search(f"{result.stderr}\n{result.stdout}"):
                 _PENDING_CREATION_PATH.unlink(missing_ok=True)
-                raise CreationRefused(f"server refused session {name!r}: {output}")
+                raise CapacityUnavailable(f"server refused session {name!r}: {output}")
+            if _ASSIGN_UNAVAILABLE.search("".join(output.split())):
+                # A reported POST failure may mask success, even before a recovery GET. Retain
+                # pending ownership for unattributed new assignments.
+                baseline = {record.endpoint for record in current}
+                if all(record.endpoint in baseline for record in sessions(runner=runner)):
+                    _PENDING_CREATION_PATH.unlink(missing_ok=True)
+                    raise AssignmentServiceUnavailable(f"assignment service unavailable for {name!r}")
             raise RuntimeError(f"colab new failed (exit {result.returncode}): {output}")
         created = _named(sessions(runner=runner), name)
         if created is None:
@@ -438,8 +421,7 @@ def resolve_pending_creation(
     script_runner: ScriptRunner | None = None,
     creating: Callable[[str], bool] | None = None,
 ) -> None:
-    """Attribute an ended creation's assignment to its name. Caller holds
-    `creation_lock`; raises `CreationRefused` while it cannot be resolved."""
+    """Caller holds `creation_lock`. Raise `CreationRefused` until pending ownership is resolved."""
     if not _PENDING_CREATION_PATH.exists():
         return
     pending = json.loads(_PENDING_CREATION_PATH.read_text())
@@ -462,7 +444,6 @@ def resolve_pending_creation(
 
 
 def _orphan_adoption_name(endpoint: str) -> str:
-    """Create a temporary valid name for an unnamed assignment."""
     return f"sml-orphan-{endpoint}"
 
 
@@ -479,11 +460,7 @@ def stop_named(
         bound = reconnect(release_name, endpoint, script_runner=script_runner)
         if not bound.alive:
             return
-    invoke = runner or (
-        lambda argv: subprocess.run(
-            list(argv), capture_output=True, text=True, timeout=_STOP_TIMEOUT_SECONDS
-        )
-    )
+    invoke = runner or (lambda argv: _bounded_run(argv, _STOP_TIMEOUT_SECONDS))
     result = run(
         ["stop", "--session", release_name],
         session=release_name,
@@ -512,20 +489,12 @@ def poll(
     runner: Runner | None = None,
     script_runner: ScriptRunner | None = None,
 ) -> RunResult:
-    """Execute once, retaining the exact endpoint across control-channel failures."""
     if not 0 < timeout <= MAX_EXEC_SECONDS:
         raise ValueError(
             f"exec timeout must be in (0, {MAX_EXEC_SECONDS:.0f}] seconds: run long work detached "
             "on the VM and poll it with short cells"
         )
-    invoke = runner or (
-        lambda argv: subprocess.run(
-            list(argv),
-            capture_output=True,
-            text=True,
-            timeout=timeout + _CONTROL_PROCESS_GRACE_SECONDS,
-        )
-    )
+    invoke = runner or (lambda argv: _bounded_run(argv, timeout + _CONTROL_PROCESS_GRACE_SECONDS))
     if endpoint is None:
         record = _named(sessions(runner=runner), name)
         if record is None:
@@ -550,7 +519,7 @@ def poll(
         refreshed = reconnect(name, endpoint, script_runner=script_runner)
         if not refreshed.alive:
             return RunResult(Outcome.LOST, 1, "", f"expected endpoint {endpoint!r} disappeared")
-        # TimeoutExpired carries captured output as bytes even under text=True.
+        # TimeoutExpired captures bytes even with text=True.
         stdout, stderr = (
             value.decode(errors="replace") if isinstance(value, bytes) else value or ""
             for value in (error.stdout, error.stderr)
@@ -582,7 +551,6 @@ def adopt(
     runner: Runner | None = None,
     script_runner: ScriptRunner | None = None,
 ) -> AdoptionResult | None:
-    """Bind one unambiguous orphaned assignment to `name`."""
     with creation_lock():
         resolve_pending_creation(runner=runner, script_runner=script_runner)
         orphans = [record for record in sessions(runner=runner) if record.name == "?"]

@@ -1,4 +1,4 @@
-"""Chained Elo ladder over one loop's durable paired arena evidence.
+"""Chained Elo ladder over a loop's paired arena evidence.
 
 Contract: docs/specs/self-play-loop.md#elo-strength-tracking.
 """
@@ -9,15 +9,17 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from splendor_ai.arena.statistics import score_to_elo
+from splendor_ai.bindings import PLAYER_COUNT
 from splendor_ai.loop.records import GenerationRecord, MonitorRecord
 
-# Bradley-Terry log-odds in Elo points.
+# Bradley-Terry / Plackett-Luce log-odds in Elo points.
 _ELO_PER_LOGIT = 400.0 / math.log(10.0)
 
 
 @dataclass(frozen=True)
-class PairedResult:
-    """Mean pair score of `player` against an already rated `opponent` (actor digests)."""
+class _PairedResult:
+    """Mean pair score of `player` vs rated `opponent`."""
 
     player: str
     opponent: str
@@ -27,22 +29,19 @@ class PairedResult:
 
 
 @dataclass(frozen=True)
-class EloRating:
+class _EloRating:
     rating: float
-    # Delta-method standard error accumulated along the chain; NaN once censored.
+    # Delta-method SE along the chain; NaN once censored.
     standard_error: float
-    # An all-win or all-loss arena on the chain contributed a bound, not an estimate.
+    # All-win/all-loss arena on the chain: a bound, not an estimate.
     censored: bool
 
 
-def chain_elo(root: str, results: Sequence[PairedResult]) -> dict[str, EloRating]:
-    """Rate every player by chaining arena log-odds from `root` at 0 Elo.
-
-    Results must form a tree in order: each opponent is the root or an earlier player,
-    and no player is rated twice. On a tree this equals the Bradley-Terry maximum
-    likelihood fit, so independent arenas add their variances along the path.
+def _chain_elo(root: str, results: Sequence[_PairedResult]) -> dict[str, _EloRating]:
+    """Chain arena log-odds from `root` (0 Elo); each opponent is the root or earlier, nobody rated
+    twice.
     """
-    ratings = {root: EloRating(0.0, 0.0, False)}
+    ratings = {root: _EloRating(0.0, 0.0, False)}
     for result in results:
         base = ratings.get(result.opponent)
         if base is None:
@@ -51,13 +50,16 @@ def chain_elo(root: str, results: Sequence[PairedResult]) -> dict[str, EloRating
             raise ValueError(f"Elo player {result.player} is rated twice")
         mean = result.sample_mean
         if mean in (0.0, 1.0):
-            # Unbounded log-odds: substitute the half-pair continuity bound (n - 1/2)/n.
-            bound = 400.0 * math.log10(2 * result.pair_count - 1)
-            edge, edge_se = (bound if mean == 1.0 else -bound), math.nan
+            # Unbounded log-odds: use the continuity bound (n - 1/2)/n or 1/(2n).
+            sign = 1.0 if mean == 1.0 else -1.0
+            edge = 400.0 * (
+                math.log10(PLAYER_COUNT - 1) + sign * math.log10(2 * result.pair_count - 1)
+            )
+            edge_se = math.nan
         else:
-            edge = _ELO_PER_LOGIT * math.log(mean / (1.0 - mean))
+            edge = score_to_elo(mean)
             edge_se = _ELO_PER_LOGIT * result.standard_error / (mean * (1.0 - mean))
-        ratings[result.player] = EloRating(
+        ratings[result.player] = _EloRating(
             base.rating + edge,
             math.hypot(base.standard_error, edge_se),
             base.censored or math.isnan(edge_se),
@@ -74,8 +76,8 @@ def _result(
     opponent: Mapping[str, Any],
     arena: Mapping[str, Any],
     statistics: Mapping[str, Any],
-) -> PairedResult:
-    return PairedResult(
+) -> _PairedResult:
+    return _PairedResult(
         _digest(player),
         _digest(opponent),
         int(arena["pair_count"]),
@@ -84,7 +86,7 @@ def _result(
     )
 
 
-def _scalars(name: str, rating: EloRating) -> dict[str, float]:
+def _scalars(name: str, rating: _EloRating) -> dict[str, float]:
     values = {f"elo/{name}": rating.rating}
     if not math.isnan(rating.standard_error):
         values[f"elo/{name}_se"] = rating.standard_error
@@ -94,9 +96,9 @@ def _scalars(name: str, rating: EloRating) -> dict[str, float]:
 def generation_elo_scalars(
     root: str, records: Sequence[GenerationRecord]
 ) -> dict[int, dict[str, float]]:
-    """Gated generations' challenger and post-decision incumbent ratings, by generation."""
+    """Challenger and post-decision incumbent ratings."""
     gated = [record.manifest for record in records if record.manifest["arena"] is not None]
-    ratings = chain_elo(
+    ratings = _chain_elo(
         root,
         [
             _result(item["challenger"], item["incumbent"], item["arena"], item["gate"])
@@ -117,8 +119,8 @@ def generation_elo_scalars(
 def monitor_elo_scalars(
     root: str, records: Sequence[MonitorRecord]
 ) -> dict[int, dict[str, float]]:
-    """Evaluated actors' and post-verdict references' ratings, by generation."""
-    ratings = chain_elo(
+    """Evaluated actor and post-verdict reference ratings."""
+    ratings = _chain_elo(
         root,
         [
             _result(
@@ -148,9 +150,6 @@ def monitor_elo_scalars(
 
 
 __all__ = [
-    "EloRating",
-    "PairedResult",
-    "chain_elo",
     "generation_elo_scalars",
     "monitor_elo_scalars",
 ]

@@ -1,25 +1,19 @@
-"""EAT models as ONNX graphs qualified against PyTorch and native inference, published as
-`sml-eat-onnx-v5` actors."""
+"""EAT ONNX graphs qualified against PyTorch and native inference; `sml-eat-onnx-v5`
+actors."""
 
 from __future__ import annotations
 
 import json
 import os
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
-from splendor_ai.artifacts.envelope import payload_descriptor
-from splendor_ai.artifacts.identity import (
-    canonical_json_bytes,
-    manifest_payload_sha256,
-    sha256_bytes,
-    sha256_file,
-)
+from splendor_ai.artifacts.envelope import payload_descriptor, seal_manifest
+from splendor_ai.artifacts.identity import canonical_json_sha256
 from splendor_ai.artifacts.kinds import EAT_ONNX_KIND
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.eat.actor import OnnxModelArtifact
@@ -60,15 +54,6 @@ _INPUT_NAMES = tuple(item["name"] for item in eat_interface()["inputs"])
 _OUTPUT_NAMES = tuple(item["name"] for item in eat_interface()["outputs"])
 
 
-@dataclass(frozen=True)
-class EatOnnxExport:
-    path: Path
-    graph_sha256: str
-    source_checkpoint_sha256: str
-    max_policy_difference: float | None
-    max_wdl_difference: float | None
-
-
 def _probe(
     batch_size: int, candidate_count: int, valid_counts: tuple[int, ...]
 ) -> EatTensorBatch:
@@ -81,15 +66,14 @@ def _probe(
         torch.randn((batch_size, ENTITY_COUNT, ENTITY_WIDTH), generator=generator) * 0.1
     )
     entity_masks = torch.ones((batch_size, ENTITY_COUNT), dtype=torch.bool)
-    # Categorical columns are exact one-hots; the content columns keep their noise.
+    # Categorical columns are exact one-hots.
     entities[:, :, : TIER_COLUMN_BASE] = 0.0
     entities[:, :, TIER_COLUMN_BASE : TIER_COLUMN_BASE + TIER_COUNT] = 0.0
     entities[:, 0, KIND_COLUMNS["bank"]] = 1.0
     for seat in range(PLAYER_COUNT):
         entities[:, PLAYER_ROW_BASE + seat, KIND_COLUMNS["player"]] = 1.0
         entities[:, PLAYER_ROW_BASE + seat, SEAT_COLUMN_BASE + seat] = 1.0
-    # Reference targets need their promised kind: the native interface rejects a
-    # reference to an absent or wrong-kind row.
+    # Native rejects absent or wrong-kind references.
     (market, _), (actor_reserve, _), (tiers, _) = CANDIDATE_REFERENCE_RANGES[0]
     ((noble, _),) = CANDIDATE_REFERENCE_RANGES[1]
     for index in range(*market):
@@ -102,7 +86,7 @@ def _probe(
             entities[:, index, ZONE_COLUMNS["reserve"]] = 1.0
             entities[:, index, SEAT_COLUMN_BASE + seat] = 1.0
             entities[:, index, TIER_COLUMN_BASE + slot % TIER_COUNT] = 1.0
-            # Another seat's reserves are concealed: tier and flag, no attributes.
+            # Other seats' reserves: tier and flag only.
             if seat:
                 entities[:, index, TIER_COLUMN_BASE + TIER_COUNT :] = 0.0
                 entities[:, index, CONCEALED_COLUMN] = 1.0
@@ -111,8 +95,7 @@ def _probe(
     for tier in range(TIER_COUNT):
         entities[:, tiers[0] + tier, KIND_COLUMNS["tier"]] = 1.0
         entities[:, tiers[0] + tier, TIER_COLUMN_BASE + tier] = 1.0
-    # The pool table: card rows of the unknown zone with noisy content, the tiers spread
-    # evenly; each decision's pool holds a random subset with one card of every tier.
+    # Noisy pool rows over every tier; each pool a random subset holding every tier.
     pool_card_tokens = (
         torch.randn((CARD_COUNT, ENTITY_WIDTH), generator=generator) * 0.1
     )
@@ -133,13 +116,12 @@ def _probe(
         -1,
         dtype=torch.int64,
     )
-    # Card targets, with a blind reservation's tier summary every sixth MAIN target.
+    # Every sixth MAIN target is blind.
     targets = [*range(*market), *range(*actor_reserve)]
     tier_targets = list(range(*tiers))
     nobles = list(range(*noble))
     action_masks = torch.zeros((batch_size, candidate_count), dtype=torch.bool)
-    # Even rows are MAIN decisions routing eligible-noble sets of every cardinality;
-    # odd rows are CLEANUP decisions naming their selected noble.
+    # Even rows MAIN (every noble-set size), odd rows CLEANUP.
     contexts = torch.zeros((batch_size, DECISION_CONTEXT_WIDTH), dtype=torch.float32)
     eligible = torch.zeros(
         (batch_size, candidate_count, VISIBLE_NOBLE_COUNT), dtype=torch.bool
@@ -218,7 +200,7 @@ def _metadata(source_checkpoint_sha256: str, config: dict[str, Any], row_layout:
 
 
 def _validate_graph(
-    path: Path, source_checkpoint_sha256: str, config: dict[str, Any], row_layout: str
+    graph: Any, source_checkpoint_sha256: str, config: dict[str, Any], row_layout: str
 ) -> None:
     try:
         import onnx
@@ -226,9 +208,8 @@ def _validate_graph(
         raise RuntimeError(
             "EAT ONNX export requires the project export extra"
         ) from error
-    graph = onnx.load(path, load_external_data=False)
     onnx.checker.check_model(graph)
-    # An Erf node means GELU stayed decomposed, which ONNX Runtime does not fuse.
+    # Erf: GELU stayed decomposed, unfused by ORT.
     if any(node.op_type == "Erf" for node in graph.graph.node):
         raise RuntimeError("EAT ONNX graph keeps GELU decomposed; export at opset >= 20")
     expected_inputs = eat_interface()["inputs"]
@@ -269,14 +250,13 @@ def _create_session(path, providers, *, pool=None):
             "EAT ONNX execution requires the onnxruntime extra"
         ) from error
     options = ort.SessionOptions()
-    # Qualification has one caller, like each native Run; avoid a competing pool.
+    # One caller, like native Run.
     options.intra_op_num_threads = 1
     requested = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
     source = str(path)
     names = list(_INPUT_NAMES)
     if pool is not None:
-        # Native binds this table before ORT graph optimization. In particular,
-        # constant-folding a projection is not the same as running it at lower precision.
+        # Native binds this table before ORT optimization.
         import onnx
 
         graph = onnx.load(path)
@@ -331,15 +311,15 @@ def _native_outputs(
 
     arrays = [
         np.ascontiguousarray(batch.entity_tokens.numpy()).reshape(-1),
-        np.ascontiguousarray(batch.entity_masks.numpy(), dtype=np.uint8).reshape(-1),
+        np.ascontiguousarray(batch.entity_masks.numpy()).view(np.uint8).reshape(-1),
         np.ascontiguousarray(batch.candidate_action_tokens.numpy()).reshape(-1),
         np.ascontiguousarray(
             batch.entity_reference_indices.numpy(), dtype=np.int64
         ).reshape(-1),
-        np.ascontiguousarray(batch.action_masks.numpy(), dtype=np.uint8).reshape(-1),
+        np.ascontiguousarray(batch.action_masks.numpy()).view(np.uint8).reshape(-1),
         np.ascontiguousarray(batch.decision_context.numpy(), dtype=np.float32).reshape(-1),
-        np.ascontiguousarray(batch.eligible_nobles.numpy(), dtype=np.uint8).reshape(-1),
-        np.ascontiguousarray(batch.unknown_cards.numpy(), dtype=np.uint8).reshape(-1),
+        np.ascontiguousarray(batch.eligible_nobles.numpy()).view(np.uint8).reshape(-1),
+        np.ascontiguousarray(batch.unknown_cards.numpy()).view(np.uint8).reshape(-1),
         np.ascontiguousarray(batch.pool_card_tokens.numpy(), dtype=np.float32).reshape(-1),
     ]
     policy, wdl, values = _evaluate_eat_onnx_flat(
@@ -355,8 +335,7 @@ def _native_outputs(
 def _check_mixed_outputs(expected, policy, value, mask) -> None:
     if not torch.equal(policy[~mask], expected[0][~mask]):
         raise ValueError('CUDA mixed-FP16 padded policy differs')
-    # Arithmetic deliberately differs from the strict graph. Compare the laws
-    # the tree consumes; matching the native path to its own graph stays strict.
+    # Deliberately inexact arithmetic: compare consumed laws.
     logp, logq = (x.double().masked_fill(~mask, -torch.inf).log_softmax(-1) for x in (expected[0], policy))
     kl = (logp.exp() * (logp-logq)).masked_fill(~mask, 0).sum(-1).mean()
     wdl = expected[1].double().softmax(-1)
@@ -366,7 +345,6 @@ def _check_mixed_outputs(expected, policy, value, mask) -> None:
 
 
 def _assert_inference_parity(expected, actual, mask) -> None:
-    """Validate consumed distributions and separately account for value conversion."""
     policy, wdl = actual[:2]
     if (
         policy.shape != expected[0].shape
@@ -377,11 +355,10 @@ def _assert_inference_parity(expected, actual, mask) -> None:
     ):
         raise AssertionError("inference shape, finiteness, or mask mismatch")
 
-    # Relative error around an arbitrary logit zero is not a probability contract.
     torch.testing.assert_close(policy[mask], expected[0][mask], rtol=0, atol=1e-4)
     reference_policy = expected[0].double().masked_fill(~mask, -torch.inf).softmax(-1)
     ideal_policy = policy.double().masked_fill(~mask, -torch.inf).softmax(-1)
-    # Native search subtracts the maximum in float32 before its double exp/sum.
+    # Matches native float32 max subtraction.
     shifted = policy.masked_fill(~mask, -torch.inf)
     deployed_policy = (
         (shifted - shifted.max(-1, keepdim=True).values).double().softmax(-1)
@@ -404,7 +381,7 @@ def _assert_inference_parity(expected, actual, mask) -> None:
     reference_value = reference_wdl[:, 2] - reference_wdl[:, 0]
     torch.testing.assert_close(own_value, reference_value, rtol=0, atol=2e-5)
     if len(actual) == 3:
-        # Conversion is checked against the exact heads the native evaluator saw.
+        # Against the heads native saw.
         torch.testing.assert_close(actual[2].double(), own_value, rtol=0, atol=1e-6)
         torch.testing.assert_close(
             actual[2].double(), reference_value, rtol=0, atol=2.1e-5
@@ -421,8 +398,7 @@ def _trace(model: torch.nn.Module, path: Path, *, optimize: bool) -> None:
         dynamic_shapes=_dynamic_shapes(),
         dynamo=True,
         external_data=False,
-        # Opset 20 emits exact-erf GELU as one Gelu node; ONNX Runtime does not fuse
-        # opset 18's Div/Erf/Add/Mul decomposition.
+        # Opset 20 emits one fusable Gelu node.
         opset_version=20,
         optimize=optimize,
     )
@@ -438,8 +414,7 @@ def _traced_graph(model: torch.nn.Module, optimize: bool):
 
 
 def _clear_node_metadata(graph) -> None:
-    """Drop the exporter's per-node debug metadata (stack traces carry absolute
-    checkout paths), so graph bytes depend only on configuration and weights."""
+    """Strip absolute-path debug metadata for reproducible bytes."""
     for node in graph.node:
         del node.metadata_props[:]
         for attribute in node.attribute:
@@ -449,12 +424,24 @@ def _clear_node_metadata(graph) -> None:
                 _clear_node_metadata(subgraph)
 
 
+def _mixed_graph(model, strict, row_layout):
+    import onnx
+    from splendor_ai.eat.dense_graph import CudaGraph
+
+    graph = _traced_graph(CudaGraph(model, packed=row_layout == "packed").eval(), True)
+    _clear_node_metadata(graph.graph)
+    graph.metadata_props.extend(strict.metadata_props)
+    graph.metadata_props.add(key="sml.cuda_precision", value="mixed-fp16")
+    onnx.checker.check_model(graph)
+    return graph
+
+
 def _export_eat_model(
     model: torch.nn.Module,
     source_digest: str,
     destination: Path,
     row_layout: str,
-) -> EatOnnxExport:
+) -> None:
     if any(parameter.dtype != torch.float32 for parameter in model.parameters()):
         raise ValueError("EAT ONNX export requires float32 checkpoint parameters")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -471,8 +458,6 @@ def _export_eat_model(
 
         from splendor_ai.eat import graph_reuse
 
-        # A repeated export of one configuration in this process rebinds the last
-        # export's graph (byte-identical to tracing again, which dominates export time).
         if row_layout == "dense":
             from splendor_ai.eat.dense_graph import DenseGraph
 
@@ -488,20 +473,21 @@ def _export_eat_model(
             graph_reuse.remember(traced, graph)
         _clear_node_metadata(graph.graph)
         onnx.helper.set_model_props(graph, _metadata(source_digest, model.config, row_layout))
+        _validate_graph(graph, source_digest, model.config, row_layout)
         onnx.save(graph, temporary)
-        _validate_graph(temporary, source_digest, model.config, row_layout)
-        max_policy = 0.0
-        max_wdl = 0.0
-        # Tier 1's unknown pool emptied: its summary row stays, with no card to pool.
+        # Tier 1's pool emptied.
         empty_tier = _probe(2, 4, (4, 2))
         empty_tier.unknown_cards[:, empty_tier.pool_card_tokens[:, TIER_COLUMN_BASE] > 0.5] = (
             False
         )
         empty_tier.entity_tokens[:, TIER_ROW_BASE, POOL_SIZE_COLUMN] = 0.0
         empty_tier.entity_tokens[:, TIER_ROW_BASE, DECK_COUNT_COLUMN] = 0.0
-        # Wide dynamic-shape stress probe at the proven MAIN choice bound (the 554 leaf
-        # bound plus three blind reservations), not a runtime candidate cap.
+        # Proven MAIN choice bound (554 + 3 blind reservations).
         wide = _probe(1, 557, (557,))
+        # Occupancy is not a prefix.
+        hole = RESERVE_ROW_BASE + RESERVE_SLOTS_PER_PLAYER
+        empty_tier.entity_masks[0, hole] = False
+        empty_tier.entity_tokens[0, hole] = 0
         probes = (
             trace_batch,
             _probe(1, 1, (1,)),
@@ -513,16 +499,14 @@ def _export_eat_model(
 
         runtime_path = runtime_library()
         execution = execution_info()
-        # Reuse only within this export: later exports may overwrite the graph path.
+        # Later exports may overwrite the graph path.
         cpu_session = _create_session(temporary, ["CPUExecutionProvider"])
-        # Matched heads isolate native I/O from provider arithmetic. TensorRT has no
-        # Python counterpart session; its native heads are gated against PyTorch only.
         cuda = execution['resolved_provider'] == 'CUDAExecutionProvider'
         mixed = 'cuda.precision=mixed-fp16' in execution['configuration'].split(';')
 
         public_cuda = _create_session(temporary, execution['provider_chain']) if cuda else None
 
-        def matched_cuda(probe):
+        def matched_native(probe):
             session = _create_session(temporary, execution['provider_chain'], pool=probe.pool_card_tokens)
             return _run_session(session, probe)
 
@@ -542,48 +526,33 @@ def _export_eat_model(
                     probe.action_masks,
                 )
                 if execution['provider_chain']:
-                    matched = matched_cuda(probe) if cuda else actual
+                    matched = matched_native(probe)
                     torch.testing.assert_close(
                         native_policy, matched[0], rtol=1e-5, atol=1e-5
                     )
                     torch.testing.assert_close(
                         native_wdl, matched[1], rtol=1e-5, atol=1e-5
                     )
-                max_policy = max(
-                    max_policy, float((actual[0] - expected[0]).abs().max())
-                )
-                max_wdl = max(max_wdl, float((actual[1] - expected[1]).abs().max()))
             if mixed:
-                from splendor_ai.eat.cuda_fp16 import lower
-
-                # Reload from disk; the strict export template is reusable and must
-                # never acquire precision casts from one publication.
-                half = onnx.load(temporary)
-                lower(half, model.config)
+                half = _mixed_graph(model, graph, row_layout)
                 onnx.save(half, temporary)
                 for probe in probes:
                     expected = model(*probe.model_args())
-                    matched = matched_cuda(probe)
+                    matched = matched_native(probe)
                     policy, wdl, value = _native_outputs(temporary, runtime_path, probe)
                     _assert_inference_parity(matched, (policy, wdl, value), probe.action_masks)
                     torch.testing.assert_close(policy, matched[0], rtol=1e-5, atol=1e-5)
                     torch.testing.assert_close(wdl, matched[1], rtol=1e-5, atol=1e-5)
                     _check_mixed_outputs(expected, policy, value, probe.action_masks)
-                    max_policy = max(max_policy, float((policy-expected[0]).abs().max()))
-                    max_wdl = max(max_wdl, float((wdl-expected[1]).abs().max()))
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
-    return EatOnnxExport(
-        destination, sha256_file(destination), source_digest, max_policy, max_wdl
-    )
 
 
 def publish_onnx_actor(
     model: torch.nn.Module, source: dict[str, str], destination: str | Path, *, row_layout: str = "packed"
 ) -> OnnxModelArtifact:
-    """Publish `model`, the weights of the checkpoint `source` references, as a verified
-    `sml-eat-onnx-v5` actor at `destination`."""
+    """Publish `model` as a verified `sml-eat-onnx-v5` actor."""
     target = Path(destination).absolute()
     with atomic_output(target, "ONNX") as temporary:
         graph_path = temporary / "model.onnx"
@@ -594,14 +563,13 @@ def publish_onnx_actor(
             "feature_contract": EAT_INPUT_CONTRACT,
             "model_contract": config["contract"],
             "model_config": config,
-            "model_config_sha256": sha256_bytes(canonical_json_bytes(config)),
+            "model_config_sha256": canonical_json_sha256(config),
             "interface": eat_interface(),
             "source_checkpoint": dict(source),
             "graph": payload_descriptor(temporary, "model.onnx"),
         }
-        manifest["payload_sha256"] = manifest_payload_sha256(manifest)
-        (temporary / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+        (temporary / "manifest.json").write_bytes(seal_manifest(manifest))
     return OnnxModelArtifact(target, manifest)
 
 
-__all__ = ["EatOnnxExport", "publish_onnx_actor"]
+__all__ = ["publish_onnx_actor"]

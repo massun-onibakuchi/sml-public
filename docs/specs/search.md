@@ -27,7 +27,8 @@ configuration. [search.py](../../splendor_ai/policies/search.py) owns its fields
 budget overflow ([ownership split](experiment-system.md#architecture)). Gumbel fixes `c_visit=50`;
 positive `improvement_scale` applies to halving, non-root selection and target improvement.
 
-The batched evaluator receives each decision as its actor's view (`observe_actor`) and
+The batched evaluator receives each decision as its actor's view (`observe_actor`; a
+[world-valued leaf](#world-valued-leaves) excepted) and
 returns one finite logit per supplied choice, in supplied choice order (alignment is
 positional; it echoes no keys), and a seat-indexed [utility](#utilities) vector. The
 logits are the model's scores under its [policy law](model-training.md#policy-law), so
@@ -110,19 +111,22 @@ concealed reserve, evolved with the simulation (a private reveal adds the drawn 
 purchase makes its card public). Let `τ*` be the root seat's own concealed identities.
 
 - A **root simulation** holds `τ*` and draws every other concealed card from the root
-  seat's belief: jointly without replacement, uniform over the tier's unknown cards the
-  root seat cannot place, in seat then slot order, each card with the simulation's next
-  `belief` draw.
+  seat's belief: jointly without replacement, from the tier's unknown cards the root seat
+  cannot place, in seat then slot order, each card with the simulation's next `belief`
+  draw. A reserve the worker's [belief](#belief-tracking) weighs draws in proportion to
+  its weights over those cards (the inverse CDF of the weights in ascending card order);
+  any other reserve, or one whose weights on those cards are all zero, draws uniformly.
 - A **model simulation** draws every concealed card, the root seat's included, from the
   public belief: the root seat's joint identity is the one at quantile
   `frac(o + m·0.6180339887498949)` of its uniform enumeration (the mixed-radix index whose
   `j`-th digit picks the `j`-th concealed reserve's card among its tier's public unknown
   cards the earlier digits left), `o` derived once per invocation (`stratum-offset`) and
   `m` the model simulation's ordinal; every other card is drawn as a root simulation draws
-  it, with the simulation's next `public-belief` draws.
+  it (weighted where the belief weighs it), with the simulation's next `public-belief` draws.
 
-Both beliefs are exact conservation priors (uniform over each tier's unknown cards, joint
-without replacement), not posteriors over any seat's play.
+Both beliefs conserve cards (each tier's unknown cards, joint without replacement). Without
+a belief they are uniform priors; with one, the other seats' reserves follow a public
+posterior over their play, never the root seat's own identities.
 
 ### Information safety
 
@@ -154,7 +158,98 @@ actual concealed identities. Other seats' in-tree policies and inherited statist
 must satisfy [noninterference](../../extern/splendor-game/docs/specs/observations.md#noninterference).
 
 This is not an imperfect-information equilibrium guarantee: a leaf utility vector
-conditions on the leaf actor's view, including its components for other seats.
+conditions on the leaf actor's view, including its components for other seats, unless the
+leaf is [world-valued](#world-valued-leaves).
+
+### Belief tracking
+
+A worker's belief is a list of finite nonnegative weights `w(seat, slot, card)` over
+concealed reserves of seats other than the root seat, ranging over each reserve's tier's
+public unknown cards (the root seat's own concealed cards included: only a root
+simulation's draw excludes them). It is public, so either simulation population may read
+it without breaking [information safety](#information-safety). A search player computes it
+with a `BeliefTracker`:
+
+- **Self-model likelihood.** At every exposed decision, in play order, whose actor conceals
+  between `1` and `max_concealed` reserves (default `1`, up to `3`), the tracker builds
+  actor-view hypotheses from the decision's public projection:
+  - With one concealed reserve: one view per candidate `c` (the tier's public unknown cards not
+    yet ruled out); the chosen move adds `temperature · log π(a | view(c))` to `log w(c)`
+    (ruling `c` out if illegal). Buying the sole concealed reserve ends its posterior.
+  - With `2..max_concealed` concealed reserves: buying one concealed reserve publicly reveals
+    `selected.target_card_id()`, fixes that bought card in the public projection, and updates the
+    remaining `1..2` concealed slot(s). When multiple concealed slots remain, each slot's
+    candidate `c` is evaluated against up to `R = 2` deterministic posterior-weighted,
+    bonus-color-diverse partner representatives for the other concealed slot(s), aggregated via
+    log-sum-exp `log Σ_r w̃(r) π(a | c, r)` and tempered by `temperature / remaining_slots` (ruling
+    `c` out only if illegal under every partner representative).
+  Choices while the actor conceals more than `max_concealed` reserves leave weights unchanged.
+  A zero temperature only rules identities out.
+- **Lifetime.** A reserve's weights start uniform when it becomes concealed (or changes
+  tier) and end when it stops being concealed; a new game resets every reserve.
+- **Posterior.** For the root seat's search, each tracked reserve of another seat gets
+  `(1 − floor)·softmax(log w) + floor/U` over its `U` public candidates (`floor` in
+  `[0, 1]`); the draw restricts it to the cards the root seat cannot place.
+- **Accounting.** Tracker evaluations are separate from search work: arena players count
+  them as `belief_updates`, `belief_evaluations` and `belief_calls`. A search waits for the
+  tracker to fold every exposed choice before its root decision; on a clock that wait is
+  the decision's time.
+- **Self-play.** A self-play run with a `belief` gives every episode its own tracker under
+  the generator's policy. It reuses exact likelihood rows in that episode's evaluator memo;
+  misses share the scheduler's evaluator batches. Each seat's searches read its posterior.
+- **Practical play.** An agent seat's [driver](versus.md#agent-search) folds the other seats'
+  choices of the game's public history (every exposed decision with each concealed identity
+  hidden, from the episode's record) before each search, yielding missing likelihood rows as
+  pending rows ahead of its leaves and reusing exact rows in its memo. A history that does not
+  extend the folded one (a reviewed position) starts the posterior again.
+
+The tracker reads no concealed identity, so its posterior is a function of public history,
+the self-model and its evaluations. Fixed-state comparisons accept per-root weights in the
+same form.
+
+### World-valued leaves
+
+PUCT's `world_leaves` (absent by default) lets a root simulation value a leaf from its own
+world instead of the leaf actor's view alone:
+
+- `own`: when a root simulation first expands a [hidden-sensitive](#information-safety)
+  entry, the evaluator values the actor's view with `τ*`'s still-concealed cards identified
+  (the [privileged view](features.md#privileged-view) of the simulation's world: concealment
+  flags kept, the cards out of the unknown pool), and the simulation backs that utility up.
+  The entry's view, legal choices, resolution and prior stay the actor's: the evaluation's
+  logits are discarded. A joint evaluator can score the actor's view in the same batch
+  for its prior; its first use still respects the [deferred-prior ordering](#leaf-batches).
+  A state-only value evaluator can defer scoring the prior until selection.
+- `own_known`: the same leaves and card identification as `own`, except revealed reserves of
+  non-acting seats clear their `concealed` flag (`concealed = false`, keeping the acting seat's
+  own blind reserves concealed). This places revealed opponent cards in-distribution for
+  actor-trained networks without requiring `world` auxiliary training; `world_leaf_calibration`
+  still counts concealed reserves on the entry's actor view.
+- `all`: also values the root seat's own leaves under the cards its world drew for the
+  other seats.
+
+With `world_leaves`, optional `world_leaf_calibration: {"scale": a, "bias": b[, "two_plus_bias": c,
+"progress_bias": d]}` transforms only the backed-up world leaf actor's utility `u` to
+`2 sigmoid(a logit(s) + b + c·1[concealed_others >= 2] + d·progress) − 1`, where
+`s = clamp((1 + u)/2, 1e-6, 1 − 1e-6)`; absent or identity calibration leaves `u` unchanged,
+including at ±1. A network's calibration is fitted by
+[`window/calibration.py`](../../splendor_ai/training/window/calibration.py)
+(`sml calibrate-world-leaves`, with `--known-world` for `own_known`) on hold-out decisions it
+never fitted in which another seat conceals a reserve: the outcome log loss of its world view.
+
+A memo entry is keyed by the view it scored, so world values and actor-view evaluations
+never share one. Another seat's sampled choice still depends only on its own view and the
+model layer; what changes is the utility the root seat's edges receive, which no longer
+forgets what the root seat knows. With several other seats only `τ*` is identified under
+`own` and `own_known`: no card the root seat does not hold enters the view. Under `own` and
+`all`, the evaluator either trains a `world`/`world_td` head ([window fit](eat-generations.md#window-fit))
+or relies on `world_leaf_calibration`; `own_known` with 4-parameter calibration avoids the
+untrained concealed-flag shift directly.
+
+A [reused](#seeds-and-reuse) subtree keeps the statistics its simulations gathered under the
+belief of the earlier invocation. They were the simulations whose opponent made the observed
+choice in its drawn world, so their worlds already follow the earlier belief times the
+in-tree likelihood of that choice; new simulations draw from the updated belief.
 
 ## Shared simulation
 
@@ -448,19 +543,20 @@ its [rounds](#gumbel-alphazero) already batch distinct root edges.
 
 ### Selected-action invocations
 
-Only consumers discarding target, statistics, value, and retained tree may request
-selection-only results (arena, not self-play/fixed-state comparison). Early stop is
-valid only for PUCT with no root noise, effective temperature zero, no reuse, no
-CLEANUP allocation and no endgame proofs, whose verification may exclude the leader.
-After simulation `n>=1`, remaining `R=B-n`, leader `L` is
-unchangeable exactly when every other choice satisfies:
+Selection-only consumers (arenas, not self-play/fixed-state comparison) may stop
+without a retained tree. The visit lock applies to PUCT with no root noise, zero
+effective move temperature, no reuse or CLEANUP allocation, and no entry proofs.
+A resolved root needs no visits. Otherwise, after `n` completed simulations,
+with `R=B-n`, leader `L` is unchangeable when every other choice satisfies:
 
 ```text
 N[a] + R + [a < L] <= N[L]
 ```
 
-The canonical tie term preserves full-budget selection. Other configurations spend
-the full budget. A [leaf batch](#leaf-batches) checks between rounds. Changed
+The canonical tie term preserves full-budget selection. With root proofs, verify the
+locked leader with the usual loss query. If it loses, finish allocating **without**
+changing the search mask, then reselect and verify using the remaining proof allowance.
+Other configurations spend the full budget. A [leaf batch](#leaf-batches) checks between rounds. Changed
 subsequent evaluator batching remains subject to [parallel-root](#parallel-roots) float
 qualifications.
 

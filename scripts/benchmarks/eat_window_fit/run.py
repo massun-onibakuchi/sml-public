@@ -1,9 +1,6 @@
-"""One bounded Colab unit. Run after the GPU-scale study's store stage.
-
-The experiment-only patch is the packed-varlen candidate from 516c8e1730. Apply it to
-an isolated Python package copy, never to the study checkout. All three arms use the
-same locally built native extension; only the Python fitting code differs.
-"""
+"""Benchmark after the GPU-scale study's store stage. Apply the varlen patch from 516c8e1730 only
+to an isolated package copy; all arms share the local native extension and differ only in
+Python fitting code."""
 from __future__ import annotations
 
 import argparse
@@ -46,8 +43,8 @@ def run_cell(tree, scratch, stores, out, width, arm, timeout):
         try:
             code = child.wait(timeout=timeout)
         finally:
-            # Includes Inductor's compile workers and the utilization sampler, even on timeout
-            # or unit.py's SIGTERM. Do not leave a CUDA context active in the study's allocation.
+            # Kill compile workers and sampler even on timeout or SIGTERM to release the study's
+            # CUDA context.
             try:
                 os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -59,7 +56,7 @@ def run_cell(tree, scratch, stores, out, width, arm, timeout):
 
 
 def main() -> None:
-    deadline = time.monotonic() + 39 * 60  # leave margin for cleanup and reporting
+    deadline = time.monotonic() + 39 * 60
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--stores', type=Path, default=Path('/content/stores-gpu'))
@@ -70,7 +67,6 @@ def main() -> None:
         raise FileNotFoundError(f'run the study store stage first: missing {missing} under {stores}')
     out = args.work.resolve() / 'eat-fit-perf'
     out.mkdir(parents=True, exist_ok=True)
-    # Isolate retries from older cell outputs, including interrupted attempts.
     run = out / str(time.time_ns())
     run.mkdir()
     results, failures = {}, {}
@@ -80,8 +76,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix='eat-fit-perf-') as tmp:
         scratch = Path(tmp)
         alt = candidate(scratch)
-        # Eager writes paired gradient references. Give the two compilations equal
-        # opportunities with the time remaining after the four eager/varlen runs.
+        # Eager supplies paired gradient references. Split remaining time equally between
+        # compilations after eager/varlen runs.
         for arm in ('eager', 'varlen', 'compile'):
             for width in (256, 384):
                 name = f'{width}x6-{arm}'

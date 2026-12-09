@@ -35,8 +35,8 @@ for (const clock of clocks) {
     await by("btn-start").click();
     await expect(by("status")).toHaveText("Running");
 
-    // Only the board's ordinary versioned polling runs: a full /api/state request or
-    // another match command would itself expire the clock and mask this regression.
+    // Only versioned polling runs: a full state request or command would itself expire the
+    // clock.
     if (clock.ends) {
       await expect(by("status")).toHaveText("Finished", { timeout: 15_000 });
       await expect(by("result")).toBeVisible();
@@ -71,7 +71,7 @@ for (const clock of clocks) {
 }
 
 test("replacement preserves pending tournament time without a state poll", async ({ page }, testInfo) => {
-  // Use the real transport/worker without app.js and its polling loop.
+  // The real transport and worker, without app.js polling.
   await page.goto("/setup.json");
   await page.addScriptTag({ url: "/transport.js" });
   const games = await page.evaluate(async () => {
@@ -106,4 +106,33 @@ test("replacement preserves pending tournament time without a state poll", async
     });
     writeFileSync(testInfo.outputPath(`pending-${seconds}.json`), JSON.stringify(log));
   }
+});
+
+test("resuming an exhausted AI turn cannot log a late evaluation as its choice", async ({ page }) => {
+  const by = (id: string) => page.getByTestId(id);
+  await page.goto("/#/play");
+  await by("set-seat-0").selectOption("agent:Lapis");
+  await by("set-seat-1").selectOption("human");
+  await by("set-agent-seconds").fill("1");
+  await by("set-analysis").check();
+  await by("set-create").click();
+  await expect(by("settings")).toBeHidden();
+  // The whole per-turn allowance is already spent, so no timing threshold decides the outcome.
+  const log = await page.evaluate(async () => {
+    const { exportLog } = window as unknown as {
+      exportLog(format: string, seat: number): Promise<{ text: string }>;
+    };
+    return JSON.parse((await exportLog("json", 0)).text);
+  });
+  log.pending_elapsed_ms = 1000;
+  await by("btn-settings").click();
+  await by("restore-advanced").click();
+  await by("restore-file").setInputFiles({
+    name: "exhausted.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(log)),
+  });
+  await by("restore-upload").click();
+  await expect(by("btn-pause")).toHaveText("Resume");
+  await by("btn-pause").click();
+  await expect(by("btn-confirm")).toBeVisible();
+  await expect(by("log-1")).toContainText("no search report");
 });

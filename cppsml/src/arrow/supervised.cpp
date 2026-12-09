@@ -9,14 +9,14 @@
 #include "splendor/action_tree.hpp"
 #include "cppsml/episode/fixed_state.hpp"
 #include "cppsml/episode/self_play.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/actor/actor.hpp"
-#include "cppsml/policy/action_law.hpp"
 #include "cppsml/common/game.hpp"
 #include "nanoarrow/nanoarrow.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -74,7 +74,7 @@ void append_string_list(
     check(ArrowArrayFinishElement(array), "finish string list");
 }
 
-// The episode columns supervised and self-play sources share, in schema order.
+// Shared by supervised and self-play sources, schema order.
 template <typename Episode>
 void append_episode_columns(ArrowArray* array, const Episode& episode) {
     check(ArrowArrayAppendUInt(array->children[0], episode.group_id), "append group id");
@@ -117,11 +117,7 @@ void append_decision_prefix(ArrowArray* array, const PolicyDecisionRecord<Probab
     check(ArrowArrayAppendUInt(array->children[0], decision.group_id), "append group id");
     check(ArrowArrayAppendUInt(array->children[1], decision.orientation), "append orientation");
     check(ArrowArrayAppendUInt(array->children[2], decision.decision_ordinal), "append ordinal");
-    const State& observation = decision.observation;
-    if (!observed_by(observation, observation.current_player)) {
-        throw std::logic_error("a decision record carries knowledge its actor lacked");
-    }
-    arrow_internal::append_state(array->children[3], observation);
+    arrow_internal::append_state(array->children[3], decision.observation);
     check(ArrowArrayAppendUInt(array->children[4], decision.candidate_count),
           "append candidate count");
     const ArrowStringView action_key{
@@ -143,7 +139,6 @@ void append_decision(ArrowArray* array, const DecisionRecord& decision) {
     check(ArrowArrayFinishElement(array), "finish decision");
 }
 
-// A choice-aligned list of nullable mean action values (null: an unvisited choice).
 void append_mean_action_values(
     ArrowArray* list, const std::vector<std::optional<double>>& values) {
     for (const auto& value : values) {
@@ -219,7 +214,7 @@ void append_fixed_state_search(
     check(ArrowArrayFinishElement(array), "finish fixed-state search row");
 }
 
-// Drops builder growth slack so a retained array holds only its contents.
+// Drop growth slack in retained arrays.
 void shrink_buffers(ArrowArray* array) {
     for (std::int64_t i = 0; i < array->n_buffers; ++i) {
         ArrowBuffer* buffer = ArrowArrayBuffer(array, i);
@@ -245,8 +240,7 @@ void build_array(
           "ArrowArrayReserve");
     for (const Record& record : records) append(&array.value, record);
     if (shrink) shrink_buffers(&array.value);
-    check(ArrowArrayFinishBuilding(
-              &array.value, NANOARROW_VALIDATION_LEVEL_FULL, &error),
+    check(ArrowArrayFinishBuildingDefault(&array.value, &error),
           "ArrowArrayFinishBuilding");
 }
 
@@ -316,19 +310,45 @@ void* search_states_arrow(
     const std::string& runtime_library_path,
     const SearchConfig& search_config,
     const std::uint64_t execution_root,
-    const std::uint16_t concurrent_roots) {
+    const std::uint16_t concurrent_roots,
+    const float* const belief_weights) {
     require_fixed_state_search(search_config, concurrent_roots);
     const Catalog catalog = Catalog::load(catalog_path);
     const auto starts = decode_selected_start_states(
         state_stream, std::span<const std::uint64_t>(coordinates, coordinate_count));
-    // Fixed-state targets label the supervised fit, which trains the leaf law.
+    // Fixed-state targets train the leaf law.
     if (actor_policy_law(actor) != PolicyLaw::Leaf) {
         throw std::invalid_argument("fixed-state targets search with leaf-law actors only");
+    }
+    std::vector<std::vector<ConcealedBelief>> beliefs;
+    if (belief_weights) {
+        constexpr std::size_t kRoot = (kPlayerCount - 1) * kReserveSlotsPerPlayer * kCardCount;
+        beliefs.resize(starts.size());
+        for (std::size_t row = 0; row < starts.size(); ++row) {
+            const std::uint8_t actor_seat = starts[row].state.current_player;
+            for (std::size_t k = 0; k + 1 < kPlayerCount; ++k) {
+                const auto seat = static_cast<std::uint8_t>((actor_seat + 1 + k) % kPlayerCount);
+                for (std::uint8_t slot = 0; slot < kReserveSlotsPerPlayer; ++slot) {
+                    const float* weights =
+                        belief_weights + row * kRoot + (k * kReserveSlotsPerPlayer + slot) * kCardCount;
+                    ConcealedBelief entry{seat, slot, {}};
+                    bool any = false;
+                    for (std::size_t card = 0; card < kCardCount; ++card) {
+                        if (!(weights[card] >= 0.0F) || !std::isfinite(weights[card])) {
+                            throw std::invalid_argument("belief weights must be finite and nonnegative");
+                        }
+                        entry.weight[card] = weights[card];
+                        any = any || weights[card] > 0.0F;
+                    }
+                    if (any) beliefs[row].push_back(entry);
+                }
+            }
+        }
     }
     const OpenedActor opened = open_actor(actor, catalog, ActorRuntime{runtime_library_path});
     const std::vector<FixedStateSearchRecord> records = search_fixed_states(
         starts, catalog, max_game_plies, search_config, *opened.evaluator, execution_root,
-        concurrent_roots);
+        concurrent_roots, beliefs);
     return record_stream(fixed_state_search_schema(), records, append_fixed_state_search);
 }
 

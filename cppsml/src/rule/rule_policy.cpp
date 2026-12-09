@@ -68,7 +68,6 @@ ValidationResult validate(const OpponentDenialConfig& config) {
     return validate_temperature(config.output_temperature);
 }
 
-// Each policy's name, which prefixes its validation messages.
 const char* subject(const RulePolicy& policy) noexcept {
     return std::visit(
         [](const auto& config) -> const char* {
@@ -82,8 +81,7 @@ const char* subject(const RulePolicy& policy) noexcept {
         policy);
 }
 
-// The acting seat's own view of a valid MAIN or CLEANUP decision with its legal choices:
-// a rule policy knows only what its seat knows.
+// A rule policy knows only what its seat knows.
 const Decision& acting_decision(
     const RulePolicy& policy,
     const PlayerView& view,
@@ -110,6 +108,8 @@ void require_valid(const RulePolicy& policy) {
 
 }  // namespace
 
+namespace internal {
+
 std::string_view rule_policy_contract(const RulePolicy& policy) noexcept {
     return std::visit(
         [](const auto& config) -> std::string_view {
@@ -126,20 +126,21 @@ std::string_view rule_policy_contract(const RulePolicy& policy) noexcept {
         policy);
 }
 
+}  // namespace internal
+
 ValidationResult validate_rule_policy(const RulePolicy& policy) {
     ValidationResult result = std::visit([](const auto& config) { return validate(config); }, policy);
     if (!result) result.message = std::string(subject(policy)) + " " + result.message;
     return result;
 }
 
-std::vector<float> rule_policy_law(
+std::vector<float> produced_rule_policy_law(
     const RulePolicy& policy,
     const PlayerView& view,
     const std::uint32_t max_game_plies,
     const Catalog& catalog,
     const std::span<const TurnChoice> choices) {
-    require_valid(policy);
-    const Decision& decision = acting_decision(policy, view, max_game_plies, catalog, choices);
+    const Decision& decision = view.decision();
     std::vector<float> law = std::visit(
         [&](const auto& config) -> std::vector<float> {
             using Config = std::decay_t<decltype(config)>;
@@ -160,6 +161,17 @@ std::vector<float> rule_policy_law(
         policy);
     if (law.size() != choices.size()) throw std::logic_error("rule policy is not aligned to choices");
     return law;
+}
+
+std::vector<float> rule_policy_law(
+    const RulePolicy& policy,
+    const PlayerView& view,
+    const std::uint32_t max_game_plies,
+    const Catalog& catalog,
+    const std::span<const TurnChoice> choices) {
+    require_valid(policy);
+    static_cast<void>(acting_decision(policy, view, max_game_plies, catalog, choices));
+    return produced_rule_policy_law(policy, view, max_game_plies, catalog, choices);
 }
 
 std::size_t sample_rule_choice(const std::span<const float> law, const std::uint64_t decision_seed) {
@@ -183,7 +195,7 @@ std::size_t select_rule_choice(
         return sample_uniform_choice(choices.size(), decision_seed);
     }
     return sample_rule_choice(
-        rule_policy_law(policy, view, max_game_plies, catalog, choices), decision_seed);
+        produced_rule_policy_law(policy, view, max_game_plies, catalog, choices), decision_seed);
 }
 
 }  // namespace cppsml

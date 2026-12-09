@@ -1,4 +1,4 @@
-"""Private subprocesses of unit.py. Provider and TF32 selection precede library loading."""
+"""unit.py workers select provider and TF32 before loading libraries."""
 
 from __future__ import annotations
 
@@ -14,11 +14,8 @@ SIZES = ("RX", "SW", "XL")
 
 
 def sample_panel(work, dest):
-    """One uniformly drawn unresolved MAIN decision per setup group, not per ply.
-
-    Feature stores cannot reconstruct a search position. Project the original actor
-    observations from the listed generation-4 chunks; don't rebuild a feature store.
-    """
+    """Sample one unresolved MAIN decision uniformly per setup group, not per ply. Use original
+    generation-4 observations: feature stores cannot reconstruct search positions."""
     import numpy as np
     import pyarrow as pa
     import pyarrow.parquet as pq

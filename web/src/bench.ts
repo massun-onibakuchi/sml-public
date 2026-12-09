@@ -1,16 +1,14 @@
-// Browser feasibility benchmark (`bench.html`): per-backend single-leaf inference latency
-// and agreement, then open-ended search throughput, evaluator calls and engine heap growth
-// with retained root visits at each leaf batch, through the same runtimes the board uses.
-// Results land in `globalThis.benchResult` for scripts/bench-browser.mjs.
-//   ?evaluations=200&visits=2000,20000&leaf_batches=1,8,16&backends=wasm,webgpu
+// Browser feasibility benchmark (`bench.html`): inference latency and agreement per backend,
+// then search throughput and heap growth per leaf batch. Results land in
+// `globalThis.benchResult`.
+// ?evaluations=200&visits=2000,20000&leaf_batches=1,8,16&backends=wasm,webgpu
 
 import { env as ortEnv } from "onnxruntime-web/wasm";
-import createEngine from "sml-engine";
-import type { Engine, EatSearchDriver } from "./worker/engine.js";
+import { loadEngine, type EatSearchDriver } from "./worker/engine.js";
 import { verifiedFile } from "./worker/actors.js";
 import { configureRuntime, createModel, LEAF_BATCH, webGpuAvailable, type Backend, type Model } from "./worker/inference.js";
 import { LOG_CONTRACT } from "./worker/match.js";
-import type { Setup } from "./worker/types.js";
+import { loadSetup } from "./worker/types.js";
 
 const base = document.baseURI;
 const params = new URL(location.href).searchParams;
@@ -19,8 +17,6 @@ const visits = (params.get("visits") ?? "2000,20000").split(",").map(Number);
 const leafBatches = params.get("leaf_batches")?.split(",").map(Number) ?? null;
 const requested = (params.get("backends") ?? "wasm,webgpu").split(",") as Backend[];
 
-// Drives the running search to completion; returns its evaluator calls, leaves, the
-// seconds spent awaiting inference and the longest call in milliseconds.
 async function drive(driver: EatSearchDriver, model: Model): Promise<{ calls: number; leaves: number; inference: number; longest: number }> {
   let calls = 0;
   let leaves = 0;
@@ -41,31 +37,30 @@ async function drive(driver: EatSearchDriver, model: Model): Promise<{ calls: nu
 }
 
 async function main(): Promise<object> {
-  const engine = await createEngine({ locateFile: (file: string) => new URL(`engine/${file}`, base).href }) as Engine;
-  const setup = await (await fetch(new URL("setup.json", base))).json() as Setup;
+  const [engine, setup] = await Promise.all([loadEngine(new URL("engine/", base).href), loadSetup(base)]);
   configureRuntime(base);
   const staged = setup.models.findLast((actor) => "graph" in actor);
   if (!staged) throw new Error("The ONNX backend benchmark needs a staged EAT actor");
   const bytes = await verifiedFile(staged.graph, base);
-  // The setup position of a two-human match: no agent schedule runs, the root is the
-  // benchmark's own.
+  // A two-human match: no agent schedule runs.
   const match = engine.HostMatch.create(JSON.stringify({
     log_contract: LOG_CONTRACT, max_game_plies: setup.max_game_plies, conditions: {}, actors: [],
   }), JSON.stringify({
     seats: [{ kind: "human" }, { kind: "human" }],
     time_control: { kind: "bank", seconds: 3600 }, show_analysis: false, seed: "42",
   }), Date.now());
-  const gpu = (navigator as Navigator & { gpu?: { requestAdapter(): Promise<unknown> } }).gpu;
   const backends: Backend[] = [];
   for (const backend of requested) {
-    if (backend === "wasm" || (webGpuAvailable() && gpu && await gpu.requestAdapter())) backends.push(backend);
+    if (backend === "wasm" || await webGpuAvailable()) backends.push(backend);
   }
   const results: Record<string, object> = {};
+  const search = JSON.stringify(setup.operators.eat.search);
+  const belief = JSON.stringify(setup.operators.eat.belief);
   const opening = new Map<Backend, Awaited<ReturnType<Model["run"]>>>();
   for (const backend of backends) {
     const model = await createModel(engine, bytes, backend);
-    const root = match.root();
-    const probe = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, JSON.stringify(setup.search), 1);
+    const root = match.root()!;
+    const probe = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, search, belief, 0, 1);
     probe.begin(root, 1);
     const feeds = probe.inputs();
     opening.set(backend, await model.run(feeds));
@@ -79,8 +74,8 @@ async function main(): Promise<object> {
     probe.delete();
     const searches = [];
     for (const leafBatch of leafBatches ?? [LEAF_BATCH[backend]]) {
-      // A fresh tree per leaf batch; its root evaluation stays outside the timings.
-      const driver = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, JSON.stringify(setup.search), leafBatch);
+      // The root evaluation stays outside the timings.
+      const driver = new engine.EatSearchDriver(setup.max_game_plies, staged.policy_law, search, belief, 0, leafBatch);
       driver.begin(root, 1);
       await drive(driver, model);
       for (const limit of visits) {
@@ -114,7 +109,7 @@ async function main(): Promise<object> {
     };
   }
   match.delete();
-  // Compare both network heads, regardless of execution order. A GPU-only run has no WASM reference.
+  // A GPU-only run has no WASM reference.
   const wasm = opening.get("wasm");
   for (const [backend, outputs] of opening) {
     const deviation = (head: keyof typeof outputs) => wasm

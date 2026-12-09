@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Mirror Kaggle competition write-ups (text, images, attachments) to a local tree.
-
-The write-up page is a JavaScript shell, so HTML scraping would need a browser and
-yield rendered markup. `discussions.WriteUpsService/GetWriteUpBySlug` is public — no
-cookie, no API token — and returns the authored Markdown.
-"""
+"""Mirror Kaggle write-ups and assets locally. The public
+discussions.WriteUpsService/GetWriteUpBySlug returns authored Markdown without credentials; the
+HTML page is a JavaScript shell."""
 
 from __future__ import annotations
 
@@ -28,8 +25,7 @@ USER_AGENT = "Mozilla/5.0 (compatible; kaggle-writeup-mirror/1.0)"
 WRITEUP_URL_RE = re.compile(
     r"/competitions/(?P<competition>[^/?#]+)/writeups/(?P<slug>[^/?#]+)",
 )
-# Kaggle stores unescaped destinations such as `.../arch_diagram%20(2).png?...`, so
-# parentheses are balanced by hand instead of matched by regex.
+# Kaggle leaves parentheses unescaped in image URLs; balance them when parsing destinations.
 MARKDOWN_IMAGE_OPEN_RE = re.compile(r"!\[[^\]]*\]\(")
 HTML_IMAGE_RE = re.compile(
     r"<img\b[^>]*?\bsrc\s*=\s*[\"'](?P<url>[^\"']+)[\"']", re.IGNORECASE
@@ -148,7 +144,6 @@ def markdown_of(document: Mapping[str, Any]) -> str:
 
 
 def _markdown_destination(markdown: str, open_end: int) -> tuple[int, int] | None:
-    """Destination span of the `![alt](…)` whose `(` ends at `open_end`."""
     depth = 1
     index = open_end
     while index < len(markdown):
@@ -160,7 +155,7 @@ def _markdown_destination(markdown: str, open_end: int) -> tuple[int, int] | Non
             if depth == 0:
                 break
         elif char == "\n":
-            return None  # Destinations never span lines.
+            return None
         index += 1
     else:
         return None
@@ -210,7 +205,7 @@ def absolute_url(url: str) -> str | None:
     scheme = urllib.parse.urlsplit(url).scheme
     if scheme in ("http", "https"):
         return url
-    return None  # `data:` and other inline payloads have nothing to download.
+    return None
 
 
 def asset_filename(

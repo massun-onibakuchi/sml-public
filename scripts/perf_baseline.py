@@ -1,19 +1,6 @@
-"""Interleaved performance A/B between a built baseline of `splendor_ai` and the working tree.
-
-The extension builds in place, so a baseline is a copy of the built package taken before
-editing. Every arm runs with `PYTHONSAFEPATH`, so neither the script's directory nor the
-working directory shadows the arm's package, and a probe proves which package the arm
-imports before its command runs.
-
-    uv run --no-sync python scripts/perf_baseline.py snapshot          # clean checkout, built
-    uv run --no-sync python scripts/perf_baseline.py run REV -- python bench.py ARGS
-    uv run --no-sync python scripts/perf_baseline.py run WORKTREE -- python bench.py ARGS
-
-`snapshot` copies the package to `build/baseline/<commit>/` and prints the commit to pass as
-`REV`. The installed `splendor_game` engine is shared by both arms: an A/B across engine
-changes needs two environments. The probe checks the arm's own interpreter; a command that
-sets `PYTHONPATH` for its children (some study launchers prepend the checkout) defeats it.
-"""
+"""Snapshot a clean, built package before editing; its native extension builds in place. Python
+arms share the installed game engine unless given separate environments. Changing PYTHONPATH in
+child processes defeats isolation."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +10,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
+
+from source_trees import GAME, revision_files
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINES = ROOT / "build" / "baseline"
@@ -50,8 +40,28 @@ def snapshot() -> str:
     return commit
 
 
+def _build_native(revision: str, target: str) -> Path:
+    commit = _git("rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").strip()
+    destination = BASELINES / commit
+    source, build = destination / "native-source", destination / "cppsml"
+    if not source.is_dir():
+        destination.mkdir(parents=True, exist_ok=True)
+        files = revision_files(ROOT, commit, ("cppsml", GAME))
+        with tempfile.TemporaryDirectory(dir=destination) as scratch:
+            tree = Path(scratch) / "source"
+            for name, file in files.items():
+                path = tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(file.data)
+                path.chmod(file.mode)
+            tree.rename(source)
+    subprocess.run(["cmake", "-S", str(source / "cppsml"), "-B", str(build),
+                    "-DCMAKE_BUILD_TYPE=Release"], check=True, stdout=sys.stderr)
+    subprocess.run(["cmake", "--build", str(build), "--target", target], check=True, stdout=sys.stderr)
+    return build
+
+
 def arm_environment(revision: str) -> tuple[dict[str, str], Path]:
-    """The environment of one arm and the package root it must import."""
     environment = {**os.environ, "PYTHONSAFEPATH": "1"}
     environment.pop("PYTHONPATH", None)
     if revision == WORKTREE:
@@ -79,12 +89,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("snapshot", help="copy the built package at HEAD aside")
+    native = sub.add_parser("native", help="build a CMake target at a pinned revision")
+    native.add_argument("revision", metavar="REV")
+    native.add_argument("target", metavar="TARGET")
     arm = sub.add_parser("run", help="run a command against a baseline or the working tree")
     arm.add_argument("revision", metavar="REV", help=f"a snapshot commit, or {WORKTREE}")
     arm.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.action == "snapshot":
         print(snapshot())
+        return 0
+    if args.action == "native":
+        print(_build_native(args.revision, args.target))
         return 0
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:

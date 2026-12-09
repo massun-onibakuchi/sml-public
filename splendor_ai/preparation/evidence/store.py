@@ -1,28 +1,15 @@
-"""Compact evidence stores: EAT inputs as exact `uint8` codes beside the search evidence.
+"""Compact evidence stores (docs/specs/eat-generations.md#evidence-store).
 
-Every EAT input column holds small rationals `k / d` (token counts / 7, prestige / 15, ...). A
-store keeps each such column as the code `k - offset` under the fixed per-column codebook
-(`codebook.json`: `[d, offset]`) and decodes it through a float32 table built as
-`float32(k) / float32(d)`; IEEE division of exact integers is correctly rounded, so a decoded
-tensor equals the extractor's float32 bit for bit, and the writer verifies that on every row.
-Repeated entity rows share a page-local dictionary of these codes. A window stays
-memory-mapped, shared by every process, and only requested rows are expanded.
+Input rationals `k / d` store `k - offset` (`codebook.json`), decoded bit-exactly as
+`float32(k) / float32(d)`; entity rows share page-local dictionaries. Decision `i` owns candidates
+`offsets[i]:offsets[i + 1]`:
 
-A store is a directory of `.npy` columns and `evidence.json`. Per decision `D`, per legal
-candidate `M` (candidates of decision `i` are rows `offsets[i]:offsets[i + 1]`):
-
-- logical inputs: `ent [D,E,W] u8` (page-dictionary encoded), `ent_mask [D,E] bool`,
-  `unknown [D,C] bool`, `ctx [D,2] u8`,
+- inputs: `ent [D,E,W] u8`, `ent_mask [D,E] bool`, `unknown [D,C] bool`, `ctx [D,2] u8`,
   `cand [M,9] u8`, `refs [M,2] i8`, `nobles [M,3] bool`, `offsets [D+1] i64`;
-- per decision: `score` (the acting seat's result, a draw one half), `root` and `evaluator`
-  (the searched root value and the generator's unsearched value, win minus loss), `progress`
-  (public leader progress), `resolved`, `phase`, `ply`, `seat`, `game`, `group` (the opening
-  group both orientations share: the resampling unit) and `visit_share` (the stored policy
-  target is the root's raw visit share, so a label anchored at another network rewrites it);
-- per candidate: the root's visits `n`, noise-attributed visits `nz`, mean action values `q`
-  (NaN unvisited), the generator-anchored target `qpi` and the generator's prior `prior`;
-- optional `reference_*` columns a fixed-state reference search adds (decision or candidate
-  rows), listed in `evidence.json`.
+- per decision: `score` (draw 0.5), `root`/`evaluator` (searched/unsearched win - loss),
+  `progress`, `resolved`, `phase`, `ply`, `seat`, `game`, `group`, `visit_share`, optional `full`;
+- per candidate: `n`, noise visits `nz`, `q` (NaN unvisited), `qpi`, `prior`;
+- optional `reference_*` columns, listed in `evidence.json`.
 """
 from __future__ import annotations
 
@@ -30,11 +17,13 @@ import json
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from functools import cache
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
 
-from splendor_ai.bindings.columns import SegmentedArray, SegmentedOffsets
+from splendor_ai.artifacts.output import replace_json
+from splendor_ai.bindings.columns import SegmentedArray, SegmentedOffsets, Segments
 from splendor_ai.eat.layout import ENTITY_COUNT, ENTITY_WIDTH
 from splendor_ai.preparation._storage import StreamedArray, TokenRows, dictionary_pages
 
@@ -44,7 +33,7 @@ FLAGS = {"ent_mask": "entity_masks", "unknown": "unknown_cards", "nobles": "elig
 DECISION_COLUMNS = {"score": np.float32, "root": np.float32, "evaluator": np.float32,
                     "progress": np.float32, "resolved": np.bool_, "phase": np.uint8,
                     "ply": np.int16, "seat": np.uint8, "game": np.int64, "group": np.int64,
-                    "visit_share": np.bool_}
+                    "visit_share": np.bool_, "full": np.bool_}
 CANDIDATE_COLUMNS = {"n": np.uint16, "nz": np.uint16, "q": np.float32, "qpi": np.float32,
                      "prior": np.float16}
 INPUT_DECISION = ("ent", "ent_mask", "unknown", "ctx")
@@ -52,12 +41,21 @@ INPUT_CANDIDATE = ("cand", "refs", "nobles")
 MANIFEST = "evidence.json"
 STORAGE = "eat-evidence-pages-v1"
 _ENTITY_FILES = ("ent", "ent_values", "ent_pages")
+# Bounds rebased offsets to 1 MiB.
+_OFFSET_CHUNK = (1 << 20) // np.dtype(np.int64).itemsize
+
+
+def _candidate_names(reference: Mapping[str, str]) -> set[str]:
+    return {*INPUT_CANDIDATE, *CANDIDATE_COLUMNS,
+            *(name for name, axis in reference.items() if axis == "candidate")}
 
 
 def _metadata(directory: Path) -> dict:
     meta = json.loads((directory / MANIFEST).read_text())
     if meta.get("storage") != STORAGE:
         raise ValueError(f"rebuild evidence store {directory}: unsupported storage layout")
+    if any(Path(name).name != name for name in meta["columns"]):
+        raise ValueError("evidence columns must be local file names")
     return meta
 
 
@@ -68,14 +66,13 @@ def codebook() -> dict[str, tuple[tuple[int, int], ...]]:
 
 
 def lookup(key: str) -> np.ndarray:
-    """`[columns, 256]` float32 table: code `c` of column `j` decodes to `(c + offset_j) / d_j`."""
     entries = codebook()[key]
     codes = np.arange(256, dtype=np.int64)
     return np.stack([(codes + offset).astype(np.float32) / np.float32(d) for d, offset in entries])
 
 
 def encode(key: str, values: np.ndarray) -> np.ndarray:
-    """`uint8` codes of float32 feature rows; refuses values the codebook cannot reproduce."""
+    """Refuses values the codebook cannot reproduce."""
     entries = codebook()[key]
     scale = np.array([d for d, _ in entries], np.float32)
     offset = np.array([o for _, o in entries], np.float32)
@@ -90,26 +87,41 @@ def encode(key: str, values: np.ndarray) -> np.ndarray:
 
 
 def visit_share_rows(offsets: np.ndarray, n: np.ndarray, stored: np.ndarray) -> np.ndarray:
-    """Decisions whose stored policy target is the root's raw visit share."""
     offsets = np.asarray(offsets, np.int64)
     if len(offsets) < 2:
         return np.zeros(0, bool)
-    owner = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+    seg = Segments(offsets)
     n = np.asarray(n, np.float64)
-    total = np.add.reduceat(n, offsets[:-1])
-    error = np.abs(np.asarray(stored, np.float64) - n / np.maximum(total[owner], 1))
-    return np.add.reduceat(error, offsets[:-1]) < 1e-4
+    total = seg.sum(n)
+    error = np.abs(np.asarray(stored, np.float64) - n / np.maximum(total[seg.owner], 1))
+    return seg.sum(error) < 1e-4
 
 
 def _encoded(columns: Mapping[str, np.ndarray], dtypes: Mapping[str, type]) -> Iterable:
+    """Inputs named as features are encoded and verified; inputs under their store key (`input_codes`)
+    are already codes and are copied."""
     for key, (name, _) in CODED.items():
-        if name in columns:
-            yield key, encode(key, columns[name])
+        if name not in columns and key not in columns:
+            continue
+        codes = encode(key, columns[name]) if name in columns else np.asarray(columns[key], np.uint8)
+        if key != "ent":
+            yield key, codes
+            continue
+        if codes.shape[1:] != (ENTITY_COUNT, ENTITY_WIDTH):
+            raise ValueError("entity tokens do not match the feature layout")
+        flat = codes.reshape(-1, ENTITY_WIDTH)
+        if not len(flat):  # typed empty block keeps its columns
+            yield from zip(_ENTITY_FILES, (np.empty(0, np.uint16), flat, np.empty((0, 2), np.uint32)),
+                           strict=True)
+        for page in dictionary_pages(flat):
+            yield from zip(_ENTITY_FILES, page, strict=True)
     for key, name in FLAGS.items():
-        if name in columns:
-            yield key, np.asarray(columns[name], bool)
-    if "entity_reference_indices" in columns:
-        refs = np.asarray(columns["entity_reference_indices"])
+        flags = columns.get(name, columns.get(key))
+        if flags is not None:
+            yield key, np.asarray(flags, bool)
+    refs = columns.get("entity_reference_indices", columns.get("refs"))
+    if refs is not None:
+        refs = np.asarray(refs)
         if refs.size and (refs.min() < -128 or refs.max() > 127):
             raise ValueError("references outside int8")
         yield "refs", refs.astype(np.int8)
@@ -123,72 +135,89 @@ def _encoded(columns: Mapping[str, np.ndarray], dtypes: Mapping[str, type]) -> I
             yield name, column.astype(dtype)
 
 
-def write_store(output: Path, decisions: int, candidates: int, blocks: Iterable, source,
-                reference: Mapping[str, str] | None = None) -> dict:
-    """Stream `blocks` of `(offsets from zero, decision columns, candidate columns)` into the
-    final columns. Decision columns use the extractor's names for inputs and the store's for
-    labels; `reference` maps optional `reference_*` columns to `"decision"` or `"candidate"`."""
+def _rebased_ends(offsets: np.ndarray, base: int):
+    if offsets.ndim != 1 or not len(offsets) or offsets[0] != 0:
+        raise ValueError("evidence block needs local candidate offsets")
+    for lo in range(0, len(offsets) - 1, _OFFSET_CHUNK):
+        span = offsets[lo: lo + _OFFSET_CHUNK + 1]
+        if np.any(span[1:] <= span[:-1]):
+            raise ValueError("evidence decisions must have at least one candidate")
+        yield np.asarray(span[1:], np.int64) + base
+
+
+def _write_blocks(output: Path, blocks: Iterable, source, reference: Mapping[str, str]) -> dict:
+    """Codes are page-local, so joining parts rebases only candidate offsets."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    extra = dict(reference or {})
-    if any(not name.startswith("reference_") for name in extra):
-        raise ValueError("optional columns are named reference_*")
-    decision_types = {**DECISION_COLUMNS, **{k: np.float32 for k, v in extra.items() if v == "decision"}}
-    candidate_types = {**CANDIDATE_COLUMNS, **{k: np.float32 for k, v in extra.items() if v == "candidate"}}
-    with ExitStack() as stack:
-        streams = {}
-        entity_streams = {}
+    if (output / MANIFEST).exists():
+        raise FileExistsError(f"evidence store already published: {output}")
+    rows = items = 0
+    candidates = _candidate_names(reference)
+    required = {*INPUT_DECISION, *INPUT_CANDIDATE, *_ENTITY_FILES, *reference}
+    layout = None
+    with ExitStack() as files:
+        streams: dict[str, StreamedArray] = {}
 
-        def append(name, array, total):
-            if name == "ent":
-                if array.shape[1:] != (ENTITY_COUNT, ENTITY_WIDTH):
-                    raise ValueError("entity tokens do not match the feature layout")
-                if not entity_streams:
-                    for key, dtype, trailing in (("ent", np.uint16, ()),
-                                                 ("ent_values", np.uint8, (ENTITY_WIDTH,)),
-                                                 ("ent_pages", np.uint32, (2,))):
-                        entity_streams[key] = stack.enter_context(
-                            StreamedArray(output / f"{key}.npy", dtype, trailing))
-                for page in dictionary_pages(array.reshape(-1, ENTITY_WIDTH)):
-                    for key, values in zip(_ENTITY_FILES, page, strict=True):
-                        entity_streams[key].append(values)
-                return
+        def append(name, values):
             if name not in streams:
-                stream = streams[name] = stack.enter_context((output / f"{name}.npy").open("wb"))
-                np.lib.format.write_array_header_1_0(stream, {
-                    "descr": np.lib.format.dtype_to_descr(array.dtype), "fortran_order": False,
-                    "shape": (total, *array.shape[1:])})
-            if array.size:
-                streams[name].write(memoryview(np.ascontiguousarray(array)).cast("B"))
+                streams[name] = files.enter_context(
+                    StreamedArray(output / f"{name}.npy", values.dtype, values.shape[1:]))
+            stream = streams[name]
+            if values.dtype != stream.dtype or values.shape[1:] != stream.trailing:
+                raise ValueError(f"inconsistent evidence column layout: {name}")
+            stream.append(values)
 
-        rows = items = 0
-        append("offsets", np.zeros(1, np.int64), decisions + 1)
-        for offsets, decision, candidate in blocks:
-            offsets = np.asarray(offsets, np.int64)
-            append("offsets", offsets[1:] + items, decisions + 1)
-            for name, array in _encoded(decision, decision_types):
-                append(name, array, decisions)
-            for name, array in _encoded(candidate, candidate_types):
-                append(name, array, candidates)
+        append("offsets", np.zeros(1, np.int64))
+        for offsets, columns in blocks:
+            for ends in _rebased_ends(offsets, items):
+                append("offsets", ends)
+            present = set()
+            for name, values in columns:
+                present.add(name)
+                append(name, values)
+            if layout is None:
+                if missing := required - present:
+                    raise ValueError(f"evidence store lacks columns {sorted(missing)}")
+                layout = present
+            elif layout != present:
+                raise ValueError("evidence blocks differ in columns")
             rows += len(offsets) - 1
             items += int(offsets[-1])
-        if (rows, items) != (decisions, candidates):
-            raise ValueError("evidence store sizes do not match the extracted rows")
-        for stream in entity_streams.values():
-            stream.close()
-    missing = [k for k in (*INPUT_DECISION, *INPUT_CANDIDATE)
-               if k not in streams and k not in entity_streams]
-    if missing:
-        raise ValueError(f"evidence store lacks input columns {missing}")
-    meta = {"storage": STORAGE, "source": source, "decisions": decisions, "candidates": candidates,
-            "columns": [k for k in (*DECISION_COLUMNS, *CANDIDATE_COLUMNS, *extra) if k in streams],
-            "reference": extra}
-    (output / MANIFEST).write_text(json.dumps(meta, indent=1) + "\n")
+
+            # Check boundaries, not totals, or evidence attaches to the wrong rows.
+            for name, stream in streams.items():
+                if name in ("offsets", "ent_values", "ent_pages"):
+                    continue
+                expected = items if name in candidates else rows * (ENTITY_COUNT if name == "ent" else 1)
+                if stream.length != expected:
+                    raise ValueError(f"evidence column {name} has {stream.length} rows, expected {expected}")
+        if layout is None:
+            raise ValueError("an evidence store needs at least one block")
+
+    meta = {"storage": STORAGE, "source": source, "decisions": rows, "candidates": items,
+            "columns": [k for k in (*DECISION_COLUMNS, *CANDIDATE_COLUMNS, *reference) if k in streams],
+            "reference": reference}
+    replace_json(output / MANIFEST, meta, indent=1)
     return meta
 
 
+def write_store(output: Path, blocks: Iterable, source, reference: Mapping[str, str] | None = None) -> dict:
+    """`blocks` yield `(local offsets, decision, candidate)` columns, inputs as feature values or as
+    `input_codes`; `reference` maps `reference_*` columns to "decision" or "candidate"."""
+    extra = dict(reference or {})
+    if any(not k.startswith("reference_") or Path(k).name != k or axis not in ("decision", "candidate")
+           for k, axis in extra.items()):
+        raise ValueError("optional columns need a reference_* name and a decision or candidate axis")
+    decision_types = {**DECISION_COLUMNS, **{k: np.float32 for k, v in extra.items() if v == "decision"}}
+    candidate_types = {**CANDIDATE_COLUMNS, **{k: np.float32 for k, v in extra.items() if v == "candidate"}}
+    encoded = ((np.asarray(offsets, np.int64),
+                chain(_encoded(decision, decision_types), _encoded(candidate, candidate_types)))
+               for offsets, decision, candidate in blocks)
+    return _write_blocks(output, encoded, source, extra)
+
+
 class EvidenceStore:
-    """Memory-mapped columns of one store (its leading `limit` decisions when given)."""
+    """Leading `limit` decisions when given."""
 
     def __init__(self, directory, limit: int | None = None):
         self.directory = Path(directory)
@@ -199,8 +228,7 @@ class EvidenceStore:
         self.offsets = offsets if limit is None else offsets[: limit + 1]
         decisions, candidates = len(self.offsets) - 1, int(self.offsets[-1])
         reference = self.meta.get("reference", {})
-        candidate_names = {*INPUT_CANDIDATE, *CANDIDATE_COLUMNS,
-                           *(k for k, v in reference.items() if v == "candidate")}
+        candidate_names = _candidate_names(reference)
         self.columns = (*INPUT_DECISION, *INPUT_CANDIDATE, *self.meta["columns"])
         self.ent = TokenRows([(
             *(np.load(self.directory / f"{name}.npy", mmap_mode="r") for name in _ENTITY_FILES),
@@ -223,16 +251,22 @@ class EvidenceStore:
         return name in self.columns
 
     def main(self) -> np.ndarray:
-        """Unresolved MAIN decisions with a choice: the rows offline metrics score."""
+        """Unresolved MAIN decisions with a choice: rows offline metrics score."""
         return (np.asarray(self.phase) == 0) & ~np.asarray(self.resolved) & (self.counts > 1)
 
 
-def input_columns(stores: list[EvidenceStore]) -> dict:
-    """Logical model inputs across stores in order; only indexed rows materialize.
+def named_stores(items: Iterable[str]) -> list[tuple[str, EvidenceStore]]:
+    """`NAME=DIRECTORY[:LIMIT]` items as named stores; a limit keeps the leading decisions."""
+    stores = []
+    for item in items:
+        name, _, location = item.partition("=")
+        directory, _, limit = location.partition(":")
+        stores.append((name, EvidenceStore(directory, int(limit) if limit else None)))
+    return stores
 
-    The dynamic columns match eat.rows.pack_decision_rows. Its caller supplies
-    the static pool table for its catalog. No experiment needs the file layout.
-    """
+
+def input_columns(stores: list[EvidenceStore]) -> dict:
+    """Model inputs across stores; only indexed rows materialize."""
     names = {k: v[0] for k, v in CODED.items()} | FLAGS | {"refs": "entity_reference_indices"}
     columns = {
         name: SegmentedArray([getattr(store, key) for store in stores])
@@ -243,42 +277,33 @@ def input_columns(stores: list[EvidenceStore]) -> dict:
     return columns
 
 
+def input_codes(store: EvidenceStore, decisions: np.ndarray, candidates: np.ndarray | slice) -> tuple[dict, dict]:
+    """Stored input codes of `decisions` (indices) and `candidates`, by store key: `write_store` copies
+    them without decoding."""
+    decision = {"ent": store.ent[decisions],
+                **{key: np.asarray(getattr(store, key))[decisions] for key in INPUT_DECISION[1:]}}
+    return decision, {key: np.asarray(getattr(store, key))[candidates] for key in INPUT_CANDIDATE}
+
+
 def concat(parts: list[Path], output: Path) -> dict:
-    """One store of `parts` in order (same columns); ids stay as the parts wrote them. Columns
-    are copied one at a time, each part's file mapped only while it is copied, so a build of
-    many parts holds a bounded number of open files."""
+    """Ids unchanged; columns copied one at a time, so open files stay bounded."""
     parts = [Path(p) for p in parts]
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
+    if not parts:
+        raise ValueError("an evidence join needs at least one part")
     metas = [_metadata(p) for p in parts]
-    if any(m["columns"] != metas[0]["columns"] or m["reference"] != metas[0]["reference"]
-           for m in metas):
+    first = metas[0]
+    if any(m["columns"] != first["columns"] or m["reference"] != first["reference"] for m in metas):
         raise ValueError("evidence store parts differ in columns")
-    offsets = [np.load(parts[0] / "offsets.npy")]
-    for part in parts[1:]:
-        offsets.append(np.load(part / "offsets.npy")[1:] + offsets[-1][-1])
-    np.save(output / "offsets.npy", np.concatenate(offsets).astype(np.int64))
-    for name in (*INPUT_DECISION, "ent_values", "ent_pages", *INPUT_CANDIDATE, *metas[0]["columns"]):
-        shapes = [np.load(p / f"{name}.npy", mmap_mode="r").shape for p in parts]
-        first = np.load(parts[0] / f"{name}.npy", mmap_mode="r")
-        target = np.lib.format.open_memmap(output / f"{name}.npy", "w+", first.dtype,
-                                           (sum(s[0] for s in shapes), *first.shape[1:]))
-        del first
-        at = 0
-        for part in parts:
-            column = np.load(part / f"{name}.npy", mmap_mode="r")
-            target[at: at + len(column)] = column
-            at += len(column)
-            del column
-        target.flush()
-        del target
-    meta = {"storage": STORAGE, "source": [m["source"] for m in metas],
-            "decisions": int(sum(m["decisions"] for m in metas)),
-            "candidates": int(sum(m["candidates"] for m in metas)),
-            "columns": metas[0]["columns"], "reference": metas[0]["reference"]}
-    (output / MANIFEST).write_text(json.dumps(meta, indent=1) + "\n")
-    return meta
+
+    names = (*INPUT_DECISION, "ent_values", "ent_pages", *INPUT_CANDIDATE, *first["columns"])
+
+    def mapped(part):
+        offsets = np.load(part / "offsets.npy", mmap_mode="r")
+        columns = ((name, np.load(part / f"{name}.npy", mmap_mode="r")) for name in names)
+        return offsets, columns
+
+    return _write_blocks(output, map(mapped, parts), [m["source"] for m in metas], first["reference"])
 
 
-__all__ = ["CANDIDATE_COLUMNS", "CODED", "DECISION_COLUMNS", "EvidenceStore", "concat",
-           "encode", "input_columns", "lookup", "visit_share_rows", "write_store"]
+__all__ = ["CANDIDATE_COLUMNS", "CODED", "DECISION_COLUMNS", "EvidenceStore", "concat", "encode",
+           "input_codes", "input_columns", "lookup", "named_stores", "visit_share_rows", "write_store"]

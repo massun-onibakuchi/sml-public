@@ -1,5 +1,6 @@
 #include "cppsml/rule/rule_policy.hpp"
 
+#include "rule_internal.hpp"
 #include "cppsml/common/contracts.hpp"
 
 #include <array>
@@ -79,7 +80,7 @@ RulePolicy parse_rule_policy(const Json& raw) {
 }
 
 Json rule_policy_json(const RulePolicy& policy) {
-    Json out(Json::Object{{"contract", rule_policy_contract(policy)}});
+    Json out(Json::Object{{"contract", internal::rule_policy_contract(policy)}});
     std::visit(
         [&out](const auto& config) {
             using Config = std::decay_t<decltype(config)>;

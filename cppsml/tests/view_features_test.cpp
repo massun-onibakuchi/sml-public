@@ -3,6 +3,7 @@
 #include "splendor/turn.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/eat/features.hpp"
+#include "eat/features_internal.hpp"
 
 #include <gtest/gtest.h>
 
@@ -11,7 +12,6 @@
 #include <stdexcept>
 #include <vector>
 
-// Features of a decision are a function of its observer's view alone.
 namespace {
 
 using splendor::PrimaryFamily;
@@ -29,8 +29,6 @@ std::vector<TurnChoice> choices_of(const Decision& decision, const Catalog& cata
     return splendor::decision_choices(decision, kMaxGamePlies, catalog);
 }
 
-// The turn start at `plies` completed turns of a game that prefers `preferred` at every
-// MAIN and takes the first cleanup, its draws made by the episode law.
 State advanced_state(
     const Catalog& catalog,
     const std::uint64_t setup_seed,
@@ -43,7 +41,7 @@ State advanced_state(
     while (decision.state.game_ply < plies) {
         const std::vector<TurnChoice> choices = choices_of(decision, catalog);
         auto chosen = std::find_if(choices.begin(), choices.end(), [&](const TurnChoice& choice) {
-            return choice.phase == DecisionPhase::Main && choice.primary.family == preferred;
+            return choice.is_main() && choice.family() == preferred;
         });
         if (chosen == choices.end()) chosen = choices.begin();
         if (splendor::detail::play_choice(decision, *chosen, seeds, kMaxGamePlies, catalog)) {
@@ -53,14 +51,12 @@ State advanced_state(
     return decision.state;
 }
 
-// Two worlds differing only in a card another seat conceals are one and the same to the
-// seat that cannot see it: its features agree.
+// Worlds differing only in a card another seat conceals give that seat identical features.
 TEST(ViewFeatures, HiddenWorldSwapLeavesTheOtherSeatsDecisionUnchanged) {
     const Catalog catalog = load_catalog();
     State left = advanced_state(catalog, 23, 6, PrimaryFamily::Take);
     const std::uint8_t actor = left.current_player;
     const std::uint8_t other = static_cast<std::uint8_t>(1 - actor);
-    // Same tier, two identities: the only difference between the worlds.
     const std::uint16_t first = left.unknown_card_ids[0];
     const auto same_tier = std::find_if(
         std::next(left.unknown_card_ids.begin()), left.unknown_card_ids.end(),
@@ -94,10 +90,8 @@ TEST(ViewFeatures, HiddenWorldSwapLeavesTheOtherSeatsDecisionUnchanged) {
     EXPECT_EQ(left_row.entity_reference_indices, right_row.entity_reference_indices);
 }
 
-// `reveal` keeps the other seat's concealed identity: the revealed features of two worlds
-// that the actor cannot tell apart differ by exactly that card's row and pool membership,
-// while the actor's choices and candidate tensors are the actor view's. A view of a
-// decision whose knowledge is not omniscient cannot be revealed.
+// `reveal` exposes the concealed card's row and pool bit but keeps the actor's choices and
+// candidates; non-omniscient views cannot be revealed.
 TEST(ViewFeatures, RevealKeepsConcealedIdentitiesForACriticOnly) {
     const Catalog catalog = load_catalog();
     State left = advanced_state(catalog, 23, 6, PrimaryFamily::Take);
@@ -131,9 +125,7 @@ TEST(ViewFeatures, RevealKeepsConcealedIdentitiesForACriticOnly) {
         splendor::reveal(right_decision), choices_of(right_decision, catalog), kMaxGamePlies,
         catalog, other_world);
 
-    // The other seat's reserve row is the card itself, flagged concealed and owned by
-    // relative seat 1; the actor's own view carries only its tier.
-    const std::size_t row = cppsml::eat_reserve_row_base(1);
+    const std::size_t row = cppsml::internal::eat_reserve_row_base(1);
     const auto& card_row = privileged.entity_tokens[row];
     EXPECT_TRUE(privileged.entity_masks[row]);
     EXPECT_EQ(card_row[cppsml::kEatConcealedColumn], 1.0F);
@@ -143,8 +135,6 @@ TEST(ViewFeatures, RevealKeepsConcealedIdentitiesForACriticOnly) {
     EXPECT_EQ(seen.entity_tokens[row][cppsml::kEatTierColumnBase + catalog.card(first).tier - 1], 1.0F);
     EXPECT_NE(privileged.entity_tokens, seen.entity_tokens);
     EXPECT_NE(privileged.entity_tokens, other_world.entity_tokens);
-    // Its identity leaves the actor's unknown pool, whose tier summary now counts only
-    // the physical deck (U == D).
     EXPECT_TRUE(seen.unknown_cards[first]);
     EXPECT_FALSE(privileged.unknown_cards[first]);
     EXPECT_TRUE(privileged.unknown_cards[second]);
@@ -156,12 +146,10 @@ TEST(ViewFeatures, RevealKeepsConcealedIdentitiesForACriticOnly) {
     EXPECT_NE(
         seen.entity_tokens[tier_row][cppsml::kEatPoolSizeColumn],
         seen.entity_tokens[tier_row][cppsml::kEatDeckCountColumn]);
-    // The decision is still the actor's: same legal choices, same candidate tensors.
     EXPECT_EQ(privileged.candidate_action_tokens, seen.candidate_action_tokens);
     EXPECT_EQ(privileged.entity_reference_indices, seen.entity_reference_indices);
     EXPECT_EQ(privileged.eligible_nobles, seen.eligible_nobles);
 
-    // A projected decision has lost knowledge that `reveal` cannot manufacture.
     const Decision projected{splendor::observe(left, actor), DecisionPhase::Main};
     EXPECT_THROW(splendor::reveal(projected), std::invalid_argument);
     EXPECT_THROW(splendor::reveal(Decision{projected}), std::invalid_argument);
@@ -171,8 +159,7 @@ TEST(ViewFeatures, RevealKeepsConcealedIdentitiesForACriticOnly) {
 
 namespace {
 
-// The engine plays any seat count; cppsml's two-seat feature contract refuses the rest at
-// its boundary instead of encoding a wider table into two-seat rows.
+// Two-seat feature contract rejects other seat counts at the boundary.
 TEST(ViewFeatures, OtherSeatCountsAreRejectedAtTheBoundary) {
     const Catalog catalog = load_catalog();
     const Decision decision{splendor::initial_state(catalog, 3, kMaxGamePlies, 5), DecisionPhase::Main};

@@ -48,11 +48,11 @@ void read_unsigned_list(
     }
 }
 
-template <typename T>
+template <typename T, typename Element, std::size_t Extent>
 void read_optional_unsigned_list(
     const ArrowArrayView* list,
     const std::int64_t row,
-    const std::span<std::optional<T>> output,
+    const std::span<Element, Extent> output,
     const char* field) {
     require_list_size(list, row, output.size(), field);
     const auto [begin, end] = list_bounds(list, row);
@@ -112,7 +112,7 @@ void append_optional_unsigned_list(ArrowArray* array, const Range& values) {
 
 void append_reserves(
     ArrowArray* array,
-    const std::array<std::optional<Reserve>, kReserveSlotsPerPlayer>& reserves) {
+    const std::array<ReserveSlot, kReserveSlotsPerPlayer>& reserves) {
     ArrowArray* items = array->children[0];
     for (const auto& reserve : reserves) {
         if (!reserve) {

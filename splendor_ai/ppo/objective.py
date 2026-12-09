@@ -1,20 +1,5 @@
-"""PPO's update over a recorded rollout: pre-update labels, the clipped surrogate, the WDL
-critic through the shared trunk, an optional policy regularizer, an optional KL to a
-periodically reset reference policy and the categorical KL guard.
-
-The learner is one policy-value network, so every published checkpoint is both the raw
-actor and the PUCT evaluator. Every pass runs the packed training entry on blocks packed
-once per iteration and held on the learner's device, and reads each network's scores under
-its policy law ([action_tree](action_tree.py)). Learner seats sampled the policy itself, so
-the recorded behavior log-probability is log π_old and the surrogate is plain PPO on the
-policy's own change π_θ / π_old. The regularizer is the flat entropy bonus or the
-stage-wise regularizer Ω over the action tree, in nats over every exposed row; Ω's family
-reference is uniform or the family prior fitted to π_old on the rollout's MAIN rows. The
-reference term is the reverse KL(π_θ ‖ π_ref), π_ref a frozen earlier actor of the run: a
-spring toward the policy's own recent past in every direction, released whenever the run
-resets the reference. The guard is the exact categorical KL(π_old ‖ π_θ) over every legal
-candidate, averaged over a minibatch's observations and read before its step: a minibatch
-over the threshold takes no step and ends the iteration's update.
+"""PPO update over a recorded rollout. Learner seats sampled the policy, so the recorded
+log-probability is log π_old and the surrogate is plain PPO.
 """
 
 from __future__ import annotations
@@ -58,43 +43,39 @@ class BehaviorParityError(Exception):
 
 @dataclass(frozen=True)
 class _Block:
-    """One minibatch of rows, packed once per iteration on the host and held on the
-    update's device for every pass and step of the iteration."""
+    """Minibatch packed once per iteration, held on device."""
 
-    rows: np.ndarray  # bank rows, in block order
-    inputs: dict[str, Tensor]  # the packed training entry's inputs
-    blind: Tensor  # [B, K] bool, blind-reservation candidates
-    finishing: Tensor  # [B, K] bool, finishing candidates
+    rows: np.ndarray  # block order
+    inputs: dict[str, Tensor]
+    blind: Tensor  # [B, K] bool
+    finishing: Tensor  # [B, K] bool
     chosen: Tensor  # [B, 1] int64
-    behavior_logp: Tensor  # [B] float32, the recorded log π_old(a|o)
-    tree: TreeGrid  # the rows' action trees and declared stage reference
+    behavior_logp: Tensor  # [B] float32 log π_old(a|o)
+    tree: TreeGrid
 
 
 @dataclass(frozen=True)
 class _Targets:
-    """A block's fixed update targets, from the network before the update."""
 
     start_logp: Tensor  # [B] π_old(a|o)
     start_policy: Tensor  # [B, K] log π_old(·|o), -inf on padding
     advantage: Tensor  # [B] float32
-    critic: Tensor  # [B, 3] float32 WDL label
-    reference_policy: Tensor | None  # [B, K] log π_ref(·|o), -inf on padding
+    critic: Tensor  # [B, 3] float32 WDL
+    reference_policy: Tensor | None  # [B, K] log π_ref(·|o)
 
 
 def _row_kl(target_logp: Tensor, logp: Tensor, action_masks: Tensor) -> Tensor:
-    """Per row, KL(target ‖ π) over the legal candidates, in nats."""
     difference = (target_logp - logp).masked_fill(~action_masks, 0.0)
     return (target_logp.exp().masked_fill(~action_masks, 0.0) * difference).sum(-1)
 
 
 def _reference_kl(logp: Tensor, reference_logp: Tensor, action_masks: Tensor) -> Tensor:
-    """Per row, the reverse KL(π_θ ‖ π_ref) over the legal candidates: mode-seeking, so a
-    policy concentrated inside the reference's support pays little."""
+    """Per-row KL(π_θ ‖ π_ref): mode-seeking."""
     return _row_kl(logp, reference_logp, action_masks)
 
 
-def explained_variance(target: np.ndarray, prediction: np.ndarray) -> float:
-    """1 - Var(target - prediction) / Var(target); 0 for a constant target."""
+def _explained_variance(target: np.ndarray, prediction: np.ndarray) -> float:
+    """0 for a constant target."""
     spread = float(np.var(target))
     if spread == 0.0:
         return 0.0
@@ -104,7 +85,6 @@ def explained_variance(target: np.ndarray, prediction: np.ndarray) -> float:
 def _padded(
     flags: np.ndarray, inputs: dict[str, np.ndarray], gather: np.ndarray, device: torch.device
 ) -> Tensor:
-    """Flat per-candidate `flags` of the gathered rows on the packed `[B, K]` grid."""
     batch_size, width = inputs["action_masks"].shape
     grid = np.zeros(batch_size * width, dtype=bool)
     grid[inputs["candidate_pad_index"]] = flags[gather]
@@ -147,16 +127,12 @@ def _forward(model: EatPolicyValueModel, block: _Block):
 
 @torch.no_grad()
 def _reference_pass(model: EatPolicyValueModel, blocks: list[_Block]) -> list[Tensor]:
-    """Keep only the frozen reference's masked log-policy for both KL calculations."""
     model.eval()
     return [_forward(model, block)[0] for block in blocks]
 
 
 @torch.no_grad()
 def _policy_pass(model: EatPolicyValueModel, blocks: list[_Block]) -> dict[str, list[Tensor]]:
-    """Per block, on the device: the full masked log-policy, chosen-action
-    log-probabilities, entropies in nats, top-1, blind-reservation and finishing masses,
-    WDL probabilities and the action-tree statistics (`tree_statistics`)."""
     model.eval()
     out: dict[str, list[Tensor]] = {
         "policy": [], "logp": [], "entropy": [], "top1": [], "blind": [], "finishing": [],
@@ -177,13 +153,10 @@ def _policy_pass(model: EatPolicyValueModel, blocks: list[_Block]) -> dict[str, 
 
 
 def _tree_host(parts: list[dict[str, Tensor]]) -> dict[str, np.ndarray]:
-    """Per-block action-tree statistics in block order, one transfer per statistic."""
     return {name: _host([part[name] for part in parts]) for name in parts[0]}
 
 
 def _family_prior(blocks: list[_Block], policies: list[Tensor]) -> np.ndarray:
-    """The family prior (take, reserve, buy) fitted to π_old's family laws over the
-    rollout's MAIN rows (`fit_family_prior`)."""
     masses, legal = [], []
     for block, logp in zip(blocks, policies, strict=True):
         mass, allowed, main = main_family_rows(logp, block.inputs["action_masks"], block.tree)
@@ -195,8 +168,6 @@ def _family_prior(blocks: list[_Block], policies: list[Tensor]) -> np.ndarray:
 def _regularizer_term(
     regularizer: Mapping[str, Any] | None, logp: Tensor, masks: Tensor, block: _Block
 ) -> Tensor:
-    """The mean over the block's rows of the term the policy regularizer adds to the
-    loss: `-c H(π)` for the entropy bonus, Ω for the stage-wise regularizer."""
     if regularizer is None:
         return torch.zeros((), device=logp.device)
     if regularizer["kind"] == "entropy":
@@ -205,7 +176,6 @@ def _regularizer_term(
 
 
 def _host(parts: list[Tensor]) -> np.ndarray:
-    """Per-block device results in block order, read on the host in one transfer."""
     return torch.cat(parts).cpu().numpy()
 
 
@@ -225,24 +195,12 @@ def ppo_update(
     device: torch.device,
     value_only: bool,
 ) -> dict[str, Any]:
-    """One iteration's update of `model` on `bank` under the resolved `sml-ppo-run-v8`
-    definition `run`; returns its statistics.
+    """One iteration's update of `model` on `bank` under `sml-ppo-run-v8` `run`.
 
-    The rows form a random partition into fixed minibatch blocks, moved to `device` once.
-    One pass of the network before the update gives the λ-return labels (on each seat's
-    own-turn clock), the starting policy over every legal candidate and the parity against
-    the recorded behavior log-probabilities, which raises `BehaviorParityError` before any
-    step; one pass of `reference` (required exactly when the run has a reference KL) gives
-    each observation's reference policy. A stage regularizer with a marginal family
-    reference fits its family prior to that starting policy once. Epochs then visit the
-    blocks in fresh random orders. A value-only update trains the WDL readout alone on the
-    critic labels; otherwise the loss is the clipped surrogate plus the weighted critic
-    loss, plus the policy regularizer's term, plus the reference KL. Each minibatch's
-    forward reaches the host in one read before its step: a non-finite loss raises
-    `FloatingPointError` (the caller discards the model it was stepping), and a policy
-    minibatch whose categorical KL from the starting policy exceeds the target takes no
-    step and ends the update. `average` (present exactly when the run averages) moves
-    toward `model` after every step.
+    A pre-update pass gives λ-return labels, π_old and behavior parity (`BehaviorParityError` before
+    any step); `reference` (required exactly with a reference KL) gives π_ref. Each minibatch's
+    forward is read before its step: a non-finite loss raises `FloatingPointError`; KL(π_old ‖ π_θ)
+    above target skips the step and ends the update. `average` follows `model` after each step.
     """
     settings, policy = run["update"], run["policy"]
     regularizer, anchor = policy["regularizer"], policy["reference_kl"]
@@ -278,7 +236,7 @@ def ppo_update(
     values = _values(probabilities)
     returns = lambda_returns(
         values, bank.reward, lambda_at(run["advantage"]["lambda"], bank.progress),
-        bank.trajectories,
+        bank.game, bank.seat, bank.turn,
     )
     raw_advantages = returns - values
     advantages = raw_advantages
@@ -287,7 +245,7 @@ def ppo_update(
     outcome = (np.rint(bank.reward) + 1).astype(np.int64)  # [loss, draw, win] class
     critic = lambda_returns(
         probabilities, np.eye(3)[outcome], lambda_at(run["critic"]["lambda"], bank.progress),
-        bank.trajectories,
+        bank.game, bank.seat, bank.turn,
     )
     sizes = [len(block.rows) for block in blocks]
     block_advantages = torch.as_tensor(advantages[rows], dtype=torch.float32).to(device)
@@ -304,8 +262,8 @@ def ppo_update(
         )
     ]
     stats: dict[str, Any] = {
-        "explained_variance_pre_update": explained_variance(bank.reward, values),
-        "explained_variance_return_pre_update": explained_variance(returns, values),
+        "explained_variance_pre_update": _explained_variance(bank.reward, values),
+        "explained_variance_return_pre_update": _explained_variance(returns, values),
         "value_mean": float(values.mean()),
         "parity_max_abs_gap": gap,
         "family_prior": None if prior is None else dict(zip(MAIN_FAMILIES, prior.tolist())),
@@ -366,7 +324,6 @@ def ppo_update(
                             reference_kl,
                             policy_loss,
                         ))
-                # The guard reads this minibatch's forward before its step is queued.
                 read = scalars.tolist()
                 if not np.isfinite(read[0]):
                     raise FloatingPointError("PPO loss is not finite")
@@ -415,7 +372,7 @@ def ppo_update(
     block_returns, block_values = returns[rows], values[rows]
     block_raw = raw_advantages[rows]
     main = bank.phase[rows] == 0
-    # Stages read π_old's values, so a row keeps its stage through the update.
+    # Stages read π_old's values, so rows keep their stage.
     stage = game_stages(bank, values)[rows]
     reference_kl_after = None
     if reference_policies is not None:
@@ -431,11 +388,6 @@ def ppo_update(
         return float(column[where].mean()) if where.any() else None
 
     def tree_summary(mask: np.ndarray) -> dict[str, Any]:
-        """The action tree's statistics over `mask`'s rows (`tree_statistics`): stage
-        entropies, KL to the declared stage reference by stage, the heaviest family's
-        mass, the summed heaviest intent per family, the heaviest parameter conditional
-        over rows with an intent of several parameters, the MAIN families' masses and the
-        null move's mass over rows where it is legal; null without rows."""
         nulls = mask & null_legal
         parameters = mask & several_parameters
         return {
@@ -462,8 +414,7 @@ def ppo_update(
         }
 
     def summary(mask: np.ndarray) -> dict[str, Any]:
-        """One stage's statistics; every field is present, null without rows. Explained
-        variance is also null for a constant return, as a `lost` stage's always is."""
+        """Null without rows; explained variance also for a constant return (`lost`)."""
         legal = mask & blind_legal
         empty = not mask.any()
         constant = empty or bool(np.ptp(block_returns[mask]) == 0)
@@ -480,7 +431,7 @@ def ppo_update(
             "advantage_mean": mean(block_raw, mask),
             "advantage_sd": None if empty else float(block_raw[mask].std()),
             "advantage_abs_mean": mean(np.abs(block_raw), mask),
-            "explained_variance_return": None if constant else explained_variance(
+            "explained_variance_return": None if constant else _explained_variance(
                 block_returns[mask], block_values[mask]
             ),
             "reference_kl_after": (
@@ -506,7 +457,7 @@ def ppo_update(
         ),
         "stages": stages,
         "tree_main": tree_summary(main),
-        "explained_variance_post_update": explained_variance(
+        "explained_variance_post_update": _explained_variance(
             bank.reward[rows], _values(_host(final["wdl"]).astype(np.float64))
         ),
     }
@@ -515,6 +466,5 @@ def ppo_update(
 
 __all__ = [
     "BehaviorParityError",
-    "explained_variance",
     "ppo_update",
 ]

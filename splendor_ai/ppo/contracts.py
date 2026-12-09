@@ -1,4 +1,4 @@
-"""Closed `sml-ppo-run-v8` resolution: the run definition, its identity and its inputs."""
+"""Closed `sml-ppo-run-v8` resolution: run definition, identity and inputs."""
 
 from __future__ import annotations
 
@@ -8,24 +8,22 @@ from pathlib import Path
 from typing import Any
 
 from splendor_ai.bindings import game_identity
-from splendor_ai.actors.published import located_actor
-from splendor_ai.eat.actor import OnnxModelArtifact
+from splendor_ai.actors.published import PublishedActor, located_actor
 from splendor_ai.eat.model import EatPolicyValueModel, build_eat_model
 from splendor_ai.eat.config import POLICY_LAWS, resolve_eat_model_config, with_policy_law
 from splendor_ai.policies.evaluation import resolve_stage_reference
-from splendor_ai.artifacts.kinds import EAT_ONNX_KIND
+from splendor_ai.artifacts.kinds import ACTOR_KINDS
 from splendor_ai.artifacts.scalars import artifact_ref, closed, finite, json_uint, uint
-from splendor_ai.artifacts.identity import canonical_json_bytes, locate, sha256_bytes
+from splendor_ai.artifacts.identity import canonical_json_sha256, locate
 from splendor_ai.policies.search import resolve_search
 from splendor_ai.training.checkpoint import open_model_checkpoint
 from splendor_ai.training.contracts import MODEL_CHECKPOINT_KINDS, resolve_adamw
 
-PPO_RUN_CONTRACT = "sml-ppo-run-v8"
-# The stage-wise regularizer's stages, in the action tree's order.
-REGULARIZER_STAGES = ("family", "intent", "parameter")
-# Ω's family reference: uniform over the legal families, or the family prior fitted to
-# π_old on each rollout's MAIN rows, restricted to the legal families.
-FAMILY_REFERENCES = ("uniform", "marginal")
+_PPO_RUN_CONTRACT = "sml-ppo-run-v8"
+# In action-tree order.
+_REGULARIZER_STAGES = ("family", "intent", "parameter")
+# Ω's family reference: uniform, or the prior fitted to π_old on MAIN rows.
+_FAMILY_REFERENCES = ("uniform", "marginal")
 _RUN_FIELDS = {
     "contract",
     "initialization",
@@ -49,9 +47,8 @@ class ResolvedPpoRun:
     identity: str
     iteration_bound: int
     probe: Mapping[str, Any] | None
-    # The initialization's network: the learner's starting point.
     initial_model: EatPolicyValueModel
-    probe_opponent: OnnxModelArtifact | None
+    probe_opponent: PublishedActor | None
 
 
 def _lambda_schedule(raw: Any, name: str) -> dict[str, float]:
@@ -114,9 +111,7 @@ def _rollout(raw: Any) -> dict[str, Any]:
 
 
 def _regularizer(raw: Any) -> dict[str, Any] | None:
-    """Null, the flat entropy bonus `{kind: entropy, coefficient}`, or the stage-wise
-    regularizer `{kind: stage, coefficients: {family, intent, parameter}, reference}` over
-    the action tree with its declared stage reference `{null_share, family}`."""
+    """Null, `{kind: entropy, coefficient}`, or `{kind: stage, coefficients, reference}`."""
     if raw is None:
         return None
     if not isinstance(raw, Mapping) or raw.get("kind") not in {"entropy", "stage"}:
@@ -128,22 +123,22 @@ def _regularizer(raw: Any) -> dict[str, Any] | None:
             "coefficient": finite(raw["coefficient"], "regularizer.coefficient", positive=True),
         }
     closed(raw, {"kind", "coefficients", "reference"}, "PPO stage regularizer")
-    closed(raw["coefficients"], set(REGULARIZER_STAGES), "regularizer.coefficients")
+    closed(raw["coefficients"], set(_REGULARIZER_STAGES), "regularizer.coefficients")
     closed(raw["reference"], {"null_share", "family"}, "regularizer.reference")
     reference = resolve_stage_reference(
         {"null_share": raw["reference"]["null_share"]}, "regularizer.reference"
     )
     if reference["null_share"] is not None:
         _unit_interval(reference["null_share"], "regularizer.reference.null_share")
-    if raw["reference"]["family"] not in FAMILY_REFERENCES:
-        raise ValueError(f"regularizer.reference.family must be one of {list(FAMILY_REFERENCES)}")
+    if raw["reference"]["family"] not in _FAMILY_REFERENCES:
+        raise ValueError(f"regularizer.reference.family must be one of {list(_FAMILY_REFERENCES)}")
     return {
         "kind": "stage",
         "coefficients": {
             stage: finite(
                 raw["coefficients"][stage], f"regularizer.coefficients.{stage}", positive=True
             )
-            for stage in REGULARIZER_STAGES
+            for stage in _REGULARIZER_STAGES
         },
         "reference": {**reference, "family": raw["reference"]["family"]},
     }
@@ -171,7 +166,6 @@ def _policy(raw: Any) -> dict[str, Any]:
 
 
 def _with_law(model: EatPolicyValueModel, law: str) -> EatPolicyValueModel:
-    """The learner's network: `model`'s parameters under the run's policy law."""
     if model.policy_law == law:
         return model
     learner = EatPolicyValueModel(with_policy_law(model.config, law))
@@ -180,9 +174,7 @@ def _with_law(model: EatPolicyValueModel, law: str) -> EatPolicyValueModel:
 
 
 def stage_reference_null_share(run: Mapping[str, Any]) -> float | None:
-    """The null share of the run's declared stage reference: the stage regularizer's; none
-    (the null an ordinary gain) for a run without one, whose action-tree diagnostics read
-    the uniform stage reference."""
+    """Declared null share; None without a stage regularizer."""
     regularizer = run["policy"]["regularizer"]
     if regularizer is None or regularizer["kind"] != "stage":
         return None
@@ -220,12 +212,11 @@ def _update(raw: Any) -> dict[str, Any]:
 
 def _probe(
     raw: Any, locations: Mapping[str, str | Path]
-) -> tuple[dict[str, Any] | None, OnnxModelArtifact | None]:
+) -> tuple[dict[str, Any] | None, PublishedActor | None]:
     if raw is None:
         return None, None
     closed(raw, {"every", "opponent", "greedy_pairs", "searched"}, "PPO probe")
-    reference = artifact_ref(raw["opponent"], EAT_ONNX_KIND, "probe opponent")
-    # The reference names an EAT ONNX kind, so the matching actor is an ONNX model.
+    reference = artifact_ref(raw["opponent"], ACTOR_KINDS, "probe opponent")
     opponent = located_actor(reference, locate(reference, locations), "probe opponent")
     searched = raw["searched"]
     if searched is not None:
@@ -245,17 +236,15 @@ def _probe(
 def resolve_ppo_run(
     raw: Mapping[str, Any], locations: Mapping[str, str | Path]
 ) -> ResolvedPpoRun:
-    """Resolve a closed run definition, open its initial model and probe opponent."""
     closed(raw, _RUN_FIELDS, "PPO run")
-    if raw["contract"] != PPO_RUN_CONTRACT:
+    if raw["contract"] != _PPO_RUN_CONTRACT:
         raise ValueError("unsupported PPO run contract")
     game = game_identity()
     if raw["game"] != game:
         raise ValueError("PPO game contracts are incompatible")
     initialization, model = _initialization(raw["initialization"], locations)
     if model.config["dropout"] != 0.0:
-        # The update's π_θ must be the function that acted, and a resumed update the one
-        # an uninterrupted run would take.
+        # π_θ must be the acting function, also on resume.
         raise ValueError("PPO trains a deterministic network: dropout must be 0")
     advantage = raw["advantage"]
     closed(advantage, {"lambda", "normalize"}, "PPO advantage")
@@ -266,7 +255,7 @@ def resolve_ppo_run(
     probe, opponent = _probe(raw["probe"], locations)
     gap = finite(raw["parity_max_abs_gap"], "parity_max_abs_gap", positive=True)
     definition = {
-        "contract": PPO_RUN_CONTRACT,
+        "contract": _PPO_RUN_CONTRACT,
         "initialization": initialization,
         "game": game,
         "max_game_plies": uint(raw["max_game_plies"], 32, "max_game_plies", positive=True),
@@ -286,19 +275,16 @@ def resolve_ppo_run(
     }
     return ResolvedPpoRun(
         definition=definition,
-        identity=sha256_bytes(canonical_json_bytes(definition)),
+        identity=canonical_json_sha256(definition),
         iteration_bound=uint(raw["iteration_bound"], 32, "iteration_bound", positive=True),
         probe=probe,
-        # A checkpoint contributes parameters only: the learner acts under the run's law.
+        # Checkpoint contributes parameters only; the run's law applies.
         initial_model=_with_law(model, definition["policy"]["law"]),
         probe_opponent=opponent,
     )
 
 
 __all__ = [
-    "FAMILY_REFERENCES",
-    "PPO_RUN_CONTRACT",
-    "REGULARIZER_STAGES",
     "ResolvedPpoRun",
     "resolve_ppo_run",
     "stage_reference_null_share",

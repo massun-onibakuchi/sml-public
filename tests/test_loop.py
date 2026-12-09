@@ -110,7 +110,7 @@ def loop_case(checkpoint, source, initial_model, tmp_path):
 
 @pytest.fixture(scope="module")
 def capped_starts(source, tmp_path_factory):
-    # An opening hand with two plies left cannot reach the target score.
+    # Two plies left cannot reach the target score.
     observations = read_decisions(source.decision_parts)["observation"]
     state = observations[0].as_py()
     limit = source.manifest["max_game_plies"]
@@ -230,7 +230,7 @@ def test_gate_keeps_the_incumbent_but_resumes_from_the_at_parity_challenger(
     assert second.manifest["incumbent"] == loop["initial_incumbent"]
     assert second.manifest["challenger"]["parent_checkpoint"] == record["challenger"]["checkpoint"]
 
-    # Leave just the first interval checkpoint, as after losing the worker mid-fit.
+    # Keep only the first interval checkpoint, as after a lost worker.
     training = second.root.parent / "training"
     assert (training / "checkpoints/checkpoint-000000000001").is_dir()
     for path in (second.root, training / "actor", training / "latest-checkpoint", training / "selected-checkpoint"):

@@ -195,7 +195,7 @@ int main(int argc, char** argv) {
                 }
             }
             mix(checksum, splendor::choice_key(selected));
-            if (selected.primary.family == splendor::PrimaryFamily::ReserveBlind) ++blind_reserves;
+            if (selected.is_main() && selected.family() == splendor::PrimaryFamily::ReserveBlind) ++blind_reserves;
             ++ordinal;
             splendor::TurnStep step;
             if (decision.phase == splendor::DecisionPhase::Main) {

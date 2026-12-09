@@ -1,4 +1,4 @@
-"""Self-play, challenger training, and gated or monitored generation controller."""
+"""Generation controller: self-play, challenger training, gate or monitor."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, TypeVar
 from splendor_ai.actors.published import PublishedActor, open_actor
 from splendor_ai.arena.play import run_arena
 from splendor_ai.arena.results import record_arena
-from splendor_ai.arena.statistics import promotion_gate
+from splendor_ai.arena.statistics import PARITY_SCORE, promotion_gate
 from splendor_ai.artifacts.output import replace_file
 from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.preparation.cache import PreparedCache, prepare_training_cache
@@ -75,6 +75,13 @@ class _Lineage:
 
 
 @dataclass(frozen=True)
+class _LoadedLineage:
+    incumbent_actor: PublishedActor
+    incumbent_checkpoint: LearnerCheckpoint | WeightsCheckpoint
+    challenger_parent: LearnerCheckpoint | WeightsCheckpoint
+
+
+@dataclass(frozen=True)
 class _ExecutionSettings:
     base: Path
     catalog_path: str | Path
@@ -83,14 +90,12 @@ class _ExecutionSettings:
     concurrent_games: int
     parallel_workers: int | None
     checkpoint_interval: int
-    # A softened policy target's frozen reference, evaluated where its rows are prepared.
     reference_entropy: ReferenceEntropy | None
 
 
 def _push_replay(
     history: list[SelfPlaySource], source: SelfPlaySource, resolved: ResolvedLoop
 ) -> None:
-    """Append one generation's self-play and keep exactly the replay window."""
     history.append(source)
     del history[: -resolved.definition["replay_window_generations"]]
 
@@ -98,7 +103,6 @@ def _push_replay(
 def _training_sources(
     resolved: ResolvedLoop, history: list[SelfPlaySource]
 ) -> list[PVSource]:
-    """The fixed supervised anchor, when present, then the replay window in order."""
     anchor = [resolved.supervised_anchor] if resolved.supervised_anchor else []
     return [*anchor, *history]
 
@@ -115,7 +119,7 @@ def _reopen_published(
     reopen: Callable[[Path], _PublishedArtifactT],
     belongs: Callable[[_PublishedArtifactT], bool],
 ) -> _PublishedArtifactT | None:
-    """Reuse a stage artifact bound to exact inputs; set any other aside."""
+    """Reuse an artifact bound to exact inputs; set any other aside."""
     if not path.exists():
         return None
     try:
@@ -211,7 +215,7 @@ def _resume_generation(
     base: Path,
     resolved: ResolvedLoop,
     locations: dict[str, Path],
-    history: list[SelfPlaySource],
+    sources: list[SelfPlaySource],
     lineage: _Lineage,
     generation: int,
 ) -> tuple[GenerationRecord, _Lineage]:
@@ -243,7 +247,7 @@ def _resume_generation(
         raise ValueError("existing generation self-play artifact is incompatible")
     if self_play.artifact_ref != manifest["self_play"]["artifact"]:
         raise ValueError("record self-play artifact is unavailable or incompatible")
-    _push_replay(history, self_play, resolved)
+    sources.append(self_play)
     resulting = manifest["resulting_incumbent"]
     return record, _Lineage(
         resulting["actor"], resulting["checkpoint"], manifest["next_challenger_parent"]
@@ -254,9 +258,9 @@ def _resume_prefix(
     base: Path,
     resolved: ResolvedLoop,
     locations: dict[str, Path],
-) -> tuple[list[GenerationRecord], _Lineage, list[SelfPlaySource]]:
+) -> tuple[list[GenerationRecord], _LoadedLineage, list[SelfPlaySource]]:
     records: list[GenerationRecord] = []
-    history: list[SelfPlaySource] = []
+    sources: list[SelfPlaySource] = []
     lineage = _Lineage(
         resolved.initial_actor.artifact_ref,
         resolved.initial_checkpoint.artifact_ref,
@@ -264,14 +268,28 @@ def _resume_prefix(
     )
     for generation in recorded_generations(base):
         record, lineage = _resume_generation(
-            base, resolved, locations, history, lineage, generation
+            base, resolved, locations, sources, lineage, generation
         )
         records.append(record)
+    if not records:
+        return (
+            records,
+            _LoadedLineage(
+                resolved.initial_actor,
+                resolved.initial_checkpoint,
+                resolved.initial_checkpoint,
+            ),
+            sources,
+        )
     actor = open_actor(locations[lineage.incumbent_actor["payload_sha256"]])
     checkpoint = open_model_checkpoint(
         locations[lineage.incumbent_checkpoint["payload_sha256"]]
     )
-    parent = open_model_checkpoint(locations[lineage.challenger_parent["payload_sha256"]])
+    parent = (
+        checkpoint
+        if lineage.challenger_parent == lineage.incumbent_checkpoint
+        else open_model_checkpoint(locations[lineage.challenger_parent["payload_sha256"]])
+    )
     if (
         actor.artifact_ref != lineage.incumbent_actor
         or checkpoint.artifact_ref != lineage.incumbent_checkpoint
@@ -280,7 +298,7 @@ def _resume_prefix(
         raise ValueError(
             "current loop lineage artifacts are unavailable or incompatible"
         )
-    return records, lineage, history
+    return records, _LoadedLineage(actor, checkpoint, parent), sources
 
 
 def _project_generation(
@@ -307,6 +325,7 @@ def _project_generation(
 def _rebuild_projection(
     resolved: ResolvedLoop,
     records: list[GenerationRecord],
+    sources: list[SelfPlaySource],
     settings: _ExecutionSettings,
     train_row_cache: dict[str, int],
 ) -> None:
@@ -316,11 +335,7 @@ def _rebuild_projection(
 
     def emit(writer: Any) -> None:
         history: list[SelfPlaySource] = []
-        for record in records:
-            generation = record.manifest["loop"]["generation_index"]
-            source = open_self_play_source(
-                generation_directory(settings.base, generation) / "self-play"
-            )
+        for record, source in zip(records, sources, strict=True):
             _push_replay(history, source, resolved)
             _project_generation(writer, resolved, record, history, train_row_cache, elo)
 
@@ -335,15 +350,11 @@ def _prepare_generation_data(
     generation_path: Path,
     resolved: ResolvedLoop,
     generation: int,
-    lineage: _Lineage,
+    incumbent: PublishedActor,
     settings: _ExecutionSettings,
-    locations: dict[str, Path],
     history: list[SelfPlaySource],
-) -> tuple[PreparedCache, PublishedActor, LearnerCheckpoint | WeightsCheckpoint]:
-    """Publish or reuse the incumbent's self-play and prepare the training window."""
-    incumbent = open_actor(locations[lineage.incumbent_actor["payload_sha256"]])
-    parent = open_model_checkpoint(locations[lineage.challenger_parent["payload_sha256"]])
-    request = self_play_request(resolved, generation, lineage.incumbent_actor)
+) -> PreparedCache:
+    request = self_play_request(resolved, generation, incumbent.artifact_ref)
     path = generation_path / "self-play"
     source = _reopen_published(
         path, open_self_play_source, lambda item: _self_play_belongs(item, request)
@@ -374,8 +385,7 @@ def _prepare_generation_data(
             replace_file(settings.base / "halt.json", canonical_json_bytes(halt))
             raise ValueError(f"self-play loop halted at generation {generation}: cap rate")
     _push_replay(history, source, resolved)
-    cache = _prepare_window(resolved, history, settings)
-    return cache, incumbent, parent
+    return _prepare_window(resolved, history, settings)
 
 
 def _prepare_window(
@@ -398,7 +408,6 @@ def _train_challenger(
     resolved: ResolvedLoop,
     generation: int,
     history: list[SelfPlaySource],
-    lineage: _Lineage,
     parent: LearnerCheckpoint | WeightsCheckpoint,
     cache: PreparedCache,
     settings: _ExecutionSettings,
@@ -412,7 +421,7 @@ def _train_challenger(
             **challenger_training_settings(resolved, generation),
             "initialization": {
                 "kind": "warm_start",
-                "checkpoint": lineage.challenger_parent,
+                "checkpoint": parent.artifact_ref,
             },
         }
     )
@@ -445,17 +454,13 @@ def _record_value_means(
     generation_path: Path,
     resolved: ResolvedLoop,
     history: list[SelfPlaySource],
+    bank: SelfPlaySource,
     challenger: LearnerCheckpoint,
     cache: PreparedCache,
     settings: _ExecutionSettings,
 ) -> None:
-    """Record the challenger's mean side-to-move value on the bank and the newest source.
-
-    The bank is generation 0's self-play, fixed for the whole loop, so its series tracks
-    the value head's drift across generations; the newest source is the one this
-    generation's incumbent generated. Both use the eligible MAIN training rows.
-    The bank's rows come from generation 0's own training cache, whose composition is
-    known to prepare and which that generation already built.
+    """Challenger's mean side-to-move value on eligible MAIN rows of the fixed bank (generation 0)
+    and the newest source.
     """
     path = generation_path / "training" / _VALUE_MEANS
     try:
@@ -473,12 +478,13 @@ def _record_value_means(
 
     newest = history[-1]
     newest_mean = measure(newest, cache, len(_training_sources(resolved, history)) - 1)
-    bank_path = generation_directory(settings.base, 0) / "self-play"
     bank_mean = newest_mean
-    if newest.root != bank_path:
-        bank = open_self_play_source(bank_path)
-        bank_mean = measure(bank, _prepare_window(resolved, [bank], settings),
-                            len(_training_sources(resolved, [bank])) - 1)
+    if newest.root != bank.root:
+        bank_mean = measure(
+            bank,
+            _prepare_window(resolved, [bank], settings),
+            len(_training_sources(resolved, [bank])) - 1,
+        )
     evidence = {
         "checkpoint": challenger.artifact_ref,
         "bank": bank_mean,
@@ -488,7 +494,6 @@ def _record_value_means(
 
 
 def _value_mean_scalars(generation_path: Path) -> dict[str, float]:
-    """Projected value means; a generation recorded without them projects none."""
     try:
         evidence = json.loads((generation_path / "training" / _VALUE_MEANS).read_bytes())
     except FileNotFoundError:
@@ -503,29 +508,34 @@ def _value_mean_scalars(generation_path: Path) -> dict[str, float]:
 def _run_generation(
     resolved: ResolvedLoop,
     generation: int,
-    lineage: _Lineage,
+    lineage: _LoadedLineage,
     settings: _ExecutionSettings,
     locations: dict[str, Path],
     history: list[SelfPlaySource],
+    bank_source: SelfPlaySource | None,
     train_row_cache: dict[str, int],
     published: list[GenerationRecord],
-) -> tuple[GenerationRecord, _Lineage]:
+) -> tuple[GenerationRecord, _LoadedLineage, SelfPlaySource]:
     loop = resolved.definition
     generation_path = generation_directory(settings.base, generation)
     generation_path.mkdir(parents=True, exist_ok=True)
-    cache, incumbent_actor, parent = _prepare_generation_data(
-        generation_path, resolved, generation, lineage, settings, locations, history
+    incumbent_actor = lineage.incumbent_actor
+    incumbent_checkpoint = lineage.incumbent_checkpoint
+    parent = lineage.challenger_parent
+    cache = _prepare_generation_data(
+        generation_path, resolved, generation, incumbent_actor, settings, history
     )
     self_play = history[-1]
+    bank = self_play if bank_source is None else bank_source
     run, checkpoint, challenger_actor = _train_challenger(
-        generation_path, resolved, generation, history, lineage, parent, cache, settings
+        generation_path, resolved, generation, history, parent, cache, settings
     )
-    _record_value_means(generation_path, resolved, history, checkpoint, cache, settings)
+    _record_value_means(generation_path, resolved, history, bank, checkpoint, cache, settings)
     locations[checkpoint.artifact_ref["payload_sha256"]] = checkpoint.root
     locations[challenger_actor.artifact_ref["payload_sha256"]] = challenger_actor.root
     incumbent = {
-        "actor": lineage.incumbent_actor,
-        "checkpoint": lineage.incumbent_checkpoint,
+        "actor": incumbent_actor.artifact_ref,
+        "checkpoint": incumbent_checkpoint.artifact_ref,
     }
     trained = {
         "actor": challenger_actor.artifact_ref,
@@ -533,7 +543,9 @@ def _run_generation(
     }
     if loop["arena"]["mode"] == "monitor":
         arena, gate, decision = None, None, "advance"
-        resulting, next_parent = trained, checkpoint.artifact_ref
+        resulting = trained
+        next_incumbent_actor, next_incumbent_checkpoint = challenger_actor, checkpoint
+        next_parent_checkpoint = checkpoint
     else:
         request = arena_request(resolved, generation)
         games = run_arena(
@@ -548,13 +560,17 @@ def _run_generation(
             games.pair_scores(),
             alpha=loop["arena"]["gate"]["alpha"],
         )
-        resulting = trained if decision == "promote" else incumbent
+        promoted = decision == "promote"
+        resulting = trained if promoted else incumbent
+        next_incumbent_actor = challenger_actor if promoted else incumbent_actor
+        next_incumbent_checkpoint = checkpoint if promoted else incumbent_checkpoint
         # A rejected challenger at or above parity keeps its sub-threshold gains.
-        next_parent = (
-            checkpoint.artifact_ref
-            if decision == "promote" or gate["sample_mean"] >= 0.5
-            else lineage.incumbent_checkpoint
+        next_parent_checkpoint = (
+            checkpoint
+            if promoted or gate["sample_mean"] >= PARITY_SCORE
+            else incumbent_checkpoint
         )
+    next_parent = next_parent_checkpoint.artifact_ref
     record = publish_generation_record(
         {
             "artifact_contract": GENERATION_RECORD_CONTRACT,
@@ -573,7 +589,7 @@ def _run_generation(
                 "prepared_cache_key": cache.cache_key,
             },
             "challenger": {
-                "parent_checkpoint": lineage.challenger_parent,
+                "parent_checkpoint": parent.artifact_ref,
                 "training_identity": training_identity(run),
                 "checkpoint": checkpoint.artifact_ref,
                 "actor": challenger_actor.artifact_ref,
@@ -593,11 +609,14 @@ def _run_generation(
             writer, resolved, record, history, train_row_cache, elo
         ),
     )
-    return record, _Lineage(resulting["actor"], resulting["checkpoint"], next_parent)
+    return (
+        record,
+        _LoadedLineage(next_incumbent_actor, next_incumbent_checkpoint, next_parent_checkpoint),
+        bank,
+    )
 
 
 def _halt_on_regression(base: Path, identity: str) -> None:
-    """Stop a monitored loop at a generation boundary once a regression is published."""
     for monitor in monitor_records(base, identity):
         if monitor.manifest["verdict"] == "regressed":
             reference = monitor.manifest["reference"]
@@ -618,7 +637,7 @@ def run_self_play_loop(
     device_type: str = "cpu",
     data_workers: int = 0,
 ) -> list[GenerationRecord]:
-    """Resolve, preflight, execute, and resume to the requested generation target."""
+    """Resolve, preflight, run and resume to the generation target."""
     closed(request, {"loop", "execution"}, "self-play loop request")
     execution = request["execution"]
     closed(
@@ -677,20 +696,23 @@ def run_self_play_loop(
         raise ValueError(
             f"self-play loop halted at generation {halt['generation']}: {halt['reason']}"
         )
-    records, lineage, history = _resume_prefix(base, resolved, locations)
+    records, lineage, sources = _resume_prefix(base, resolved, locations)
+    history = sources[-resolved.definition["replay_window_generations"] :]
+    bank_source = sources[0] if sources else None
     train_row_cache: dict[str, int] = {}
-    _rebuild_projection(resolved, records, settings, train_row_cache)
+    _rebuild_projection(resolved, records, sources, settings, train_row_cache)
     monitored = resolved.definition["arena"]["mode"] == "monitor"
     for generation in range(len(records), resolved.generation_bound):
         if monitored:
             _halt_on_regression(base, resolved.identity)
-        record, lineage = _run_generation(
+        record, lineage, bank_source = _run_generation(
             resolved,
             generation,
             lineage,
             settings,
             locations,
             history,
+            bank_source,
             train_row_cache,
             records,
         )

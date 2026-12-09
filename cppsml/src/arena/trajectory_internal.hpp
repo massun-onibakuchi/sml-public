@@ -11,9 +11,6 @@
 
 namespace cppsml {
 
-// One recorded raw decision: the decision, the view its policy was evaluated on, the
-// choices it sampled from with their `action_tree`, and the sampled choice with its
-// behavior log-probability.
 struct RecordedDecision {
     const Decision& decision;
     const PlayerView& view;
@@ -23,14 +20,12 @@ struct RecordedDecision {
     double log_probability{};
 };
 
-// Appends recorded decisions to their seat's `ArenaTrajectory`, owning the feature
-// extraction scratch. One recorder per thread.
+// Owns feature-extraction scratch; one per thread.
 class TrajectoryRecorder {
 public:
     explicit TrajectoryRecorder(const Catalog& catalog) : catalog_(catalog) {}
 
-    // `privileged` adds the privileged view: the decision's state revealed.
-    void append(const RecordedDecision& recorded, bool privileged, ArenaTrajectory& rows);
+    void append(const RecordedDecision& recorded, ArenaTrajectory& rows);
 
 private:
     void append_game_facts(

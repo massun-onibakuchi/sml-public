@@ -1,89 +1,13 @@
 #include "cppsml/bindings/core.hpp"
 
-#include "cppsml/common/contracts.hpp"
-#include "splendor/seed.hpp"
 #include "cppsml/eat/features.hpp"
 #include "splendor/catalog.hpp"
 #include "cppsml/common/game.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace cppsml::bindings {
-
-std::uint64_t derive_seed(
-    const std::uint64_t root,
-    const std::string& domain,
-    const std::vector<std::uint64_t>& coordinates) {
-    return derive64(root, domain, coordinates);
-}
-
-std::string game_contract() {
-    return std::string(kGameContract);
-}
-
-std::string catalog_contract() {
-    return std::string(kCatalogContract);
-}
-
-std::string eat_feature_contract() {
-    return std::string(kEatFeatureContract);
-}
-
-std::string staged_action_contract() {
-    return std::string(kStagedActionContract);
-}
-
-std::string eat_model_contract() {
-    return std::string(kEatModelContract);
-}
-
-std::string eat_onnx_interface_contract() {
-    return std::string(kEatOnnxInterfaceContract);
-}
-
-std::string seed_contract() {
-    return std::string(kSeedContract);
-}
-
-std::string puct_contract() {
-    return std::string(kPuctContract);
-}
-
-std::string gumbel_contract() {
-    return std::string(kGumbelContract);
-}
-
-std::string raw_policy_contract() {
-    return std::string(kRawPolicyContract);
-}
-
-std::string search_policy_contract() {
-    return std::string(kSearchPolicyContract);
-}
-
-std::string random_policy_contract() {
-    return std::string(kRandomPolicyContract);
-}
-
-std::string teacher_policy_contract() {
-    return std::string(kTeacherPolicyContract);
-}
-
-std::string point_rush_policy_contract() {
-    return std::string(kPointRushPolicyContract);
-}
-
-std::string reserve_anchor_policy_contract() {
-    return std::string(kReserveAnchorPolicyContract);
-}
-
-std::string opponent_denial_policy_contract() {
-    return std::string(kOpponentDenialPolicyContract);
-}
-
-std::string catalog_sha256() {
-    return std::string(kCatalogPayloadSha256);
-}
 
 std::vector<NamedIndex> eat_layout() {
     return {
@@ -167,12 +91,10 @@ std::vector<EatReferenceRangeSpec> eat_reference_ranges() {
     return ranges;
 }
 
-std::vector<float> eat_pool_card_tokens(const std::string& catalog_path) {
-    const EatPoolCardTokens& table = cppsml::eat_pool_card_tokens(Catalog::load(catalog_path));
-    std::vector<float> flat;
-    flat.reserve(kCardCount * kEatEntityWidth);
-    for (const auto& row : table) flat.insert(flat.end(), row.begin(), row.end());
-    return flat;
+void write_eat_pool_card_tokens(const std::string& catalog_path, float* out) {
+    const Catalog catalog = Catalog::load(catalog_path);
+    const EatPoolCardTokens& table = cppsml::eat_pool_card_tokens(catalog);
+    for (const auto& row : table) out = std::copy(row.begin(), row.end(), out);
 }
 
 }  // namespace cppsml::bindings

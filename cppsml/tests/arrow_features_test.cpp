@@ -29,12 +29,8 @@ using OwnedStream = std::unique_ptr<ArrowArrayStream, StreamDeleter>;
 
 }  // namespace
 
-// Regression test for the bulk-append offset bug: bulk-copying every
-// candidate's floats before finishing any list element collapses every
-// offset onto the last element, so only the outer `[B, K, width]` shape
-// (checked by FeaturesTest) does not exercise the defect. This asserts the
-// nested per-candidate/per-reference list lengths the Arrow stream must
-// preserve.
+// Bulk-copying before finishing list elements collapses offsets onto the last one; check nested
+// per-element lengths, not just `[B, K, width]`.
 TEST(ArrowFeaturesTest, CandidateAndReferenceListsPreservePerElementWidth) {
     using namespace cppsml;
 
@@ -131,17 +127,14 @@ TEST(ArrowFeaturesTest, CandidateAndReferenceListsPreservePerElementWidth) {
     schema.release(&schema);
 }
 
-// The Arrow extractor writes rows straight into shared buffers from concurrent row
-// chunks, so bitmap bytes, offsets and candidate merges meet at chunk, thread and batch
-// boundaries. Every row must still equal the row extractor's output, and each input batch
-// must yield one output batch of its rows.
+// Concurrent chunks meet at chunk, thread and batch boundaries; rows must match row extraction,
+// one output batch per input batch.
 TEST(ArrowFeaturesTest, MultiBatchStreamMatchesRowExtraction) {
     using namespace cppsml;
 
     constexpr std::uint64_t kExecutionRoot = 4242;
     constexpr std::uint32_t max_game_plies = 120;
-    // Groups [0, 1) and [1, 10): a small batch, then one past a single worker's
-    // row floor with a ragged final chunk.
+    // A small batch, then one past a worker's row floor with a ragged final chunk.
     constexpr std::array<GroupWindow, 2> kWindows{{{0, 1}, {1, 9}}};
     const std::string catalog_path =
         std::string(CPPSML_CATALOG);

@@ -98,8 +98,7 @@ def test_a_human_plays_reviews_and_exports_a_game(page) -> None:
 
     expect(page.locator('[data-testid^="log-"]')).to_have_count(2, timeout=_TIMEOUT_MS)
     expect(by("turn")).to_have_text(_YOUR_TURN, timeout=_TIMEOUT_MS)
-    # The graph follows the model's estimate, and the human's move shows how much it
-    # changed it: pondered value before, the model's own search after.
+    # The human's move shows its change: pondered value before, own search after.
     expect(by("win-estimate")).to_have_text(re.compile(r"^\d+%$"))
     expect(page.locator('[data-testid^="reaction-"]').first).to_have_text(
         re.compile(r"^ [+−±]\d+\.\d%$")
@@ -123,8 +122,7 @@ def test_a_human_plays_reviews_and_exports_a_game(page) -> None:
     )
     assert shown == sorted(shown, reverse=True)
 
-    # A deck offers a face-down reservation; the drawn card is shown to its owner
-    # only and the log names just its tier.
+    # A blind reservation shows the card to its owner only; the log names its tier.
     for tier in (1, 2, 3):
         expect(by(f"deck-{tier}")).to_be_enabled()
     by("deck-2").click()
@@ -148,8 +146,7 @@ def test_a_human_plays_reviews_and_exports_a_game(page) -> None:
 
     by("btn-pause").click()
     expect(by("status")).to_have_text("Paused")
-    # The log numbers moves by the position they lead to, as review does: the newest
-    # move is the last position, the setup is position 0.
+    # Moves are numbered by resulting position; the setup is 0.
     last = len(_state(page)["history"]) - 1
     expect(page.locator(".log li .position").first).to_have_text(f"{last}.")
     by("position-start").click()
@@ -164,7 +161,7 @@ def test_a_human_plays_reviews_and_exports_a_game(page) -> None:
     by("btn-forward").click()
     expect(by("review-label")).to_have_text(re.compile(r"Reviewing position 1 / \d+"))
     by("btn-live").click()
-    # Three gems, the visible reservation's gold and the blind reservation's gold.
+    # Three gems plus two reservations' gold.
     expect(by("p0-token-total")).to_have_text("5 / 10")
     by("btn-pause").click()
     expect(by("status")).to_have_text("Running")
@@ -233,9 +230,26 @@ def test_two_humans_share_the_board_from_their_own_seats(page) -> None:
     _take_three(page)
     by("btn-confirm").click()
     expect(by("turn")).to_have_text(re.compile(r"^Human 2's turn"), timeout=_TIMEOUT_MS)
-    assert _state(page)["perspective"] == 0  # the server's default seat stays the first human's
+    assert _state(page)["perspective"] == 0  # default seat stays the first human's
     expect(by("p1-token-total")).to_have_text("0 / 10")
     _take_three(page)
     by("btn-confirm").click()
     expect(by("turn")).to_have_text(re.compile(r"^Human 1's turn"), timeout=_TIMEOUT_MS)
     expect(by("p1-token-total")).to_have_text("3 / 10")
+
+    by("btn-copy-json").click()
+    expect(by("toast")).to_have_text("Copied the JSON log.")
+    copied = json.loads(page.evaluate("navigator.clipboard.readText()"))
+
+    page.evaluate("""() => {
+        navigator.clipboard.write = async () => { throw new DOMException("denied", "NotAllowedError"); };
+    }""")
+    by("btn-copy-json").click()
+    expect(by("toast")).to_contain_text("Use the .json download instead")
+
+    with page.expect_download() as download:
+        by("dl-json").click()
+    with open(download.value.path(), encoding="utf-8") as stream:
+        exported = json.load(stream)
+    assert copied["game_id"] == exported["game_id"]
+    assert copied["steps"] == exported["steps"]

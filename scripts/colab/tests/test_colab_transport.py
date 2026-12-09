@@ -1,5 +1,3 @@
-"""Transport integrity and capability contracts; no live Cloud Storage calls."""
-
 from __future__ import annotations
 
 import hashlib
@@ -27,9 +25,21 @@ def _module():
 transport = _module()
 
 
-class FakeGcloud:
-    """Records argv and answers from a queue of canned stdout values."""
+@pytest.fixture(autouse=True)
+def configured_bucket(monkeypatch):
+    monkeypatch.setattr(transport, "_BUCKET", "sml-example-bucket")
 
+
+def test_storage_requires_explicit_bucket_configuration(monkeypatch):
+    monkeypatch.setattr(transport, "_BUCKET", "")
+    monkeypatch.setattr(transport.subprocess, "run", lambda *args, **kwargs: pytest.fail("network call"))
+    with pytest.raises(transport.TransportError, match="SML_GCS_BUCKET"):
+        transport._run(["storage", "ls"])
+    with pytest.raises(transport.TransportError, match="SML_GCS_BUCKET"):
+        transport.grant_get("inputs/payload", duration="60s")
+
+
+class FakeGcloud:
     def __init__(self, responses: Sequence[str] | None = None) -> None:
         self._responses = list(responses or [])
         self.calls: list[list[str]] = []
@@ -54,12 +64,12 @@ def test_valid_keys_are_accepted(key: str) -> None:
 @pytest.mark.parametrize(
     "key",
     [
-        "/runs/r00/outputs.tar.zst",  # leading separator: empty first component
-        "runs//outputs.tar.zst",  # empty interior component
-        "runs/../../etc/passwd",  # traversal
-        "runs/r00/",  # empty trailing component
+        "/runs/r00/outputs.tar.zst",
+        "runs//outputs.tar.zst",
+        "runs/../../etc/passwd",
+        "runs/r00/",
         "-runs/r00",  # would be read as a gcloud flag
-        "runs/r00 C/outputs",  # whitespace
+        "runs/r00 C/outputs",
         "",
     ],
 )
@@ -94,7 +104,6 @@ def signing_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "token_uri": "https://oauth2.googleapis.com/token",
     }))
     monkeypatch.setattr(transport, "_KEY_FILE", str(path))
-    monkeypatch.setattr(transport, "_BUCKET", "sml-example-bucket")
     return private.public_key()
 
 
@@ -156,6 +165,32 @@ def test_stage_rejects_appledouble_members_before_upload(
     assert fake.calls == []
 
 
+def test_stage_verifies_uploaded_object_presence_and_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "payload.bin"
+    source.write_bytes(b"archive-bytes")
+    digest = hashlib.sha256(b"archive-bytes").hexdigest()
+
+    def ok_run(args: Sequence[str]) -> str:
+        if args[1] == "objects":
+            return json.dumps({"size": len(b"archive-bytes"), "custom_fields": {"sha256": digest}})
+        return ""
+
+    monkeypatch.setattr(transport, "_run", ok_run)
+    staged = transport.stage(source, "inputs/payload.bin")
+    assert staged.sha256 == digest
+
+    def missing_after_cp(args: Sequence[str]) -> str:
+        if args[1] == "objects":
+            raise transport.TransportError("not found", output="not found: 404")
+        return ""
+
+    monkeypatch.setattr(transport, "_run", missing_after_cp)
+    with pytest.raises(transport.TransportError, match="not verified after upload"):
+        transport.stage(source, "inputs/payload.bin")
+
+
 def test_fetch_rejects_a_declared_digest_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -172,8 +207,6 @@ def test_fetch_rejects_a_declared_digest_mismatch(
 
     with pytest.raises(transport.TransportError, match="digest mismatch"):
         transport.fetch("inputs/payload.bin", destination)
-    # A file that failed verification must not be left behind for a consumer
-    # to pick up.
     assert not destination.exists()
 
 
@@ -209,8 +242,7 @@ def test_exists_is_false_when_the_object_is_absent(monkeypatch: pytest.MonkeyPat
 
 
 def test_describe_propagates_a_non_not_found_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Auth/billing/network failures must never look like absence: that would
-    # make the runner re-run an already-published unit on paid hardware.
+    # False absence triggers paid reruns of published units.
     def run(args: Sequence[str]) -> str:
         raise transport.TransportError(
             "gcloud storage objects failed (exit 1): billing",
@@ -225,6 +257,31 @@ def test_describe_propagates_a_non_not_found_failure(monkeypatch: pytest.MonkeyP
         transport.exists("runs/r00/C/outputs.tar.zst")
 
 
+@pytest.mark.parametrize("configured", [False, True])
+def test_gcloud_transfer_uses_path_or_configuration(tmp_path, monkeypatch, configured):
+    executable = tmp_path / ("alternate-gcloud" if configured else "gcloud")
+    executable.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) if not configured else "")
+    monkeypatch.delenv("SML_GCLOUD", raising=False)
+    if configured:
+        monkeypatch.setenv("SML_GCLOUD", str(executable))
+    assert transport._run(["storage", "objects", "describe", "gs://bucket/x"]).splitlines() == [
+        "--quiet", "storage", "objects", "describe", "gs://bucket/x",
+    ]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_gcloud_missing_executable_has_actionable_error(tmp_path, monkeypatch, configured):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("SML_GCLOUD", raising=False)
+    if configured:
+        monkeypatch.setenv("SML_GCLOUD", str(tmp_path / "absent"))
+    with pytest.raises(transport.TransportError, match="not executable" if configured else "add it to PATH"):
+        transport._run(["storage", "objects", "describe", "gs://bucket/x"])
+
+
 def test_run_attaches_the_raw_failure_output_to_the_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_subprocess_run(args: list[str], **kwargs: object) -> object:
         return type(
@@ -233,6 +290,7 @@ def test_run_attaches_the_raw_failure_output_to_the_error(monkeypatch: pytest.Mo
             {"returncode": 1, "stdout": "", "stderr": "ERROR: (gcloud.storage.objects.describe) not found: 404.\n"},
         )()
 
+    monkeypatch.setattr(transport, "_gcloud", lambda: "gcloud")
     monkeypatch.setattr(transport.subprocess, "run", fake_subprocess_run)
 
     with pytest.raises(transport.TransportError) as excinfo:
@@ -250,6 +308,7 @@ def test_run_retries_a_lapsed_account_and_nothing_else(monkeypatch: pytest.Monke
         return type("Result", (), {"returncode": code, "stdout": "ok" if code == 0 else "",
                                    "stderr": stderr})()
 
+    monkeypatch.setattr(transport, "_gcloud", lambda: "gcloud")
     monkeypatch.setattr(transport.subprocess, "run", fake_subprocess_run)
     monkeypatch.setattr(transport.time, "sleep", lambda seconds: None)
 

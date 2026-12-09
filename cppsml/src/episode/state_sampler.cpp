@@ -4,7 +4,7 @@
 #include "splendor/seed.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/common/categorical.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 #include "cppsml/common/partition.hpp"
 
@@ -29,7 +29,11 @@ std::vector<double> draw_weights(const std::vector<Item>& items) {
 }
 
 std::uint16_t leader_prestige(const State& state) {
-    return std::max(state.players[0].prestige, state.players[1].prestige);
+    std::uint16_t best = 0;
+    for (std::uint8_t seat = 0; seat < state.player_count; ++seat) {
+        best = std::max(best, state.players[seat].prestige);
+    }
+    return best;
 }
 
 std::optional<SampledState> sample_trajectory(
@@ -67,12 +71,11 @@ std::optional<SampledState> sample_trajectory(
     std::optional<SampledState> chosen;
     for (;;) {
         const State& state = decision.state;
-        // The sampler plays the complete world; its rule policies see only their seat.
         const std::vector<TurnChoice> choices =
             decision_choices(decision, max_game_plies, catalog);
         if (decision.phase == DecisionPhase::Main) {
-            // Leader prestige never decreases, so a trajectory past the stratum ceiling or
-            // the ply bound can no longer produce an eligible state.
+            // Leader prestige never decreases, so past the ceiling or ply bound nothing becomes
+            // eligible.
             if (state.game_ply > config.max_start_ply
                 || leader_prestige(state) > stratum.max_leader_prestige) {
                 break;

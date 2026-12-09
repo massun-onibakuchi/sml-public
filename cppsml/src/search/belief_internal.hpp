@@ -3,64 +3,69 @@
 #include "draw_internal.hpp"
 #include "tree_internal.hpp"
 
+#include "cppsml/search/search.hpp"
+
 #include <cstdint>
+#include <span>
 #include <vector>
 
-// The hidden identities one simulation's world assigns, and how they are drawn
-// (docs/specs/search.md, "Beliefs"). A world is its public decision plus these cards.
+// Hidden identities of one simulation's world (docs/specs/search.md#hidden-worlds).
 namespace cppsml::internal {
 
 struct HiddenCard {
     std::uint8_t seat{};
     std::uint8_t slot{};
     std::uint16_t card{};
-    // The root seat's own concealed card, held at its true identity by root simulations.
+    // Root seat's own card, true identity in root simulations.
     bool fixed{};
 };
 using Allocation = std::vector<HiddenCard>;
 
-// `seat`'s concealed identities in its view `view`, each fixed, written over `secrets`.
 void own_secrets(const Decision& view, std::uint8_t seat, Allocation& secrets);
 
 SeatType seat_type(const Allocation& allocation, std::uint8_t seat);
 
 bool holds_fixed(const Allocation& allocation);
 
-// A root simulation's world, written over `allocation`: the root seat's `secrets`, and
-// every other concealed card drawn from the root seat's belief -- uniformly without
-// replacement from the tier's unknown cards the root cannot place, in seat then slot
-// order, each card with the next of `draws`.
+// Others' concealed cards drawn without replacement in seat/slot order from unplaceable tier
+// cards, weighted by `belief`, uniform if none or all zero.
 void draw_root_world(
     const Decision& public_decision,
     const Allocation& secrets,
+    std::span<const ConcealedBelief> belief,
     const DrawCursor& draws,
     const Catalog& catalog,
     Allocation& allocation);
 
-// A model simulation's world, written over `allocation`: every concealed card drawn from
-// the public belief, the root seat's included. The root seat's joint identity is the one
-// at `quantile` in [0, 1) of its uniform enumeration (stratified across simulations);
-// every other card is drawn as `draw_root_world` draws them.
+// All concealed cards from the public belief; the root seat's joint identity at `quantile` in
+// [0, 1) of its uniform enumeration, the rest as `draw_root_world`.
 void draw_public_world(
     const Decision& public_decision,
     std::uint8_t root_seat,
     double quantile,
+    std::span<const ConcealedBelief> belief,
     const DrawCursor& draws,
     const Catalog& catalog,
     Allocation& allocation);
 
-// `seat`'s view of the world at `public_decision`, written over `view`: its own concealed
-// reserves carry their identities, which leave the unknown set.
+// Concealed reserves take identities from `type`.
 void seat_view(
     const Decision& public_decision,
     const SeatType& type,
     Decision& view);
 
-// The world's deck among `pool`, a tier's public unknown cards: those no hidden
-// identity of the world holds.
+// Named identities leave the unknown set; naming all makes the view omniscient.
+// When `clear_other_concealed` is true, revealed reserves of non-acting seats clear their
+// concealed flag so actor-trained networks evaluate them in-distribution.
+void world_view(
+    const Decision& public_decision,
+    const Allocation& allocation,
+    Decision& view,
+    bool clear_other_concealed = false);
+
+// `pool` minus the world's hidden identities.
 CardSet world_deck(CardSet pool, const Allocation& allocation);
 
-// The world after `seat` buys its concealed reserve in `slot`: the card is public.
 void reveal(Allocation& allocation, std::uint8_t seat, std::uint8_t slot);
 
 }  // namespace cppsml::internal

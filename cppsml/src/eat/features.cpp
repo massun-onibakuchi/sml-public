@@ -25,6 +25,24 @@ void extract_eat_features(
     extract_produced_eat_features(view, choices, catalog, row);
 }
 
+EatTargetIds eat_target_ids(const PlayerView& view, const Catalog& catalog) {
+    internal::EatEntityTokens entities;
+    internal::EatEntityMasks masks;
+    internal::EatUnknownCards unknown;
+    const auto refs = internal::build_eat_entities(view.state(), catalog, entities, masks, unknown, true);
+    EatTargetIds result;
+    result.fill(-1);
+    for (std::size_t id = 0; id < refs.card_reference.size(); ++id) {
+        const auto row = refs.card_reference[id];
+        if (row != kEatNullReference) result[row - kEatMarketRowBase] = static_cast<std::int16_t>(id);
+    }
+    for (std::size_t slot = 0; slot < refs.noble_reference.size(); ++slot) {
+        const auto row = refs.noble_reference[slot];
+        if (row != kEatNullReference) result[row - kEatMarketRowBase] = *view.state().noble_ids[slot];
+    }
+    return result;
+}
+
 const EatPoolCardTokens& eat_pool_card_tokens(const Catalog& catalog) {
     return internal::pool_card_tokens(catalog);
 }

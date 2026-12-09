@@ -1,15 +1,10 @@
-"""The action tree's stage laws on the packed `[B, K]` policy grid
-(extern/splendor-game/docs/specs/staged-actions.md#action-tree): the family law, each family's intent law and
-each intent's parameter law, every one a sum of the one joint law over the leaves. They give
-the model's policy law, the stage-wise regularizer Ω of the PPO update with its family
-prior, and per-row diagnostics.
+"""Action-tree stage laws (extern/splendor-game/docs/specs/staged-actions.md#action-tree) on the
+packed `[B, K]` grid: the policy law, PPO's stage regularizer and diagnostics.
 
 `Ω = c_F KL(P_F ‖ m_F) + c_G Σ_f sg[P_F(f)] KL(P(·|f) ‖ m(·|f)) + c_P Σ_g sg[π(g)] KL(r(·|g) ‖ m(·|g))`
 
-with `sg` a stop-gradient and `m` the declared stage reference, read per candidate from the
-native `stage_reference` columns. Its value is the chain-rule split of `KL(π ‖ m)`; its
-gradient drops the terms through which the joint KL (or the flat entropy) pays a node for
-its children's entropy. A CLEANUP decision is one family whose choices are its intents.
+`m` is the declared stage reference. Ω's value is `KL(π ‖ m)`; the stop-gradients drop the terms
+paying a node for its children's entropy. CLEANUP is one family of intents.
 """
 
 from __future__ import annotations
@@ -24,21 +19,23 @@ from torch import Tensor
 from splendor_game import ACTION_FAMILIES
 from splendor_ai.training.objective import masked_log_softmax
 
-# The families whose masses MAIN diagnostics report, by native code.
 MAIN_FAMILIES = ("take", "reserve", "buy")
 _FAMILY_COUNT = len(ACTION_FAMILIES)
 _STAGES = ("family", "intent", "parameter")
+_LEGAL_PATTERNS = np.array(
+    [[(mask >> 2) & 1, (mask >> 1) & 1, mask & 1] for mask in range(1, 8)],
+    dtype=np.float64,
+)
 
 
 @dataclass(frozen=True)
 class TreeGrid:
-    """One block's action tree on the packed `[B, K]` grid. Padding belongs to a dump group
-    of its own: family code `len(ACTION_FAMILIES)` and intent `K`."""
+    """Padding is its own group: family `len(ACTION_FAMILIES)`, intent `K`."""
 
-    family: Tensor  # [B, K] int64 `ActionFamily` codes
-    intent: Tensor  # [B, K] int64, dense within its row
-    null: Tensor  # [B, K] bool, the take of the empty gain
-    log_reference: Tensor  # [B, K, 3] float32 log m of family, intent | family, leaf | intent
+    family: Tensor  # [B, K] int64
+    intent: Tensor  # [B, K] int64, dense per row
+    null: Tensor  # [B, K] bool, empty-gain take
+    log_reference: Tensor  # [B, K, 3] float32 log m per stage
 
 
 def tree_grid(
@@ -48,9 +45,6 @@ def tree_grid(
     shape: tuple[int, int],
     device: torch.device,
 ) -> TreeGrid:
-    """The grid of flat per-candidate tree columns (`tree_family`, `tree_intent`,
-    `null_take`, `stage_reference`) for the candidates `gather`, placed at the flat grid
-    positions `pad_index` of a `shape` block."""
     batch, width = shape
     family = np.full(batch * width, _FAMILY_COUNT, dtype=np.int64)
     intent = np.full(batch * width, width, dtype=np.int64)
@@ -69,17 +63,13 @@ def tree_grid(
 
 
 def _wide(device: torch.device) -> torch.dtype:
-    """The precision of the law's and the prior's bookkeeping: float64, which the native
-    `write_law_logits` uses, except where the device has none (MPS)."""
+    """float64, except on MPS."""
     return torch.float32 if device.type == "mps" else torch.float64
 
 
 @torch.no_grad()
-def label_credit(logits: Tensor, masks: Tensor, tree: TreeGrid) -> Tensor:
-    """Per candidate, the staged law's label credit (docs/specs/model-training.md#policy-law):
-    its intent's `LSE_p s − max_p s` plus its family's `LSE_g u − max_g u` over the intents'
-    best scores `u`, so that the softmax of `logits − credit` is the staged law. Zero on
-    padding; in `_wide` precision, as the native `write_law_logits` computes it."""
+def _label_credit(logits: Tensor, masks: Tensor, tree: TreeGrid) -> Tensor:
+    """Label credit (docs/specs/model-training.md#policy-law); 0 on padding."""
     batch, width = logits.shape
     scores = torch.where(masks, logits.to(_wide(logits.device)), float("-inf"))
     best = torch.full(
@@ -101,12 +91,9 @@ def label_credit(logits: Tensor, masks: Tensor, tree: TreeGrid) -> Tensor:
 
 
 def law_log_policy(logits: Tensor, masks: Tensor, tree: TreeGrid, law: str) -> Tensor:
-    """The masked log-policy of the model's `law` over its leaf scores: the leaf softmax, or
-    the staged law, whose label credit is a constant of the backward pass (the Jacobian is
-    the leaf softmax's, evaluated on the staged law). Law logits round once from the wide
-    difference, as the native evaluator's do."""
+    """Masked log-policy; staged-law credit is a backward constant."""
     if law == "staged":
-        credit = label_credit(logits, masks, tree)
+        credit = _label_credit(logits, masks, tree)
         logits = (logits.to(credit.dtype) - credit).to(logits.dtype)
     elif law != "leaf":
         raise ValueError(f"unknown policy law: {law}")
@@ -114,8 +101,6 @@ def law_log_policy(logits: Tensor, masks: Tensor, tree: TreeGrid, law: str) -> T
 
 
 def _main_family_presence(masks: Tensor, tree: TreeGrid) -> tuple[Tensor, Tensor]:
-    """Per row, whether each MAIN family (take, reserve, buy) is legal, and whether the row
-    is a MAIN decision (its families are MAIN families)."""
     present = torch.zeros(
         (masks.shape[0], _FAMILY_COUNT + 1), dtype=torch.bool, device=masks.device
     ).scatter_(1, torch.where(masks, tree.family, _FAMILY_COUNT), True)[:, :_FAMILY_COUNT]
@@ -125,25 +110,36 @@ def _main_family_presence(masks: Tensor, tree: TreeGrid) -> tuple[Tensor, Tensor
 
 
 def fit_family_prior(family_mass: np.ndarray, legal: np.ndarray) -> np.ndarray:
-    """The family prior ρ over (take, reserve, buy) minimizing `mean_s KL(P_F(·|s) ‖ ρ|L_s)`,
-    ρ restricted to and renormalized over each row's legal families: the fixed point
-    `ρ(f) ∝ mean P_F(f|s) / mean(1{f ∈ L_s} / Σ_{L_s} ρ)`, from uniform.
-    `family_mass` rows sum to one over their legal families. A family legal in no row
-    enters no reference and gets 0."""
+    """Family prior ρ minimizing `mean_s KL(P_F(·|s) ‖ ρ|L_s)` over legal families `L_s`; 0 if never
+    legal. `family_mass` rows sum to one over legal families.
+    """
     mass = np.asarray(family_mass, dtype=np.float64)
-    allowed = np.asarray(legal, dtype=np.float64)
+    allowed = np.asarray(legal, dtype=bool)
     if mass.ndim != 2 or mass.shape != allowed.shape or mass.shape[1] != len(MAIN_FAMILIES):
         raise ValueError("family masses and legal families must be [rows, 3]")
-    if not (allowed.sum(1) > 0).all():
+    if len(mass) == 0:
         raise ValueError("every row needs a legal family")
+    bits = (
+        (allowed[:, 0].astype(np.uint8) << 2)
+        | (allowed[:, 1].astype(np.uint8) << 1)
+        | allowed[:, 2].astype(np.uint8)
+    )
+    counts = np.bincount(bits, minlength=8)
+    if counts[0] > 0:
+        raise ValueError("every row needs a legal family")
+    weights = counts[1:] / len(mass)
+    present = weights > 0
+    patterns = _LEGAL_PATTERNS[present]
+    pattern_weights = weights[present]
     seen = allowed.any(0)
     mean = mass.mean(0)
     if not (mean[seen] > 0).all():
         raise ValueError("a family legal somewhere needs mass for a marginal prior")
     prior = seen / seen.sum()
     for _ in range(10_000):
+        denom = (pattern_weights[:, None] * patterns / (patterns @ prior)[:, None]).sum(0)
         updated = np.zeros_like(prior)
-        updated[seen] = mean[seen] / (allowed / (allowed @ prior)[:, None]).mean(0)[seen]
+        updated[seen] = mean[seen] / denom[seen]
         updated /= updated.sum()
         if np.abs(updated - prior).max() < 1e-12:
             return updated
@@ -152,8 +148,6 @@ def fit_family_prior(family_mass: np.ndarray, legal: np.ndarray) -> np.ndarray:
 
 
 def main_family_rows(logp: Tensor, masks: Tensor, tree: TreeGrid) -> tuple[Tensor, Tensor, Tensor]:
-    """Per row of a block: the MAIN family masses (take, reserve, buy), which of them are
-    legal, and whether the row is a MAIN decision."""
     laws = _laws(logp, masks, tree)
     codes = [ACTION_FAMILIES.index(name) for name in MAIN_FAMILIES]
     legal, main = _main_family_presence(masks, tree)
@@ -161,8 +155,6 @@ def main_family_rows(logp: Tensor, masks: Tensor, tree: TreeGrid) -> tuple[Tenso
 
 
 def with_family_prior(tree: TreeGrid, masks: Tensor, prior: np.ndarray) -> TreeGrid:
-    """The tree whose MAIN rows' family reference is `prior` (take, reserve, buy) restricted
-    to each row's legal families; other rows keep theirs."""
     legal, main = _main_family_presence(masks, tree)
     wide = _wide(masks.device)
     log_prior = torch.zeros(_FAMILY_COUNT + 1, dtype=wide, device=masks.device)
@@ -177,10 +169,7 @@ def with_family_prior(tree: TreeGrid, masks: Tensor, prior: np.ndarray) -> TreeG
 
 
 def _group_log_mass(logp: Tensor, masks: Tensor, index: Tensor, groups: int) -> Tensor:
-    """Per row, `log Σ exp(logp)` over each of `groups` groups (`index` per candidate);
-    `-inf` for a group without legal members. The peak only stabilizes the sum, so it
-    carries no gradient; a present group's shifted sum is at least one (its peak member),
-    so clamping at one only keeps an empty group's gradient finite."""
+    """Per-row `log Σ exp` per group; `-inf` if empty, with finite gradient."""
     peak = torch.full(
         (logp.shape[0], groups), float("-inf"), dtype=logp.dtype, device=logp.device
     ).scatter_reduce(1, index, logp.detach(), reduce="amax", include_self=True)
@@ -190,24 +179,22 @@ def _group_log_mass(logp: Tensor, masks: Tensor, index: Tensor, groups: int) -> 
 
 
 def _first_member(index: Tensor, values: Tensor, groups: int, fill: float | int) -> Tensor:
-    """Per row, each group's value read from its members (every member holds the same)."""
     out = torch.full((index.shape[0], groups), fill, dtype=values.dtype, device=values.device)
     return out.scatter(1, index, values)
 
 
 @dataclass(frozen=True)
 class _Laws:
-    """A block's stage laws in log space and the reference of each group."""
 
-    family: Tensor  # [B, F] log P_F; -inf for an absent family
-    intent: Tensor  # [B, K] log π(g); -inf for an unused slot
-    intent_family: Tensor  # [B, K] family code of each intent slot (F when unused)
-    conditional: Tensor  # [B, K] log P(g | f); -inf for an unused slot
-    parameter: Tensor  # [B, K] log r(p | g) per candidate; -inf on padding
+    family: Tensor  # [B, F] log P_F
+    intent: Tensor  # [B, K] log π(g)
+    intent_family: Tensor  # [B, K] family code, F if unused
+    conditional: Tensor  # [B, K] log P(g | f)
+    parameter: Tensor  # [B, K] log r(p | g)
     reference_family: Tensor  # [B, F] log m_F
     reference_intent: Tensor  # [B, K] log m(g | f)
-    present_family: Tensor  # [B, F] bool
-    present_intent: Tensor  # [B, K] bool
+    present_family: Tensor
+    present_intent: Tensor
 
 
 def _laws(logp: Tensor, masks: Tensor, tree: TreeGrid) -> _Laws:
@@ -242,8 +229,6 @@ def _laws(logp: Tensor, masks: Tensor, tree: TreeGrid) -> _Laws:
 
 
 def _plogp_terms(log_mass: Tensor, log_reference: Tensor, present: Tensor, weight: Tensor) -> Tensor:
-    """Per row, `Σ weight · exp(log_mass) · (log_mass - log_reference)` over present groups.
-    An absent group's `-inf` never enters the product, so its gradient stays zero."""
     safe = torch.where(present, log_mass, 0.0)
     term = weight * safe.exp() * (safe - log_reference)
     return torch.where(present, term, 0.0).sum(-1)
@@ -252,11 +237,10 @@ def _plogp_terms(log_mass: Tensor, log_reference: Tensor, present: Tensor, weigh
 def stage_regularizer(
     logp: Tensor, masks: Tensor, tree: TreeGrid, coefficients: Mapping[str, float]
 ) -> Tensor:
-    """Per row, Ω with the stage `coefficients` (`family`, `intent`, `parameter`)."""
     laws = _laws(logp, masks, tree)
     ones = torch.ones_like(laws.family)
     family = _plogp_terms(laws.family, laws.reference_family, laws.present_family, ones)
-    # Each intent weighted by its family's detached mass: sg[P_F(f)] P(g | f).
+    # sg[P_F(f)] P(g | f)
     family_mass = laws.family.exp().detach()
     family_of_intent = torch.cat(
         (family_mass, torch.zeros_like(family_mass[:, :1])), dim=1
@@ -278,12 +262,9 @@ def stage_regularizer(
 
 @torch.no_grad()
 def tree_statistics(logp: Tensor, masks: Tensor, tree: TreeGrid) -> dict[str, Tensor]:
-    """Per row, in nats: each stage's conditional entropy (`H(F)`, `H(G | F)`, `H(P | G)`,
-    summing to `H(π)`) and KL to the reference (summing to `KL(π ‖ m)`); the heaviest
-    family's mass, the mass of each family's heaviest intent summed over families, and,
-    over intents with several parameters, the mass-weighted heaviest parameter
-    conditional (`top_parameter`, NaN without such an intent) with that mass
-    (`parameter_mass`); the masses of the MAIN families and of the null move."""
+    """Per row, in nats: stage entropies and KLs, top masses (`top_parameter` NaN without
+    multi-parameter intents), MAIN family and null masses.
+    """
     laws = _laws(logp, masks, tree)
     family_mass = laws.family.exp()
     intent_mass = laws.intent.exp()
@@ -334,7 +315,6 @@ __all__ = [
     "MAIN_FAMILIES",
     "TreeGrid",
     "fit_family_prior",
-    "label_credit",
     "law_log_policy",
     "main_family_rows",
     "stage_regularizer",

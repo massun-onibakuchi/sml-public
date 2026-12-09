@@ -1,9 +1,5 @@
-"""Asynchronous arena monitor for a self-play loop resolved in `monitor` arena mode.
-
-The loop publishes generations without playing an arena. This monitor, normally on a
-CPU host that sees the loop's run root, evaluates the newest unevaluated published
-actor against a ratcheting reference and publishes one immutable monitor record per
-evaluation. A published regression halts the loop at its next generation boundary.
+"""Asynchronous `monitor`-mode arena: rates the newest unevaluated published actor against a
+ratcheting reference.
 """
 
 from __future__ import annotations
@@ -16,7 +12,7 @@ from typing import Any, Mapping
 from splendor_ai.actors.published import PublishedActor, located_actor
 from splendor_ai.arena.play import run_arena
 from splendor_ai.arena.results import record_arena
-from splendor_ai.arena.statistics import MONITOR_MINIMUM_PAIRS, paired_t_interval
+from splendor_ai.arena.statistics import MONITOR_MINIMUM_PAIRS, PARITY_SCORE, paired_t_interval
 from splendor_ai.bindings import STANDARD_CATALOG
 from splendor_ai.loop.contracts import (
     ResolvedLoop,
@@ -41,9 +37,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _verdict(interval: Mapping[str, float]) -> str:
-    if interval["lower_bound"] > 0.5:
+    if interval["lower_bound"] > PARITY_SCORE:
         return "improved"
-    if interval["upper_bound"] < 0.5:
+    if interval["upper_bound"] < PARITY_SCORE:
         return "regressed"
     return "inconclusive"
 
@@ -51,7 +47,7 @@ def _verdict(interval: Mapping[str, float]) -> str:
 def _reference(
     resolved: ResolvedLoop, evaluated: list[MonitorRecord]
 ) -> tuple[dict[str, Any], int | None]:
-    """Replay the ratchet: the reference advances only to certified improvements."""
+    """The reference advances only to certified improvements."""
     reference: dict[str, Any] = dict(resolved.definition["initial_incumbent"])
     generation: int | None = None
     for record in evaluated:
@@ -163,12 +159,8 @@ def run_loop_monitor(
     parallel_workers: int | None = None,
     poll_seconds: float | None = None,
 ) -> list[MonitorRecord]:
-    """Evaluate the newest unevaluated generation; with polling, follow the loop.
-
-    Only generations below the requested bound — the preflighted horizon — are
-    evaluated. Without `poll_seconds` at most one evaluation runs. With it, the monitor
-    keeps evaluating the newest transferred generation, skipping intermediates it fell
-    behind on, until it publishes a regression or reaches the final generation.
+    """Evaluate generations below the preflighted bound: one, or with `poll_seconds` the newest
+    transferred until a regression or the final generation.
     """
     locations = {
         digest: Path(path).absolute() for digest, path in artifact_locations.items()
@@ -179,7 +171,7 @@ def run_loop_monitor(
     base = Path(run_root).absolute() / resolved.identity
     final = resolved.generation_bound - 1
     evaluated = monitor_records(base, resolved.identity)
-    # The projection is rebuildable from published records, even when none remain to run.
+    # Rebuildable even with nothing left to run.
     _project(base, resolved, evaluated)
     while not any(record.manifest["verdict"] == "regressed" for record in evaluated):
         last = evaluated[-1].generation if evaluated else -1

@@ -61,8 +61,7 @@ def test_pv_reader_rejects_foreign_game_rules(tmp_path):
     generate_supervised_source(request(), destination, catalog_path=CATALOG)
     path = destination / "manifest.json"
     manifest = json.loads(path.read_bytes())
-    # A source under any other rule set is not this game, even with a correctly
-    # recomputed envelope digest.
+    # Another rule set is another game, even with a valid digest.
     manifest["game_contract"] = "sml-game-2p-no-blind-v1"
     manifest["payload_sha256"] = manifest_payload_sha256(manifest)
     path.write_text(json.dumps(manifest))
@@ -203,7 +202,7 @@ def test_native_start_state_import_and_supplied_supervised_generation(
         "kind": "supplied_states",
         "artifact": sliced_starts.artifact_ref,
     }
-    # Repeated starts straddle both selection blocks and shorter generation windows.
+    # Repeated starts straddle selection blocks and windows.
     groups = 9
     monkeypatch.setattr(supervised, "_START_READ_GROUPS", 5)
     monkeypatch.setattr(supervised, "_GENERATION_WINDOW_GROUPS", 2)
@@ -236,7 +235,7 @@ def test_native_start_state_import_and_supplied_supervised_generation(
             catalog_path=CATALOG,
         )
 
-    # Inserting the wire list into a set must not silently normalize invalid input.
+    # A set must not silently normalize invalid input.
     for duplicate_id in (True, False):
         rows = authored.to_pylist()
         ids = rows[0]["state"]["unknown_card_ids"]
@@ -250,8 +249,7 @@ def test_native_start_state_import_and_supplied_supervised_generation(
                 tmp_path / "invalid-unknown-set", catalog_path=CATALOG,
             )
 
-    # A seat's view is not a start: a concealed reserve without its identity cannot be
-    # played by the environment, whichever seat holds it.
+    # A seat's view lacks concealed identities.
     view_rows = authored.to_pylist()
     state = view_rows[0]["state"]
     concealed = state["unknown_card_ids"].pop(0)
@@ -281,8 +279,9 @@ def test_native_start_state_import_and_supplied_supervised_generation(
         [
             pa.array([wrong_coordinate], type=pa.uint64()),
             authored["state"],
+            pa.nulls(1, pa.string()),
         ],
-        schema=authored.schema,
+        schema=authored.schema.append(pa.field("first_choice", pa.string(), nullable=True)),
     )
     with pytest.raises(ValueError, match="unrequested"):
         _generate_supervised_arrow(

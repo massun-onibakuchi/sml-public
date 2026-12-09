@@ -1,5 +1,6 @@
-// Shapes the worker reads itself: the staged setup and its actors. Match state, logs and
-// listings cross as the native host's JSON text, which the board reads.
+// Shapes the worker reads itself; match state, logs and listings stay native JSON text.
+
+import contract from "../../setup-contract.json";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -8,7 +9,7 @@ export interface ModelRef {
   actor: { kind: string; payload_sha256: string };
 }
 
-// How a model's scores become its policy (`docs/specs/model-training.md#policy-law`).
+// `docs/specs/model-training.md#policy-law`.
 export type PolicyLaw = "leaf" | "staged";
 
 export interface StagedFile {
@@ -29,10 +30,27 @@ export interface NnueActor extends ModelRef {
 
 export type StagedModel = EatActor | NnueActor;
 
-// `setup.json`, written by `scripts/stage_models.py`.
+export type Family = "eat" | "nnue";
+
+// A family's play search and belief (`docs/specs/versus.md#agent-search`), checked natively.
+export type Operator = {
+  search: { [key: string]: Json };
+  belief: { temperature: number; floor: number } | null;
+};
+
+// Written by `scripts/stage_models.py`; `defaults` labels each backend's default AI seat.
 export interface Setup {
   setup_contract: string;
   max_game_plies: number;
-  search: { [key: string]: Json };
+  operators: Record<Family, Operator>;
+  defaults: Record<"wasm" | "webgpu", string>;
   models: StagedModel[];
+}
+
+export async function loadSetup(base: string): Promise<Setup> {
+  const response = await fetch(new URL("setup.json", base));
+  if (!response.ok) throw new Error(`cannot load setup.json: HTTP ${response.status}`);
+  const setup = await response.json() as Setup;
+  if (setup.setup_contract !== contract.setup_contract) throw new Error(`setup.json is not ${contract.setup_contract}`);
+  return setup;
 }

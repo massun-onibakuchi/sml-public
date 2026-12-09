@@ -1,21 +1,19 @@
-// The pieces as three.js objects: geometry from the three-live compiled GLB (pieces.glb),
-// materials from the palette, printed faces from faces.ts.
+// three.js pieces: GLB geometry, palette materials, printed faces.
 
 import {
   BufferGeometry, Color as ThreeColor, DoubleSide, Group, Mesh, MeshBasicMaterial, MeshPhysicalMaterial,
   MeshStandardMaterial, RingGeometry, Shape, ShapeGeometry, type Material, type Object3D, type Texture,
 } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { CARD_HEIGHT, CARD_WIDTH, PIECE_NAMES } from "../../pieces/pieces.mjs";
+import { CARD_HEIGHT, CARD_THICKNESS, CARD_WIDTH, PIECE_NAMES } from "../../pieces/pieces.mjs";
+import { deckStackHeight } from "./deck.ts";
 import type { Faces } from "./faces.ts";
 import { COLORS, GOLD, type Card, type Color, type Noble } from "./model.ts";
 import type { Palette } from "./palette.ts";
 
-// Heights of the compiled slabs' top faces, and where a gem rests in its chip's well.
-const CARD_TOP = 0.014;
+// Compiled slab top heights and the gem seat in a chip's well.
 const NOBLE_TOP = 0.054;
 const GEM_SEAT = 0.088;
-const DECK_CARD = 0.0065;
 
 export type Signal = "accent" | "ok" | "caution" | "danger";
 
@@ -35,7 +33,7 @@ function roundedShape(width: number, height: number, radius: number): Shape {
   return shape;
 }
 
-// A flat rounded rectangle lying on the table whose UVs span its box: printed faces.
+// UVs span the box, for printed faces.
 function faceGeometry(width: number, height: number, radius: number): BufferGeometry {
   const geometry = new ShapeGeometry(roundedShape(width, height, radius), 6);
   const position = geometry.attributes.position;
@@ -46,7 +44,6 @@ function faceGeometry(width: number, height: number, radius: number): BufferGeom
   return geometry.rotateX(-Math.PI / 2);
 }
 
-// A halo: a flat plate just outside a card-like piece, showing around its edge.
 function haloGeometry(width: number, height: number, radius: number): BufferGeometry {
   const pad = 0.07;
   return new ShapeGeometry(roundedShape(width + 2 * pad, height + 2 * pad, radius + pad), 6).rotateX(-Math.PI / 2);
@@ -127,14 +124,14 @@ export class Kit {
     return root;
   }
 
-  // A card showing `card`, or its tier's back when hidden; its own back faces down.
+  // Hidden cards show their tier's back.
   card(card: Card | null, tier: number): Group {
     const root = new Group();
     const body = new Mesh(this.geometry.card, this.paperEdge);
     body.castShadow = true;
     body.receiveShadow = true;
     const front = new Mesh(this.front, new MeshStandardMaterial({ roughness: 0.62, map: card ? this.faces.card(card) : this.faces.back(tier) }));
-    front.position.y = CARD_TOP + 0.0006;
+    front.position.y = CARD_THICKNESS + 0.0006;
     front.receiveShadow = true;
     const back = new Mesh(this.back, new MeshStandardMaterial({ roughness: 0.55, map: this.faces.back(tier) }));
     back.position.y = -0.0006;
@@ -154,7 +151,6 @@ export class Kit {
     return root;
   }
 
-  // A deck: a stack of backs whose height follows its count.
   deck(tier: number): { root: Group; setCount(count: number): void } {
     const root = new Group();
     const body = new Mesh(this.geometry.card, this.paperEdge);
@@ -163,15 +159,15 @@ export class Kit {
     const top = new Mesh(this.front, new MeshStandardMaterial({ roughness: 0.55, map: this.faces.back(tier) }));
     root.add(body, top);
     const setCount = (count: number) => {
-      root.visible = count > 0;
-      const height = Math.max(CARD_TOP, count * DECK_CARD);
-      body.scale.y = height / CARD_TOP;
+      const height = deckStackHeight(count);
+      root.visible = height > 0;
+      body.scale.y = height / CARD_THICKNESS;
       top.position.y = height + 0.0006;
     };
     return { root, setCount };
   }
 
-  // A signal halo under a piece; its opacity is set per frame.
+  // Opacity is set per frame.
   halo(kind: "card" | "noble" | "chip"): Mesh<BufferGeometry, MeshBasicMaterial> {
     const geometry = kind === "card" ? this.cardHalo : kind === "noble" ? this.nobleHalo : this.chipHalo;
     const material = new MeshBasicMaterial({
@@ -193,7 +189,7 @@ export class Kit {
   }
 
   dispose(root: Object3D): void {
-    // Per-piece materials (faces, halos) belong to their objects; shared ones to the kit.
+    // Per-piece materials belong to their objects; shared ones to the kit.
     root.traverse((node) => {
       const mesh = node as Mesh;
       if (!mesh.isMesh) return;

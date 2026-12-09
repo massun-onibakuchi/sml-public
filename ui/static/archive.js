@@ -1,11 +1,8 @@
 "use strict";
 
-// Archived games: each AI's record against humans, and restarting any game, archived or
-// from a downloaded log. A finished game restores for review; an unfinished one restores
-// paused at its last decision.
+// Archived games: AI records and restores. Finished games restore for review; unfinished ones
+// paused.
 
-// A listed game's players, in seat order: humans as "Human" (or their seat names), AIs by
-// name.
 function playersText(game) {
   return game.seats.map((seat) => seat.name).join(" vs ");
 }
@@ -75,7 +72,7 @@ async function restoreGame(body) {
   matchId = null;
   S = null;
   await poll();
-  // The restore took effect; a failed refresh only delays the board until the next poll.
+  // A failed refresh only delays the board until the next poll.
   toast(!S ? "Restored the game; waiting for the board to refresh."
     : S.status === "finished" ? "Restored the finished game for review."
       : "Restored the game, paused: press Resume to continue.", "info");

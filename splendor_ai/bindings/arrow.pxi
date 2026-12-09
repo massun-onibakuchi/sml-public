@@ -32,8 +32,7 @@ cdef object _export_stream(void* stream):
 
 
 cdef tuple _export_stream_pair(void* first, void* second):
-    # _export_stream consumes its argument even on failure. The second stream
-    # remains ours until the first transfer succeeds.
+    # _export_stream consumes its argument even on failure; `second` stays ours until `first` transfers.
     try:
         reader = _export_stream(first)
     except BaseException:

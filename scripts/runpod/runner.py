@@ -1,20 +1,6 @@
 #!/usr/bin/env python3
-"""Run a Colab campaign plan (`scripts/colab/campaign.py plan`) on one Runpod GPU Pod.
-
-The Pod executes exactly what a Colab VM would: every pending unit's manifest (signed GET URLs
-for the plan's inputs, a create-only signed PUT URL for the unit's `outputs.tar.gz`, its
-commands) goes to `scripts/colab/job.py worker`, which fetches the inputs into
-`/content/campaign`, runs the commands (host bootstrap, then `unit.py`) and publishes the unit's
-snapshot to the same GCS key the Colab runner would. Units run in plan order on the Pod; a
-failed unit stops the rest. Bearer URLs travel over SSH stdin, never on argv or in logs.
-
-The controller polls the published keys and the Pod's driver status, and deletes the Pod when
-the driver ends, the plan's deadline passes, or the controller is interrupted (unless `--keep`).
-Rerunning the same plan skips published units.
-
-    uv run --group colab python scripts/runpod/runner.py run PLAN.json \\
-        [--gpu-id "NVIDIA RTX A5000" --gpu-id ...] [--disk 120] [--wait-hours 6] [--keep]
-"""
+"""Run pending Colab campaign units on one Secure Cloud Pod. Send signed capabilities only over
+SSH stdin. Unless --keep is set, delete the Pod on exit."""
 from __future__ import annotations
 
 import argparse
@@ -26,10 +12,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts/colab"))
+import job  # noqa: E402
 import transport  # noqa: E402
 
 IMAGE = "runpod/pytorch:1.0.3-cu1281-torch291-ubuntu2404"
-WORK_ROOT = "/content/campaign"
 DRIVER = """set -u
 cd /root/sml-pod
 echo $$ > driver.pid
@@ -50,8 +36,8 @@ def runpodctl(*args: str) -> object:
 
 class Pod:
     def __init__(self, pod_id: str, wait_seconds: float = 1800):
-        """Waits until the Pod reports a public SSH endpoint (image pull and boot). `pod get` is
-        authoritative; `ssh info` can lag behind a running container."""
+        """Wait for the public SSH endpoint via authoritative `pod get`; `ssh info` can lag after
+        boot."""
         self.pod_id = pod_id
         give_up = time.monotonic() + wait_seconds
         while True:
@@ -73,8 +59,6 @@ class Pod:
 
 
 def create(name: str, gpu_ids: list[str], disk: int, wait_hours: float) -> str | None:
-    """A Secure Cloud Pod of the first GPU in `gpu_ids` with capacity, trying them all every
-    ten minutes for up to `wait_hours`; None when none came up."""
     give_up = time.monotonic() + wait_hours * 3600
     while True:
         for gpu in gpu_ids:
@@ -97,17 +81,17 @@ def create(name: str, gpu_ids: list[str], disk: int, wait_hours: float) -> str |
 
 
 def manifests(plan: dict, pending: list[dict], duration: str) -> list[dict]:
-    inputs = {item["path"]: transport.grant_get(item["key"], duration=duration).url for item in plan["inputs"]}
+    inputs = [(item["key"], item["path"], transport.grant_get(item["key"], duration=duration).url)
+              for item in plan["inputs"]]
     out = []
     for unit in pending:
-        key = f"runs/{plan['campaign_id']}/{unit['unit_id']}/outputs.tar.gz"
-        failure = f"runs/{plan['campaign_id']}/{unit['unit_id']}/failures/{int(time.time())}.tar.gz"
-        out.append({"campaign_id": plan["campaign_id"], "execution_sha256": f"runpod-{int(time.time())}",
-                    "work_root": WORK_ROOT, "unit_id": unit["unit_id"], "inputs": inputs,
-                    "commands": unit["commands"], "output_dir": unit["outputs"],
-                    "publish_url": transport.grant_put(key, duration=duration).url,
-                    "failure_key": failure,
-                    "failure_url": transport.grant_put(failure, duration=duration).url})
+        key = transport.unit_output_key(plan["campaign_id"], unit["unit_id"])
+        failure = transport.unit_failure_key(plan["campaign_id"], unit["unit_id"], int(time.time()))
+        out.append(job.unit_manifest(
+            plan["campaign_id"], unit["unit_id"], inputs, unit["commands"], unit["outputs"],
+            key, transport.grant_put(key, duration=duration).url,
+            failure, transport.grant_put(failure, duration=duration).url,
+        ))
     return out
 
 
@@ -115,7 +99,7 @@ def run(args) -> int:
     plan = json.loads(args.plan.read_text())
     campaign = plan["campaign_id"]
     pending = [u for u in plan["units"]
-               if not transport.exists(f"runs/{campaign}/{u['unit_id']}/outputs.tar.gz")]
+               if not transport.exists(transport.unit_output_key(campaign, u["unit_id"]))]
     if not pending:
         print(json.dumps({"campaign_id": campaign, "event": "complete"}), flush=True)
         return 0
@@ -145,7 +129,7 @@ def run(args) -> int:
             pod.ssh("cat > /root/sml-pod/driver.sh", stdin=DRIVER)
             for index, job in enumerate(jobs):
                 pod.ssh(f"umask 077; cat > /root/sml-pod/manifests/{index:03d}.json", stdin=json.dumps(job))
-            # A fully detached session: sshd would otherwise hold the channel for the child.
+            # Detach fully so sshd releases the channel.
             pod.ssh("cd /root/sml-pod && setsid -f bash driver.sh > driver.log 2>&1 < /dev/null", timeout=120)
             print(json.dumps({"campaign_id": campaign, "event": "started",
                               "units": [u["unit_id"] for u in pending]}), flush=True)
@@ -153,7 +137,7 @@ def run(args) -> int:
         while time.monotonic() < deadline:
             time.sleep(args.poll)
             for unit in pending:
-                key = f"runs/{campaign}/{unit['unit_id']}/outputs.tar.gz"
+                key = transport.unit_output_key(campaign, unit["unit_id"])
                 if unit["unit_id"] not in published and transport.exists(key):
                     published.add(unit["unit_id"])
                     print(json.dumps({"campaign_id": campaign, "event": "unit_published",

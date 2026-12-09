@@ -24,7 +24,7 @@ from splendor_ai.starts.states import (
     selected_start_arguments,
 )
 
-START_STATE_SAMPLING_CONTRACT = "sml-start-state-sampling-v1"
+_START_STATE_SAMPLING_CONTRACT = "sml-start-state-sampling-v1"
 
 _REQUEST_FIELDS = {
     "contract",
@@ -41,7 +41,7 @@ _REQUEST_FIELDS = {
 
 
 @dataclass(frozen=True)
-class SampledStartStates:
+class _SampledStartStates:
     states: StartStateSet
     provenance: Path
     stratum_attempts: tuple[int, ...]
@@ -60,12 +60,10 @@ def _array(value: Any, name: str) -> list[Any]:
     return value
 
 
-def resolve_start_state_sampling(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Return one exact resolved sampling request: its JSON shape here, its semantics
-    (start-ply limit, mixture bound, rule behaviors, nonempty weighted strata and their
-    bounds) by the native sampler's validator."""
+def _resolve_start_state_sampling(request: Mapping[str, Any]) -> dict[str, Any]:
+    """JSON shape checked here; semantics by the native sampler's validator."""
     closed(request, _REQUEST_FIELDS, "start-state sampling request")
-    if request["contract"] != START_STATE_SAMPLING_CONTRACT:
+    if request["contract"] != _START_STATE_SAMPLING_CONTRACT:
         raise ValueError("unsupported start-state sampling contract")
     behaviors = []
     for raw in _array(request["behaviors"], "behaviors"):
@@ -89,7 +87,7 @@ def resolve_start_state_sampling(request: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
     resolved = {
-        "contract": START_STATE_SAMPLING_CONTRACT,
+        "contract": _START_STATE_SAMPLING_CONTRACT,
         "max_game_plies": uint(
             request["max_game_plies"], 32, "max_game_plies", positive=True
         ),
@@ -117,9 +115,9 @@ def sample_start_states(
     start_states: str | Path | StartStateSet | None = None,
     catalog_path: str | Path = STANDARD_CATALOG,
     parallel_workers: int,
-) -> SampledStartStates:
-    """Publish `states/` as a start-state set and `provenance.parquet` beside it."""
-    resolved = resolve_start_state_sampling(request)
+) -> _SampledStartStates:
+    """Publishes `states/` and `provenance.parquet` beside it."""
+    resolved = _resolve_start_state_sampling(request)
     uint(parallel_workers, 16, "parallel_workers", positive=True)
     supplied = resolve_supplied_states(
         resolved["start_source"],
@@ -149,13 +147,13 @@ def sample_start_states(
             reader,
             resolved["max_game_plies"],
             temporary / "states",
-            catalog_path=catalog_path,
+            validated=True,
         )
         provenance = provenance.read_all()
         emitted = np.bincount(
             provenance["stratum"].to_numpy(), minlength=len(attempts)
         )
-        # uint64 scalars persist as decimal strings: RFC 8785 JSON numbers stop at 2^53.
+        # uint64 as decimal strings: RFC 8785 numbers stop at 2^53.
         binding = {
             "request": {
                 **resolved,
@@ -169,17 +167,14 @@ def sample_start_states(
             {"sml-start-state-sampling": canonical_json_bytes(binding)}
         )
         pq.write_table(table, temporary / "provenance.parquet", compression="zstd")
-    return SampledStartStates(
+    return _SampledStartStates(
         StartStateSet(destination / "states", states.manifest),
         destination / "provenance.parquet",
-        tuple(attempts),
+        tuple(int(value) for value in attempts),
         tuple(int(value) for value in emitted),
     )
 
 
 __all__ = [
-    "START_STATE_SAMPLING_CONTRACT",
-    "SampledStartStates",
-    "resolve_start_state_sampling",
     "sample_start_states",
 ]

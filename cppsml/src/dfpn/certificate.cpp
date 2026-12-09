@@ -5,9 +5,8 @@
 namespace cppsml::internal {
 namespace {
 
-// Is the requested prover observation in this plan's domain? Only an exact hit
-// returns true. Resources and revealed identities below are necessary conditions,
-// not substitutes for membership. Nothing reads an opponent's hidden identity.
+// Exact domain membership only; checks below are necessary conditions. Never reads an
+// opponent's hidden identity.
 bool reaches(ProofGame& game, const SecurePlan& plan, const ProofNode& node, const ProofNode& target) {
     if (node.kind == ProofNodeKind::Terminal) return false;
     const State& now = node.decision.state;
@@ -16,7 +15,6 @@ bool reaches(ProofGame& game, const SecurePlan& plan, const ProofNode& node, con
     const auto turns = goal.game_ply - now.game_ply;
     if (turns == 0) {
         if (node.kind == target.kind) return now == goal;
-        // Only MAIN -> draw -> CLEANUP can still reach a decision this ply.
         if (target.kind != ProofNodeKind::Cleanup || node.kind == ProofNodeKind::Cleanup) return false;
     }
     for (unsigned seat = 0; seat < now.player_count; ++seat) {
@@ -24,14 +22,13 @@ bool reaches(ProofGame& game, const SecurePlan& plan, const ProofNode& node, con
         const PlayerState& to = goal.players[seat];
         const unsigned offset = (seat + now.player_count - now.current_player) % now.player_count;
         if (offset > turns || (offset == turns && target.kind == ProofNodeKind::Main)) {
-            // No intervening turn of this seat, so its holdings cannot have changed.
+            // No intervening turn of this seat.
             if (from != to) return false;
         } else if (from.purchased_cards > to.purchased_cards || from.prestige > to.prestige) {
             return false;
         }
     }
     if ((now.unknown_card_ids & goal.unknown_card_ids) != goal.unknown_card_ids) return false;
-    // New occupants of market slots can only come from the then-unknown deck.
     for (std::size_t slot = 0; slot < goal.market_card_ids.size(); ++slot) {
         const auto card = goal.market_card_ids[slot];
         if (card && now.market_card_ids[slot] != card &&
@@ -42,7 +39,6 @@ bool reaches(ProofGame& game, const SecurePlan& plan, const ProofNode& node, con
         std::vector<std::uint16_t> cards;
         game.outcomes(node, cards);
         for (const auto card : cards) {
-            // The prover observes this draw. Its identity never becomes unknown again.
             if (goal.unknown_card_ids.contains(card)) continue;
             game.after_outcome(node, card, child);
             if (reaches(game, plan, child, target)) return true;

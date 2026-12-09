@@ -1,9 +1,7 @@
-"""Kaggle entry: narrow-profile build gate, then matched native timings and PUCT-128 roots.
-
-Inputs: CPU-qualified RX-{dense,packed} and Gate-{dense,packed} model directories.
-Only one visible device. Child processes do not share ORT sessions. A failed build is
-saved as a result; runtime/dependency errors and timeouts are not performance evidence.
-"""
+"""Gate matched native timings and PUCT-128 searches on narrow-profile builds. Requires
+CPU-qualified RX-{dense,packed} and Gate-{dense,packed} directories, one visible device and
+process-local ORT sessions. Record failed builds; runtime/dependency errors and timeouts are
+not performance evidence."""
 
 from __future__ import annotations
 
@@ -119,8 +117,8 @@ def main(graphs: Path, out: Path, tmp: Path):
         return code == 0
 
     for actor in ("RX", "Gate"):
-        # Change only the maximum profile: same precision, workspace, graph bytes,
-        # input and strict whole-graph assignment. Then separately run each maximum.
+        # Vary only the profile maximum; retain strict whole-graph assignment and run each maximum
+        # separately.
         def probe(cap, b, k, fp16=0, stock=False):
             return run(actor, "dense", "tensorrt", cap, fp16, ["shape", b, k], stock)
 
@@ -130,7 +128,6 @@ def main(graphs: Path, out: Path, tmp: Path):
         large = probe(512, 1, 1) and probe(512, 512, 64)
         wide = probe(128, 8, 557)
         if not ((small or large) and wide):
-            # Obtain the independent build outcome for both actors, no timing of fallback.
             continue
         cap = 512 if large else 128
         for provider, layout, fp16 in [

@@ -1,15 +1,5 @@
-"""Turn-end monitor lifecycle shared by the paid remote-resource hooks (Colab, Kaggle, Runpod, Vast.ai).
-
-A turn that ran a matching shell command arms one check at its stop. The check probes the
-provider; when the probe finds live resources (or fails), the agent is asked to finalize,
-but only for a set holding something this conversation's previous check had not observed.
-A resource that finishes is not news; one that ends and reappears is; an empty probe resets.
-
-Adapters:
-- Per-call hook (Claude Code, Codex): `--record-activity` with the PreToolUse payload on
-  stdin, then the bare script with the Stop payload on stdin; prints a block decision.
-- Stop-only adapters (OMP, Pi): `--prompt [--session-id ID] COMMAND...`; prints the prompt text.
-"""
+"""Prompt when live resources or a failed probe introduce a key absent from the previous check.
+Empty results reset the set."""
 
 from __future__ import annotations
 
@@ -30,7 +20,7 @@ PROBE_FAILED = "probe-failed"
 
 @dataclass(frozen=True)
 class Observation:
-    """What a probe saw: report text for the agent and stable keys for the live resources."""
+    """Stable keys identify live resources across checks."""
 
     report: str
     keys: frozenset[str]
@@ -38,21 +28,18 @@ class Observation:
 
 @dataclass
 class ProviderCli:
-    """A provider CLI that probes run outside the project environment, so a stale or mid-edit
-    native build cannot fail or stall them."""
+    """Isolate probes from stale or mid-edit project builds that could fail or stall them."""
 
     argv: tuple[str, ...]
     timeout_seconds: float
 
     @classmethod
     def group(cls, group: str, executable: str, timeout_seconds: float) -> ProviderCli:
-        """Run from only its dependency group; `--frozen` never rewrites `uv.lock`."""
         return cls(("uv", "run", "--frozen", "--only-group", group, executable), timeout_seconds)
 
     @classmethod
     def tool(cls, requirement: str, timeout_seconds: float) -> ProviderCli:
-        """Run as an isolated, version-pinned uv tool (`NAME@VERSION`), for a CLI whose exact
-        dependency pins must not constrain the project lock."""
+        """Use NAME@VERSION to isolate exact pins from the project lock."""
         return cls(("uvx", requirement), timeout_seconds)
 
     @property
@@ -80,7 +67,6 @@ class ProviderCli:
         return f"{command} failed (exit {error.returncode}):\n{detail}"
 
     def call(self, *args: str) -> subprocess.CompletedProcess[str] | Observation:
-        """Run the CLI; a failure to start or a nonzero exit becomes a probe-failed observation."""
         try:
             result = self.run(*args)
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -95,7 +81,7 @@ class ResourceMonitor:
     state_dir: Path
     is_activity: Callable[[str], bool]
     probe: Callable[[], Observation | None]
-    prompt: str  # Template with one `{report}` field.
+    prompt: str
 
     def _path(self, session_id: str, suffix: str = "") -> Path:
         return self.state_dir / (hashlib.sha256(session_id.encode()).hexdigest() + suffix)
@@ -106,7 +92,6 @@ class ResourceMonitor:
         return session_id if isinstance(session_id, str) and session_id else None
 
     def _has_unreported(self, session_id: str | None, keys: frozenset[str]) -> bool:
-        """Store `keys` as the observed set; return whether any is new since the last check."""
         if session_id is None:
             return bool(keys)
         path = self._path(session_id, ".observed")
@@ -124,7 +109,6 @@ class ResourceMonitor:
         return not keys <= previous
 
     def check(self, session_id: str | None) -> str | None:
-        """Probe and return the finalize prompt, or None when nothing new is live."""
         observation = self.probe() or Observation("", frozenset())
         if not self._has_unreported(session_id, observation.keys):
             return None

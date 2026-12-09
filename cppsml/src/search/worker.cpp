@@ -14,8 +14,8 @@
 namespace cppsml::internal {
 namespace {
 
-// The additive recurrence that spreads model simulations' root identities evenly over
-// their enumeration at every prefix length.
+// Additive recurrence spreading model simulations' root identities evenly at every prefix
+// length.
 constexpr double kGoldenStride = 0.6180339887498949;
 
 }  // namespace
@@ -33,7 +33,8 @@ SearchWorkerImpl::SearchWorkerImpl(
       use_(use),
       leaf_batch_(options.leaf_batch),
       successors_(max_game_plies_, catalog_),
-      state_only_value_(options.state_only_value) {
+      state_only_value_(options.state_only_value),
+      prefetch_world_policy_(!options.state_only_value && !options.defer_world_policy) {
     if (const ValidationResult result = validate_search_config(full_config_); !result) {
         throw std::invalid_argument("invalid search configuration: " + result.message);
     }
@@ -113,10 +114,6 @@ void SearchWorkerImpl::start_invocation(
     if (!root.acting()) throw std::invalid_argument("a search root is the acting seat's own view");
     const Decision& decision = root.decision();
     require_player_count(decision.state);
-    if (const ValidationResult result = validate_decision(decision, max_game_plies_, catalog_);
-        !result) {
-        throw std::invalid_argument("invalid search decision: " + result.message);
-    }
     decision_seed_ = decision_seed;
     turn_ordinal_ = turn_ordinal;
     completed_ = 0;
@@ -139,7 +136,7 @@ void SearchWorkerImpl::start_invocation(
     Decision public_root = decision;
     conceal_all(public_root.state);
     others_conceal_ = false;
-    for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
+    for (std::uint8_t seat = 0; seat < public_root.state.player_count; ++seat) {
         if (seat == root_seat_) continue;
         for (const auto& reserve : public_root.state.players[seat].reserves) {
             others_conceal_ = others_conceal_ || (reserve && reserve->concealed);
@@ -154,12 +151,13 @@ void SearchWorkerImpl::start_invocation(
         derive64(decision_seed_, "public-belief")};
     adopt_tree(public_root);
     memo_.discard_before(progress(decision));
-    TypedEntries& typed = tree_->entries_of(seat_type(secrets_, root_seat_));
+    const SeatType type = seat_type(secrets_, root_seat_);
+    EntrySlot& root_slot = tree_->entry_at(type, Layer::Root);
     Simulation& first = start_simulations(1, false);
     first.world = secrets_;
-    reused_ = activate(typed.root, *tree_, typed.type) != nullptr;
+    reused_ = activate(root_slot, *tree_, type) != nullptr;
     if (reused_ ? ready_root(first) : expand(*tree_, first, Layer::Root, true)) {
-        root_ = std::get<Expanded>(typed.root).get();
+        root_ = root_slot.expanded();
         start_algorithm();
         return;
     }
@@ -167,12 +165,9 @@ void SearchWorkerImpl::start_invocation(
     stage_ = Stage::Root;
 }
 
-// Re-roots the previous invocation's tree at `public_root` when its statistics may serve
-// this one, else starts a fresh tree. A fixed-budget invocation re-roots below the action
-// it selected; an open-ended one selected nothing that was necessarily played, so its
-// whole tree, root included, may hold the root. Statistics a seat's root simulations
-// wrote depend on its concealed cards, so another seat inherits only a tree whose root
-// seat concealed nothing.
+// Re-roots the previous tree when its statistics may serve, else starts fresh. Root statistics
+// depend on concealed cards, so another seat inherits only a tree whose root seat concealed
+// nothing.
 void SearchWorkerImpl::adopt_tree(const Decision& public_root) {
     std::unique_ptr<PublicNode> kept;
     const bool shareable = tree_seat_ == root_seat_ || !tree_private_;
@@ -190,9 +185,8 @@ void SearchWorkerImpl::adopt_tree(const Decision& public_root) {
     selected_action_.reset();
     root_ = nullptr;
     if (!kept) {
-        kept = std::make_unique<PublicNode>();
+        kept = entry_pool().take_node();
         kept->decision = public_root;
-        // No earlier draw lives in a fresh tree, so its addresses restart as a new worker's.
         chance_address_base_ = 0;
         model_address_base_ = 0;
     }
@@ -213,23 +207,24 @@ double SearchWorkerImpl::puct_temperature() const {
     return selection.temperature;
 }
 
-// A zero-temperature, noise-free PUCT selection is the lowest-index maximum of raw root
-// visits, which no later simulation can revise once the budget left is too small. A
-// CLEANUP-allocation root selects by Q, which any later simulation can revise, and a
-// proof verifying the selection may exclude the leader, exposing unsettled runners-up.
+// Clean PUCT selects the lowest-index raw-visit max, unrevisable once the remaining budget is
+// too small. CLEANUP roots select by Q.
 bool SearchWorkerImpl::selection_can_stop_early() const {
-    if (use_ != SearchUse::SelectedAction || reuse_enabled() || cleanup_root_ || proof_config()) {
+    const auto* proof = proof_config();
+    if (use_ != SearchUse::SelectedAction || reuse_enabled() || cleanup_root_
+        || (proof && proof->entry_node_budget != 0)) {
         return false;
     }
     const auto* puct = std::get_if<PuctSearchConfig>(&config());
     return puct && !puct->root_noise && puct_temperature() == 0.0;
 }
 
-// Decided when no other action, given every remaining simulation, can exceed the
-// leader's visits or tie it from a lower canonical index. Early stop excludes reuse,
-// CLEANUP allocation and proofs, so no credit, forced overshoot or exclusion enters it.
-bool SearchWorkerImpl::selection_decided() const {
-    if (!stops_when_decided_ || completed_ == 0) return false;
+// No other action can exceed or tie (from a lower index) the leader, given all remaining
+// simulations.
+bool SearchWorkerImpl::selection_decided() {
+    if (!stops_when_decided_) return false;
+    if (root_->resolved) return true;
+    if (completed_ < budget() - completed_) return false;
     const ChoiceEdges& edges = root_->edges;
     std::size_t leader = 0;
     for (std::size_t action = 1; action < edges.size(); ++action) {
@@ -240,6 +235,20 @@ bool SearchWorkerImpl::selection_decided() const {
         if (action == leader) continue;
         const std::uint64_t reachable = edges[action].visits + remaining + (action < leader ? 1 : 0);
         if (reachable > edges[leader].visits) return false;
+    }
+    if (proof_allowance_ != 0) {
+        const auto checked = prover_->losing_choice(
+            observe_actor(*root_->view), root_->choices[leader], proof_allowance_);
+        if (checked.losing) {
+            // Runner-up not locked: finalize excludes the leader and verifies the full-budget
+            // runner-up.
+            losing_[leader] = true;
+            proof_allowance_ -=
+                static_cast<std::uint32_t>(std::min<std::uint64_t>(proof_allowance_, checked.nodes));
+            stops_when_decided_ = false;
+            return false;
+        }
+        proof_allowance_ = 0;  // verified; finalize must not repeat
     }
     return true;
 }
@@ -279,30 +288,24 @@ std::uint64_t SearchWorkerImpl::calls() const {
     return calls_;
 }
 
-// A simulation's address among its population's draws: its ordinal, after every draw
-// earlier open-ended invocations addressed in the current tree.
 std::uint64_t SearchWorkerImpl::address(const Simulation& simulation) const {
     const std::uint64_t base =
         stop_ ? (simulation.model ? model_address_base_ : chance_address_base_) : 0;
     return base + simulation.ordinal;
 }
 
-// The draws of `simulation` under `key`: each population addresses its draws by its own
-// simulation ordinal and one shared within-simulation draw ordinal.
 DrawCursor SearchWorkerImpl::draws(Simulation& simulation, const std::uint64_t key) const {
     return DrawCursor{key, address(simulation), &simulation.draw_ordinal};
 }
 
-// The simulation's hidden world. A root simulation holds the root seat's own cards and
-// draws every other concealed card from the root seat's belief; a model simulation draws
-// every concealed card, the root seat's included, from the public belief, the root seat's
-// joint identity stratified across model simulations.
+// Root simulations keep the root seat's cards and draw others from its belief; model
+// simulations draw all from the public belief, root identity stratified.
 void SearchWorkerImpl::draw_world(Simulation& simulation) const {
     if (simulation.model) {
         const double stride = static_cast<double>(address(simulation)) * kGoldenStride;
         const double quantile = std::fmod(stratum_offset_ + stride, 1.0);
         draw_public_world(
-            tree_->decision, root_seat_, quantile, draws(simulation, keys_.public_belief),
+            tree_->decision, root_seat_, quantile, belief_, draws(simulation, keys_.public_belief),
             catalog_, simulation.world);
         return;
     }
@@ -311,7 +314,8 @@ void SearchWorkerImpl::draw_world(Simulation& simulation) const {
         return;
     }
     draw_root_world(
-        tree_->decision, secrets_, draws(simulation, keys_.belief), catalog_, simulation.world);
+        tree_->decision, secrets_, belief_, draws(simulation, keys_.belief), catalog_,
+        simulation.world);
 }
 
 std::size_t SearchWorkerImpl::select(
@@ -327,10 +331,8 @@ std::size_t SearchWorkerImpl::select(
     }
     if (const auto* puct = std::get_if<PuctSearchConfig>(&config())) {
         if (&entry != root_) return select_puct(entry, *puct, nullptr);
-        // Proven-losing choices out of play are never selected.
         const std::size_t action = select_puct(entry, *puct, &selection_priors_, root_mask());
-        // Uniform CLEANUP priors replace the evaluator's rather than perturb them, so no
-        // visit there is noise-attributed.
+        // CLEANUP priors replace rather than perturb, so no visit is noise-attributed.
         if (puct->root_noise && !cleanup_root_ && action != select_puct(entry, *puct, nullptr, root_mask())) {
             simulation.noise_action = action;
         }
@@ -340,21 +342,12 @@ std::size_t SearchWorkerImpl::select(
         entry, std::get<GumbelSearchConfig>(config()).improvement_scale, gumbel_scratch_);
 }
 
-// A draw from the world's deck among the owed tier's public unknown cards, uniform under
-// the simulation's next chance draw.
 std::uint16_t SearchWorkerImpl::draw_card(Simulation& simulation, const MainOutcome& outcome) {
     const auto deck = world_deck(outcome.outcome_card_ids, simulation.world);
-    const std::size_t count = deck.size();
-    const std::size_t index = std::min<std::size_t>(
-        count - 1,
-        static_cast<std::size_t>(
-            static_cast<double>(count)
-            * u01(draws(simulation, simulation.model ? keys_.model_chance : keys_.chance).next())));
-    return deck[index];
+    return deck[uniform_index(
+        deck.size(), draws(simulation, simulation.model ? keys_.model_chance : keys_.chance).next())];
 }
 
-// Whether an in-flight simulation of the round holds the `layer` entry of `type` at
-// `node` as its pending leaf.
 bool SearchWorkerImpl::expanding(
     const PublicNode& node, const SeatType& type, const Layer layer) const {
     for (std::size_t index = 0; index < simulation_count_; ++index) {
@@ -364,9 +357,6 @@ bool SearchWorkerImpl::expanding(
     return false;
 }
 
-// Whether an earlier simulation of the round awaits the deferred priors of an entry at
-// `node`, of any type: everything below `node` is reached through it. Free while no
-// priors are pending, as always under an evaluator that defers nothing.
 bool SearchWorkerImpl::priming(const PublicNode& node) const {
     if (pending_priors_ == 0) return false;
     for (std::size_t index = 0; index < simulation_count_; ++index) {
@@ -376,41 +366,27 @@ bool SearchWorkerImpl::priming(const PublicNode& node) const {
     return false;
 }
 
-// Whether the priors of `entry`, the `layer` entry of `type` at `node`, are installed;
-// otherwise the simulation requests them and suspends at `node` until the round's next
-// call supplies them. Nothing of the descent below `node` has happened yet, no draw
-// included, so the resumed descent is the one it would have made had the priors been
-// there.
+// Else request priors and suspend at `node`; nothing below it was drawn yet, so the resumed
+// descent is unchanged.
 bool SearchWorkerImpl::primed(
     InfoEntry& entry, PublicNode& node, Simulation& simulation, const SeatType& type,
     const Layer layer) {
     if (entry.has_priors()) return true;
     simulation.leaf = PendingLeaf{
-        nullptr, &node, type, layer, observe(*entry.view, node.actor()),
+        nullptr, &entry, &node, type, layer, observe(*entry.view, node.actor()),
         ViewKey(*entry.view), EvaluationNeed::Policy};
     ++pending_priors_;
     return false;
 }
 
-// Descends from the root to one unexpanded entry or terminal.
 void SearchWorkerImpl::descend(Simulation& simulation) {
     draw_world(simulation);
     descend_from(simulation, tree_.get(), simulation.forced);
 }
 
-// Descends from `node`, with the simulation's world as it stands there, to one unexpanded
-// entry or terminal. A root simulation writes the root seat's entries and every entry
-// whose actor misses none of the root seat's own cards; an entry whose actor lacks one of
-// them is hidden-sensitive, and the simulation only samples its actor's model policy
-// there. A model simulation writes model entries. Each written step takes its edge in
-// flight until the backup. The descent ends on a leaf awaiting evaluation, or with the
-// outcome the simulation backs up when the round settles; an entry an earlier simulation
-// of the round is expanding is not expanded twice: the simulation waits at its node and
-// resumes here once the entry is installed. A descent that must select among an entry's
-// choices before its deferred priors are in suspends there (`primed`), and a later one
-// reaching that public node awaits it, whatever its type: the round's call installs the
-// priors and the two resume in simulation order, so every simulation sees the same
-// virtual visits as had the priors been there all along.
+// Root simulations write entries whose actor misses none of the root seat's cards; others are
+// hidden-sensitive (model policy sampled only). Suspensions resume in simulation order, so
+// virtual visits match having had the priors all along.
 void SearchWorkerImpl::descend_from(
     Simulation& simulation, PublicNode* node, std::optional<std::size_t> forced) {
     simulation.waits = nullptr;
@@ -420,15 +396,15 @@ void SearchWorkerImpl::descend_from(
             return;
         }
         const std::uint8_t actor = node->actor();
-        TypedEntries& typed = node->entries_of(seat_type(simulation.world, actor));
+        const SeatType type = seat_type(simulation.world, actor);
         const bool writes =
             simulation.model || actor == root_seat_ || !holds_fixed(simulation.world);
         Successor* successor = nullptr;
         if (writes) {
             const Layer layer = simulation.model ? Layer::Model : Layer::Root;
-            InfoEntry* slot = activate(typed.at(layer), *node, typed.type);
+            InfoEntry* slot = activate(node->entry_at(type, layer), *node, type);
             if (!slot) {
-                if (expanding(*node, typed.type, layer)) {
+                if (expanding(*node, type, layer)) {
                     simulation.waits = node;
                 } else {
                     expand(*node, simulation, layer, false);
@@ -436,24 +412,25 @@ void SearchWorkerImpl::descend_from(
                 return;
             }
             InfoEntry& entry = *slot;
-            if (!entry.resolved && !primed(entry, *node, simulation, typed.type, layer)) return;
+            if (!entry.resolved && !primed(entry, *node, simulation, type, layer)) return;
             const std::size_t action = select(entry, simulation, forced);
             Edge& edge = entry.edges.materialize(action);
             simulation.path.push_back(PathStep{&entry, action});
             entry.edges.start(edge);
-            // A proven resolution is exact past its choice.
             if (entry.resolved && entry.resolved->proven) {
                 simulation.outcome = entry.resolved->utility;
                 return;
             }
-            if (!edge.successor) edge.successor = &successors_.successor(*node, entry.choices[action]);
+            if (!edge.successor) {
+                edge.successor = &successors_.successor(*node, entry.choices[action], entry_pool());
+            }
             successor = edge.successor;
         } else {
-            // Hidden-sensitive: the entry is only read, its writer's successor cache included.
-            InfoEntry* const model = activate(typed.model, *node, typed.type);
-            InfoEntry* const entry = model ? model : activate(typed.root, *node, typed.type);
+            EntrySlot* const model_slot = node->find_entry_at(type, Layer::Model);
+            InfoEntry* const model = model_slot ? activate(*model_slot, *node, type) : nullptr;
+            InfoEntry* const entry = model ? model : activate(node->entry_at(type, Layer::Root), *node, type);
             if (!entry) {
-                if (expanding(*node, typed.type, Layer::Root)) {
+                if (expanding(*node, type, Layer::Root)) {
                     simulation.waits = node;
                 } else {
                     expand(*node, simulation, Layer::Root, false);
@@ -461,7 +438,7 @@ void SearchWorkerImpl::descend_from(
                 return;
             }
             if (!entry->resolved
-                && !primed(*entry, *node, simulation, typed.type, model ? Layer::Model : Layer::Root)) {
+                && !primed(*entry, *node, simulation, type, model ? Layer::Model : Layer::Root)) {
                 return;
             }
             const std::size_t action = entry->resolved
@@ -473,16 +450,15 @@ void SearchWorkerImpl::descend_from(
                 return;
             }
             successor = entry->edges[action].successor;
-            if (!successor) successor = &successors_.successor(*node, entry->choices[action]);
+            if (!successor) successor = &successors_.successor(*node, entry->choices[action], entry_pool());
         }
         if (successor->terminal) {
             simulation.outcome = to_utility(terminal_utilities(*successor->terminal));
             return;
         }
         const TurnChoice& choice = successor->choice;
-        if (choice.phase == DecisionPhase::Main
-            && choice.primary.family == PrimaryFamily::BuyReserved) {
-            reveal(simulation.world, actor, *choice.primary.reserve_slot);
+        if (choice.is_main() && choice.family() == PrimaryFamily::BuyReserved) {
+            reveal(simulation.world, actor, *choice.reserve_slot());
         }
         if (!successor->draw) {
             node = successor->next.get();
@@ -491,7 +467,7 @@ void SearchWorkerImpl::descend_from(
         const MainOutcome& outcome = *successor->draw;
         const std::uint16_t card = draw_card(simulation, outcome);
         if (outcome.draw->kind == DrawKind::Refill) {
-            node = &successors_.refill(*successor, card);
+            node = &successors_.refill(*successor, card, entry_pool());
         } else {
             simulation.world.push_back(
                 HiddenCard{outcome.draw->owner, outcome.draw->slot, card, false});
@@ -500,9 +476,7 @@ void SearchWorkerImpl::descend_from(
     }
 }
 
-// Adds each written step's acting-seat component of `utility` to the edge it took and
-// releases the step's virtual visit. A CLEANUP successor keeps the actor and a completed
-// turn changes it; neither negates anything, since every seat reads its own component.
+// No negation: every seat reads its own utility component.
 void SearchWorkerImpl::backup(Simulation& simulation, const Utility& utility) {
     for (std::size_t level = simulation.path.size(); level-- > 0;) {
         const PathStep& step = simulation.path[level];

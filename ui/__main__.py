@@ -1,4 +1,4 @@
-"""`uv run python -m ui`: serve the board on localhost: humans and AI actors in any seats."""
+"""`uv run python -m ui`: serve the board on localhost."""
 
 from __future__ import annotations
 

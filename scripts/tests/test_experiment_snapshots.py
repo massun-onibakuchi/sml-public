@@ -1,4 +1,3 @@
-"""Recovery invariants shared by archived experiment runners."""
 import tarfile
 
 import pytest
@@ -20,7 +19,6 @@ def test_failed_retry_restores_successful_outputs_on_a_fresh_host(tmp_path):
     merge_units(units, fresh)
     assert not (fresh / "generation/model.bin").exists()
 
-    # Retry replaces a partial file in place and retains a file created by the failed attempt.
     published = merge_units(units, work)
     output.write_bytes(b"complete-model")
     snapshot_delta(work, units / "fit/work", published)
@@ -36,22 +34,24 @@ def test_failed_retry_restores_successful_outputs_on_a_fresh_host(tmp_path):
     assert (restored / "work/generation/source.bin").read_bytes() == b"complete-source"
 
 
-def test_snapshot_replaces_preexisting_retry_bytes_and_excludes_host_caches(tmp_path):
+def test_snapshot_replaces_preexisting_retry_bytes_and_excludes_resume_state(tmp_path):
     work, target = tmp_path / "work", tmp_path / "snapshot/work"
     work.mkdir()
     (work / "model.bin").write_bytes(b"first")
     snapshot_delta(work, target, {})
     (work / "model.bin").write_bytes(b"replacement")
-    cache = work / "checkpoints/interval.bin"
-    cache.parent.mkdir()
-    cache.write_bytes(b"rebuildable")
-    # A unit stopped inside an atomic publication leaves its scratch behind.
+    interval = work / "fit/checkpoints/checkpoint-000000000100/checkpoint.ckpt"
+    interval.parent.mkdir(parents=True)
+    interval.write_bytes(b"resume state")
+    weights = work / "fit/checkpoints/ema.pt"
+    weights.write_bytes(b"product")
     scratch = work / "run/commits/.00042.k3j/state.pt"
     scratch.parent.mkdir(parents=True)
     scratch.write_bytes(b"half-written")
     snapshot_delta(work, target, {})
     assert (target / "model.bin").read_bytes() == b"replacement"
-    assert not (target / "checkpoints").exists()
+    assert not (target / "fit/checkpoints/checkpoint-000000000100").exists()
+    assert (target / "fit/checkpoints/ema.pt").read_bytes() == b"product"
     assert not (target / "run").exists()
 
 

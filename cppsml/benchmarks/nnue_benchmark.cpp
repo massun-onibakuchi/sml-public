@@ -1,6 +1,4 @@
-// Cost of the NNUE-form actor (docs/specs/nnue.md#actor): its parts per evaluation at
-// several policy widths, what incremental accumulators could save on real transitions, and
-// the actor inside the search. Weights are random: costs do not depend on their values.
+// NNUE actor cost (docs/specs/nnue.md#actor). Random weights: cost is value-independent.
 //
 //   cppsml_nnue_benchmark <catalog.json> <games> <simulations> <policy widths, comma-separated> [seed]
 //
@@ -30,8 +28,7 @@ using namespace cppsml;
 using Clock = std::chrono::steady_clock;
 constexpr std::uint32_t kPlies = 160;
 
-// Turn-start and cleanup decisions of uniformly random two-seat games, in play order, as
-// complete worlds; `next[i]` is true when decision `i + 1` follows decision `i` in its game.
+// `next[i]`: decision `i + 1` follows `i` in its game.
 struct Played {
     std::vector<Decision> decisions;
     std::vector<bool> next;
@@ -115,7 +112,6 @@ public:
     std::string identity() const override { return inner_->identity(); }
     double nanoseconds{};
     std::uint64_t rows{};
-    // Rows that ask for logits, which the actor computes only for them.
     std::uint64_t policy_rows{};
     std::uint64_t calls{};
 
@@ -181,7 +177,7 @@ int main(int argc, char** argv) {
     const double frames_ns = nanoseconds_each(count, kRepeats, [&](const std::size_t index) {
         extract_nnue_rows(views[index], catalog, layout.state(), scratch);
     });
-    // The engine's legal choices: a search pays this per expanded entry, a fit per decision.
+    // Paid per expanded entry in search, per decision in a fit.
     std::vector<TurnChoice> generated;
     const double legal_choices_ns = nanoseconds_each(count, kRepeats, [&](const std::size_t index) {
         detail::legal_choices(played.decisions[index], catalog, generated);
@@ -202,7 +198,6 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Real transitions: rows each seat's frame changes from a decision to the next.
     std::size_t transitions = 0, changed = 0, frame_rows = 0;
     for (std::size_t index = 0; index + 1 < count; ++index) {
         if (!played.next[index]) continue;
@@ -242,8 +237,7 @@ int main(int argc, char** argv) {
                                       out.data());
         });
 
-        // The actor in the search: arena PUCT, tree reuse off, from every decision of a few
-        // games; evaluator time measured inside.
+        // Arena PUCT, tree reuse off.
         auto timed = std::make_shared<TimedEvaluator>(
             std::make_shared<NnueActorEvaluator>(value, policy, "nnue-benchmark"));
         const PuctSearchConfig config{simulations, 0.75, 0.0, std::nullopt, PuctMoveSelection{0.0, std::nullopt},

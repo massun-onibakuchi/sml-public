@@ -1,7 +1,4 @@
-"""Disposable TensorBoard projections of a loop's durable generation and monitor records.
-
-A projection never decides progress: writing it, or its Elo ladder, only warns on failure.
-"""
+"""Disposable TensorBoard projections of loop records; failures only warn."""
 
 from __future__ import annotations
 
@@ -10,35 +7,40 @@ import math
 import shutil
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from torch.utils.tensorboard import SummaryWriter
 
+from splendor_ai.arena.statistics import PARITY_SCORE
+from splendor_ai.bindings.columns import Segments
 from splendor_ai.preparation.composition import (
     PVSource,
-    admitted_rows,
+    eligible_group_mask,
     source_split_row_count,
 )
 from splendor_ai.loop.elo import generation_elo_scalars, monitor_elo_scalars
 from splendor_ai.loop.records import GenerationRecord, MonitorRecord
 from splendor_ai.preparation.policy_targets import clean_support_fallback
-from splendor_ai.sources.payload import decision_columns, iter_decision_batches
+from splendor_ai.sources.payload import iter_decision_batches
 from splendor_ai.sources.self_play import SelfPlaySource
+
+if TYPE_CHECKING:
+    from torch.utils.tensorboard import SummaryWriter
 
 _LOGGER = logging.getLogger(__name__)
 _PHASES = (("main", 0), ("cleanup", 1))
-# Blind-reservation keys start here; token fields follow, ending in `|z=deck|t=<tier>`.
+# Blind-reservation keys start here, ending `|z=deck|t=<tier>`.
 _BLIND_RESERVATION_KEY_PREFIX = "main|reserve_blind|"
 
 
 def project(
     log_dir: Path, emit: Callable[[SummaryWriter], None], *, rebuild: bool = False
 ) -> None:
-    """Write one projection into `log_dir`, replacing it first when `rebuild`."""
     try:
+        from torch.utils.tensorboard import SummaryWriter
+
         if rebuild:
             shutil.rmtree(log_dir, ignore_errors=True)
         with SummaryWriter(str(log_dir)) as writer:
@@ -60,12 +62,10 @@ def _elo(
 def generation_elo(
     root: str, records: Sequence[GenerationRecord]
 ) -> dict[int, dict[str, float]]:
-    """Gated generations' Elo scalars; a ladder failure warns and projects none."""
     return _elo(generation_elo_scalars, root, records)
 
 
 def _arena_scalars(prefix: str, role: str, arena: Mapping[str, Any]) -> dict[str, float]:
-    """Cap rate and the evaluated `role`'s score by its seat."""
     scalars = {
         f"{prefix}/max_ply_rate": int(arena["termination_counts"]["max_game_plies"])
         / int(arena["aggregate"]["games"])
@@ -78,10 +78,10 @@ def _arena_scalars(prefix: str, role: str, arena: Mapping[str, Any]) -> dict[str
 
 
 def _policy_distributions(targets: pa.ListArray) -> tuple[np.ndarray, np.ndarray]:
-    """Each row's normalized target entropy and top-1 mass."""
+    """Per-row normalized target entropy and top-1 mass."""
     offsets = np.asarray(targets.offsets)
-    offsets = offsets - offsets[0]
-    # `flatten` honors a sliced list's first offset; `values` would not.
+    segments = Segments(offsets - offsets[0])
+    # `flatten` honors a sliced list's offset; `values` does not.
     probabilities = np.asarray(
         targets.flatten().to_numpy(zero_copy_only=False), dtype=np.float64
     )
@@ -90,9 +90,9 @@ def _policy_distributions(targets: pa.ListArray) -> tuple[np.ndarray, np.ndarray
     entropy_terms[positive] = -probabilities[positive] * np.log(
         probabilities[positive]
     )
-    entropies = np.add.reduceat(entropy_terms, offsets[:-1])
-    top1_mass = np.maximum.reduceat(probabilities, offsets[:-1])
-    candidate_counts = np.diff(offsets)
+    entropies = segments.sum(entropy_terms)
+    top1_mass = segments.max(probabilities)
+    candidate_counts = segments.counts
     normalized = np.zeros_like(entropies)
     multiple = candidate_counts > 1
     normalized[multiple] = entropies[multiple] / np.log(candidate_counts[multiple])
@@ -117,8 +117,6 @@ def _p95(values: np.ndarray) -> float:
     return float(np.percentile(values, 95)) if len(values) else math.nan
 
 
-# Per-row scalars of every decision, of eligible rows, and of eligible MAIN rows; the
-# observation and visit lists are never decoded.
 _ALL_ROW_COLUMNS = ("decision_phase", "completed_simulations")
 _ELIGIBLE_ROW_COLUMNS = (
     "candidate_count",
@@ -135,11 +133,10 @@ _MAIN_ROW_COLUMNS = (
 
 
 def _blind_reserve_rows(mains: pa.RecordBatch) -> dict[str, np.ndarray]:
-    """Blind-reservation facts of eligible MAIN rows, one value per row."""
     selected = mains.column("selected_action_key")
     keys = mains.column("candidate_keys")
     offsets = np.asarray(keys.offsets)
-    offsets = offsets - offsets[0]
+    segments = Segments(offsets - offsets[0])
     flat_keys = keys.flatten()
     priors = mains.column("root_priors")
     flat_priors = np.asarray(
@@ -153,8 +150,8 @@ def _blind_reserve_rows(mains: pa.RecordBatch) -> dict[str, np.ndarray]:
     ).to_numpy(zero_copy_only=False)
     rows = {
         "selected_blind": selected_blind,
-        "blind_mass": np.add.reduceat(np.where(blind, flat_priors, 0.0), offsets[:-1]),
-        "legal": np.logical_or.reduceat(blind, offsets[:-1]),
+        "blind_mass": segments.sum(np.where(blind, flat_priors, 0.0)),
+        "legal": segments.any(blind),
         "model_simulations": _batch_column(mains, "model_simulations", "uint32"),
     }
     for tier in (1, 2, 3):
@@ -166,26 +163,28 @@ def _blind_reserve_rows(mains: pa.RecordBatch) -> dict[str, np.ndarray]:
 def _decision_rows(
     source: SelfPlaySource,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Diagnostic per-row scalars of every decision, of the eligible rows, and of the
-    eligible MAIN rows, aggregated over streamed batches of the columns they read."""
-    # Targets describe the rows a fit trains on: a playout cap's full searches only.
-    group_id = decision_columns(source.decision_parts, {"group_id": np.dtype("int64")})
-    eligible = admitted_rows(source, group_id["group_id"])
-    all_columns = (*_ALL_ROW_COLUMNS, *(("full_search",) if source.playout_capped else ()))
+    """Per-row scalars of all, eligible and eligible MAIN decisions."""
+    # A playout cap's fast searches carry no target.
+    eligible_groups = eligible_group_mask(source)
+    all_columns = (
+        "group_id",
+        *_ALL_ROW_COLUMNS,
+        *(("full_search",) if source.playout_capped else ()),
+    )
     parts: tuple[dict[str, list[np.ndarray]], ...] = ({}, {}, {})
-    position = 0
     for batch in iter_decision_batches(
         source.decision_parts,
         columns=(*all_columns, *_ELIGIBLE_ROW_COLUMNS, *_MAIN_ROW_COLUMNS),
     ):
-        mask = eligible[position : position + batch.num_rows]
-        position += batch.num_rows
+        mask = eligible_groups[_batch_column(batch, "group_id", "int64")]
         every = {
             "decision_phase": _batch_column(batch, "decision_phase", "uint8"),
             "completed_simulations": _batch_column(batch, "completed_simulations", "uint32"),
         }
         if source.playout_capped:
-            every["full_search"] = _batch_column(batch, "full_search", "float64")
+            full_search = _batch_column(batch, "full_search", "bool")
+            every["full_search"] = full_search.astype(np.float64)
+            mask = mask & full_search
         kept = batch.filter(pa.array(mask, type=pa.bool_())) if not mask.all() else batch
         targets: dict[str, np.ndarray] = {}
         mains: dict[str, np.ndarray] = {}
@@ -211,8 +210,6 @@ def _decision_rows(
         for collected, values in zip(parts, (every, targets, mains), strict=True):
             for name, array in values.items():
                 collected.setdefault(name, []).append(array)
-    if position != len(eligible):
-        raise ValueError("decision payload row count changed while reading")
     every, targets, mains = (
         {name: np.concatenate(arrays) for name, arrays in collected.items()}
         for collected in parts
@@ -221,7 +218,6 @@ def _decision_rows(
 
 
 def _target_values(rows: Mapping[str, np.ndarray], prefix: str) -> dict[str, float]:
-    """Target-distribution and search diagnostics over one set of eligible rows."""
     candidate_counts = rows.get("candidate_count", np.array([], dtype=np.uint16))
     entropy = rows.get("entropy", np.array([], dtype=np.float64))
     top1_mass = rows.get("top1_mass", np.array([], dtype=np.float64))
@@ -238,7 +234,7 @@ def _target_values(rows: Mapping[str, np.ndarray], prefix: str) -> dict[str, flo
         f"{prefix}root_visit_total": float(root_visits.sum()),
         f"{prefix}noise_visit_total": float(noise_visits.sum()),
         f"{prefix}clean_support_fallback_rate": _mean(fallback.astype(np.float64)),
-        # Root visits a decision inherited through tree reuse rather than searched.
+        # Root visits inherited through tree reuse, not searched.
         f"{prefix}inherited_visit_fraction": _mean(
             (root_visits.astype(np.float64) - simulations) / root_visits
         ),
@@ -246,14 +242,7 @@ def _target_values(rows: Mapping[str, np.ndarray], prefix: str) -> dict[str, flo
 
 
 def _blind_reserve_values(mains: Mapping[str, np.ndarray]) -> dict[str, float]:
-    """Blind-reservation play over the eligible MAIN rows.
-
-    `selected_share` is the share of MAIN decisions that reserved blind, overall
-    and per tier; `prior_mass` is the evaluator's root prior mass on blind
-    reservations before noise, where at least one was legal; `model_simulations`
-    counts the model simulations a search ran while its actor concealed a card, the
-    search cost of concealment.
-    """
+    """`selected_share` per tier, pre-noise `prior_mass`, concealment `model_simulations`."""
     if not mains:
         return {}
     scalars = {
@@ -281,7 +270,7 @@ def _self_play_values(source: SelfPlaySource) -> tuple[dict[str, float], dict[st
     draw_count = int(np.count_nonzero(ordinary & is_draw))
     episode_turns = _column(episodes, "turn_count", "uint32")
     episode_rows = _column(episodes, "decision_count", "uint32")
-    # Work and occupancy count every episode, capped and row-free ones included.
+    # Includes capped and row-free episodes.
     total_turns = float(episode_turns.sum())
     all_phases = every.get("decision_phase", np.array([], dtype=np.uint8))
     scalars = {
@@ -292,7 +281,7 @@ def _self_play_values(source: SelfPlaySource) -> tuple[dict[str, float], dict[st
         ),
         "self_play/episode_turns_mean": float(episode_turns.mean()),
         "self_play/episode_decision_rows_mean": float(episode_rows.mean()),
-        # Every searched decision of an uncapped source is a full search.
+        # Every searched decision of an uncapped source is full.
         "self_play/full_search_share": _mean(
             every.get("full_search", np.array([], dtype=np.float64))
         )
@@ -336,7 +325,7 @@ def _arena_values(record: Mapping[str, Any]) -> dict[str, float]:
         "arena/pair_score_sd": float(gate["sample_sd"]),
         "arena/standard_error": float(gate["standard_error"]),
         "arena/lower_bound": float(gate["lower_bound"]),
-        "arena/promotion_threshold": 0.5,
+        "arena/promotion_threshold": PARITY_SCORE,
         **_arena_scalars("arena", "challenger", arena),
         "loop/promoted": float(record["decision"] == "promote"),
     }
@@ -353,7 +342,6 @@ def write_generation_diagnostics(
     value_means: Mapping[str, float],
     train_row_cache: dict[str, int] | None = None,
 ) -> None:
-    """Project verified generation evidence, its value means and Elo step into one stream."""
     generation = int(record["loop"]["generation_index"])
     row_cache = {} if train_row_cache is None else train_row_cache
     train_rows = []
@@ -397,7 +385,6 @@ def write_generation_diagnostics(
 def write_monitor_projection(
     log_dir: Path, root: str, records: Sequence[MonitorRecord]
 ) -> None:
-    """Rebuild the monitor projection of every published evaluation."""
     elo = _elo(monitor_elo_scalars, root, records)
 
     def emit(writer: SummaryWriter) -> None:

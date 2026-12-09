@@ -1,5 +1,4 @@
-"""Read and verify published NNUE actors without importing the training stack
-(docs/specs/nnue.md#artifacts)."""
+"""Read and verify published NNUE actors (docs/specs/nnue.md#artifacts)."""
 
 from __future__ import annotations
 
@@ -10,14 +9,14 @@ from typing import Any
 
 from splendor_ai import bindings
 from splendor_ai.artifacts.envelope import open_manifest, verify_descriptor, verify_inventory
-from splendor_ai.artifacts.identity import manifest_payload_sha256
+from splendor_ai.artifacts.identity import ManifestArtifact, manifest_payload_sha256
 from splendor_ai.artifacts.kinds import NNUE_ACTOR_KIND, PV_LEARNER_CHECKPOINT_KIND
 from splendor_ai.artifacts.scalars import artifact_ref, closed, sha256_digest
 from splendor_ai.nnue.config import NNUE_MODEL_CONTRACT, resolve_seat_offsets
 
 VALUE_WEIGHTS = "value.nnue"
 POLICY_WEIGHTS = "policy.nnue"
-MANIFEST_FIELDS = frozenset({
+_MANIFEST_FIELDS = frozenset({
     "artifact_contract",
     "row_contract",
     "choice_row_contract",
@@ -35,12 +34,10 @@ _NETWORK_FIELDS = {
 
 
 @dataclass(frozen=True)
-class NnueActorArtifact:
-    """A published NNUE actor: its integer value and policy networks, which index one row
-    layout of `seat_offsets` offsets and so play decisions of up to that many seats."""
+class NnueActorArtifact(ManifestArtifact):
+    """Integer networks over one row layout of up to `seat_offsets` seats."""
 
-    root: Path
-    manifest: Mapping[str, Any]
+    family = "nnue"
     files = ("manifest.json", VALUE_WEIGHTS, POLICY_WEIGHTS)
 
     @property
@@ -51,13 +48,6 @@ class NnueActorArtifact:
             "seat_offsets": self.seat_offsets,
             "value": {"width": value["width"], "hidden": value["hidden"]},
             "policy": {"width": policy["width"]},
-        }
-
-    @property
-    def artifact_ref(self) -> dict[str, str]:
-        return {
-            "kind": self.manifest["artifact_contract"],
-            "payload_sha256": self.manifest["payload_sha256"],
         }
 
     @property
@@ -73,14 +63,14 @@ class NnueActorArtifact:
         return self.root / POLICY_WEIGHTS
 
     policy_law = "leaf"
-    # Integer arithmetic on the calling thread: no ONNX Runtime, no accelerator.
+    # Integer arithmetic on the calling thread.
     uses_onnx_runtime = False
 
     @property
     def native(self) -> dict[str, str]:
-        """The actor as native drivers open it (`cppsml::ActorSource`)."""
+        """`cppsml::ActorSource` form."""
         return {
-            "family": "nnue",
+            "family": self.family,
             "value": str(self.value_path),
             "policy": str(self.policy_path),
             "identity": self.manifest["payload_sha256"],
@@ -88,7 +78,6 @@ class NnueActorArtifact:
 
 
 def _contract_mismatch(manifest: Mapping[str, Any]) -> str | None:
-    """Name the first contract of `manifest` this build does not implement."""
     for field, contract in (
         (manifest["row_contract"], bindings.NNUE_ROW_CONTRACT),
         (manifest["choice_row_contract"], bindings.NNUE_CHOICE_ROW_CONTRACT),
@@ -100,12 +89,13 @@ def _contract_mismatch(manifest: Mapping[str, Any]) -> str | None:
     return None
 
 
-def open_nnue_actor(path: str | Path) -> NnueActorArtifact:
-    """Open a published NNUE actor after checking its envelope, its weights payloads and
-    that this build implements its row and network contracts. The native loaders check the
-    files' catalog binding and shapes when a driver opens them."""
-    root, manifest = open_manifest(path, "NNUE actor")
-    if not isinstance(manifest, Mapping) or set(manifest) != MANIFEST_FIELDS:
+def open_nnue_actor(
+    path: str | Path, *, opened: tuple[Path, Any] | None = None
+) -> NnueActorArtifact:
+    """Checks envelope, payloads and contracts; native loaders check catalog binding and
+    shapes."""
+    root, manifest = open_manifest(path, "NNUE actor") if opened is None else opened
+    if not isinstance(manifest, Mapping) or set(manifest) != _MANIFEST_FIELDS:
         raise ValueError("NNUE actor manifest is invalid")
     if manifest["artifact_contract"] != NNUE_ACTOR_KIND:
         raise ValueError("unsupported NNUE actor contract")

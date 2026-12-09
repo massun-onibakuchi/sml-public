@@ -13,6 +13,35 @@
 #include <variant>
 
 namespace cppsml {
+namespace {
+
+void store_result(FixedStateSearchRecord& record, SearchResult result, const EpisodeStart& start,
+                  const Catalog& catalog, std::vector<TurnChoice>& choices) {
+    auto& base = record.base;
+    base.decision.group_id = start.coordinate;
+    base.decision.observation = observe(start.state, start.state.current_player);
+    base.decision.candidate_count = static_cast<std::uint16_t>(result.candidate_keys.size());
+    base.decision.selected_action_key = choice_key(result.selected_choice);
+    base.decision.policy_target = std::move(result.policy_target);
+    base.candidate_keys = std::move(result.candidate_keys);
+    base.root_visit_total = std::accumulate(result.visit_counts.begin(), result.visit_counts.end(), std::uint64_t{});
+    base.noise_visit_total = std::accumulate(result.noise_visit_counts.begin(), result.noise_visit_counts.end(), std::uint64_t{});
+    base.visit_counts = std::move(result.visit_counts);
+    base.noise_visit_counts = std::move(result.noise_visit_counts);
+    base.root_value = result.root_value;
+    base.completed_simulations = result.completed_simulations;
+    base.root_priors = std::move(result.root_priors);
+    base.model_simulations = result.model_simulations;
+    base.mean_action_values = std::move(result.mean_action_values);
+    record.root_evaluator_value = result.root_evaluator_value;
+    detail::legal_choices(Decision{start.state, DecisionPhase::Main}, catalog, choices);
+    action_tree(choices, record.tree);
+    if (record.tree.size() != base.candidate_keys.size()) {
+        throw std::logic_error("the action tree is not aligned to the search candidates");
+    }
+}
+
+}  // namespace
 
 void require_fixed_state_search(
     const SearchConfig& search_config, const std::uint16_t concurrent_roots) {
@@ -36,57 +65,42 @@ std::vector<FixedStateSearchRecord> search_fixed_states(
     const SearchConfig& search_config,
     SearchEvaluator& evaluator,
     const std::uint64_t execution_root,
-    const std::uint16_t concurrent_roots) {
+    const std::uint16_t concurrent_roots,
+    const std::span<const std::vector<ConcealedBelief>> beliefs) {
     require_fixed_state_search(search_config, concurrent_roots);
-    std::vector<FixedStateSearchRecord> records;
-    records.reserve(starts.size());
+    if (!beliefs.empty() && beliefs.size() != starts.size()) {
+        throw std::invalid_argument("fixed-state beliefs must be empty or one per start");
+    }
+    struct Slot {
+        std::optional<SearchWorker> worker;
+        std::size_t row{};
+    };
+    std::vector<FixedStateSearchRecord> records(starts.size());
+    std::vector<Slot> slots(std::min<std::size_t>(concurrent_roots, starts.size()));
     std::vector<TurnChoice> choices;
-    SearchEvaluationBatch batch(std::min<std::size_t>(concurrent_roots, starts.size()));
-    for (std::size_t begin = 0; begin < starts.size(); begin += concurrent_roots) {
-        const auto end = std::min(starts.size(), begin + concurrent_roots);
-        std::vector<SearchWorker> workers;
-        workers.reserve(end - begin);
-        for (std::size_t row = begin; row < end; ++row) {
-            workers.emplace_back(
-                search_config, max_game_plies, catalog, SearchUse::FullResult);
-            const std::array<std::uint64_t, 1> coordinate{starts[row].coordinate};
-            workers.back().begin(
-                observe_actor(Decision{starts[row].state, DecisionPhase::Main}),
-                derive64(execution_root, "fixed-state-search", coordinate), 0);
-        }
-        while (true) {
-            for (auto& worker : workers) batch.add_pending(worker);
-            if (batch.empty()) break;
-            batch.evaluate(evaluator);
-        }
-        for (std::size_t i = 0; i < workers.size(); ++i) {
-            auto result = workers[i].take_result();
-            const auto& start = starts[begin + i];
-            FixedStateSearchRecord record;
-            record.base.decision.group_id = start.coordinate;
-            record.base.decision.observation = observe(start.state, start.state.current_player);
-            record.base.decision.candidate_count = static_cast<std::uint16_t>(result.candidate_keys.size());
-            record.base.decision.selected_action_key = choice_key(result.selected_choice);
-            record.base.decision.policy_target = std::move(result.policy_target);
-            record.base.candidate_keys = std::move(result.candidate_keys);
-            record.base.root_visit_total = std::accumulate(result.visit_counts.begin(), result.visit_counts.end(), std::uint64_t{});
-            record.base.noise_visit_total = std::accumulate(result.noise_visit_counts.begin(), result.noise_visit_counts.end(), std::uint64_t{});
-            record.base.visit_counts = std::move(result.visit_counts);
-            record.base.noise_visit_counts = std::move(result.noise_visit_counts);
-            record.base.root_value = result.root_value;
-            record.base.completed_simulations = result.completed_simulations;
-            record.base.root_priors = std::move(result.root_priors);
-            record.base.model_simulations = result.model_simulations;
-            record.base.mean_action_values = std::move(result.mean_action_values);
-            record.root_evaluator_value = result.root_evaluator_value;
-            // The search's candidates are the root decision's choices in choice order.
-            detail::legal_choices(Decision{start.state, DecisionPhase::Main}, catalog, choices);
-            action_tree(choices, record.tree);
-            if (record.tree.size() != record.base.candidate_keys.size()) {
-                throw std::logic_error("the action tree is not aligned to the search candidates");
+    SearchEvaluationBatch batch(slots.size());
+    std::size_t next = 0;
+    for (;;) {
+        for (auto& slot : slots) {
+            // Roots need different round counts; refill a slot without waiting for peers.
+            while (!slot.worker || slot.worker->pending().empty()) {
+                if (slot.worker) {
+                    store_result(records[slot.row], slot.worker->take_result(), starts[slot.row], catalog, choices);
+                    slot.worker.reset();
+                }
+                if (next == starts.size()) break;
+                slot.row = next++;
+                const auto& start = starts[slot.row];
+                slot.worker.emplace(search_config, max_game_plies, catalog, SearchUse::FullResult);
+                if (!beliefs.empty()) slot.worker->set_belief(beliefs[slot.row]);
+                const std::array<std::uint64_t, 1> coordinate{start.coordinate};
+                slot.worker->begin(observe_actor(Decision{start.state, DecisionPhase::Main}),
+                                   derive64(execution_root, "fixed-state-search", coordinate), 0);
             }
-            records.push_back(std::move(record));
+            if (slot.worker) batch.add_pending(*slot.worker);
         }
+        if (batch.empty()) break;
+        batch.evaluate(evaluator);
     }
     return records;
 }

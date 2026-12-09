@@ -1,7 +1,7 @@
-// Run bench.html in a Playwright browser against a served web/dist and print its JSON:
+// Runs bench.html in Playwright and prints its JSON:
 //   node scripts/bench-browser.mjs [URL] [--browser chromium|firefox|webkit] [--headed]
-//     [--cpu-throttle N]   Chromium only: slow the CPU N times, a rough phone stand-in
-// WebGPU needs a GPU-backed browser: headless Chromium may offer no adapter, or a slow one.
+//     [--cpu-throttle N]   Chromium only: a rough phone stand-in
+// Headless Chromium may offer no WebGPU adapter.
 
 import { chromium, firefox, webkit } from "@playwright/test";
 

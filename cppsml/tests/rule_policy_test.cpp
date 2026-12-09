@@ -30,8 +30,7 @@ using Policy = std::function<std::vector<float>(
 struct RuleCase {
     std::string name;
     Policy policy;
-    // A policy that trades tokens without converting them shows up as a long run of own
-    // turns that never increments purchased_cards.
+    // Detects token trading without converting.
     int max_own_turns_without_purchase{};
 };
 
@@ -46,7 +45,7 @@ Policy law_of(cppsml::RulePolicy rule) {
 
 RuleCase point_rush() { return {"point_rush", law_of(cppsml::PointRushConfig{}), 10}; }
 
-// The anchor deficit is at most ten tokens, and one reservation creates the anchor.
+// Anchor deficit <= 10 plus the creating reservation.
 RuleCase reserve_anchor() { return {"reserve_anchor", law_of(cppsml::ReserveAnchorConfig{}), 11}; }
 
 RuleCase opponent_denial(const cppsml::DenialOpponentProfile profile, std::string name) {
@@ -56,9 +55,9 @@ RuleCase opponent_denial(const cppsml::DenialOpponentProfile profile, std::strin
 splendor::Catalog catalog() { return splendor::Catalog::load(CPPSML_CATALOG); }
 
 bool is_buy(const splendor::TurnChoice& choice) {
-    return choice.phase == splendor::DecisionPhase::Main
-        && (choice.primary.family == splendor::PrimaryFamily::BuyVisible
-            || choice.primary.family == splendor::PrimaryFamily::BuyReserved);
+    return choice.is_main()
+        && (choice.family() == splendor::PrimaryFamily::BuyVisible
+            || choice.family() == splendor::PrimaryFamily::BuyReserved);
 }
 
 struct GameOutcome {
@@ -66,8 +65,7 @@ struct GameOutcome {
     std::array<int, cppsml::kPlayerCount> longest_dry_streak{};
 };
 
-// A game through staged decisions: seat zero plays `seat_zero`, seat one `seat_one` or,
-// without one, a uniform choice at every decision.
+// Seat one without a policy plays uniformly.
 GameOutcome play(
     const splendor::Catalog& catalog_ref,
     const std::uint64_t setup_seed,
@@ -109,8 +107,7 @@ GameOutcome play(
     }
 }
 
-// Ten held tokens and gold in the bank: a visible reservation's gold overflows, so its
-// CLEANUP chooses a return after the refill.
+// Ten held tokens: a visible reservation's gold overflows into a CLEANUP return.
 splendor::Decision overflowing_cleanup(const splendor::Catalog& loaded) {
     using namespace cppsml;
     State state = initial_state(loaded, cppsml::kPlayerCount, kMaxGamePlies, 991);
@@ -122,7 +119,7 @@ splendor::Decision overflowing_cleanup(const splendor::Catalog& loaded) {
     const Decision main{state, DecisionPhase::Main};
     const std::vector<TurnChoice> mains = decision_choices(main, kMaxGamePlies, loaded);
     const auto reserve = std::find_if(mains.begin(), mains.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::ReserveVisible;
+        return choice.family() == PrimaryFamily::ReserveVisible;
     });
     const MainOutcome outcome = apply_main(main, *reserve, kMaxGamePlies, loaded);
     const TurnStep step =
@@ -149,7 +146,6 @@ TEST_P(RulePolicyTest, ConvertsTokensIntoPrestigeInEveryGame) {
     const RuleCase& rule = GetParam();
     const RuleCase other = rule.name == "point_rush" ? reserve_anchor() : point_rush();
     for (std::uint64_t seed = 0; seed < 8; ++seed) {
-        // Against itself, the other rule policy, and a uniform random opponent.
         const std::array<const Policy*, 3> opponents{&rule.policy, &other.policy, nullptr};
         for (std::size_t index = 0; index < opponents.size(); ++index) {
             const GameOutcome outcome = play(loaded, 4096 + seed, rule.policy, opponents[index]);
@@ -167,8 +163,6 @@ TEST_P(RulePolicyTest, ConvertsTokensIntoPrestigeInEveryGame) {
     }
 }
 
-// MAIN and CLEANUP alike: one probability per legal choice, normalized, deterministic,
-// and none on a blind reservation.
 TEST_P(RulePolicyTest, ReturnsAnAlignedNormalizedDistributionAtEveryPhase) {
     using namespace cppsml;
     const Catalog loaded = catalog();
@@ -222,14 +216,12 @@ TEST(RulePolicyConfigTest, RejectsNonPositiveTemperature) {
         std::invalid_argument);
 }
 
-// The uniform policy draws from equal weights by the decision's `teacher-selection` event.
 TEST(RuleSelectionTest, PinsUniformChoiceSelection) {
     EXPECT_EQ(cppsml::sample_uniform_choice(7, 123456), 2U);
     EXPECT_THROW(cppsml::sample_uniform_choice(0, 123456), std::invalid_argument);
 }
 
-// A structurally valid decision with both a two-point-or-better purchase and token
-// actions. Tokens are transferred from the bank, never conjured for the fixture.
+// Tokens come from the bank, never conjured.
 splendor::State scoring_purchase_state(const splendor::Catalog& loaded) {
     using namespace cppsml;
     for (std::uint64_t seed = 0; seed < 100; ++seed) {
@@ -261,7 +253,7 @@ TEST(OpponentDenialTest, HighTemperatureCannotTradeInsteadOfAnAvailablePurchase)
     const Decision main{scoring_purchase_state(loaded), DecisionPhase::Main};
     const std::vector<TurnChoice> choices = decision_choices(main, kMaxGamePlies, loaded);
     ASSERT_TRUE(std::any_of(choices.begin(), choices.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::Take;
+        return choice.family() == PrimaryFamily::Take;
     }));
     for (const auto profile : {DenialOpponentProfile::EngineBuilder,
                               DenialOpponentProfile::ReserveAnchor,

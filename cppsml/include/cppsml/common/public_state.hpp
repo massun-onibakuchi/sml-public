@@ -4,8 +4,7 @@
 
 namespace cppsml::internal {
 
-// Project to public knowledge in place: return every identified concealed reserve to
-// the ascending unknown set, including the observer's own.
+// Returns every concealed reserve, the observer's own included, to the unknown set.
 inline void conceal_all(State& state) {
     for (PlayerState& player : seated(state)) {
         for (auto& reserve : player.reserves) {

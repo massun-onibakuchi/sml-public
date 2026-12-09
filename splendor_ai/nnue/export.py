@@ -1,9 +1,6 @@
 """Publishes fitted NNUE-form networks as one integer actor (docs/specs/nnue.md#artifacts).
 
-The native quantizers own rounding, the integer scales and the weights files; this module
-hands them the folded float networks as typed buffers, then has the native integer
-networks score check decisions and compares them with the float networks they were rounded
-from.
+Native quantizers round; the manifest records integer-vs-float error.
 """
 
 from __future__ import annotations
@@ -17,16 +14,15 @@ import pyarrow as pa
 import torch
 
 from splendor_ai import bindings
-from splendor_ai.artifacts.envelope import payload_descriptor
-from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256
+from splendor_ai.artifacts.envelope import payload_descriptor, seal_manifest
 from splendor_ai.artifacts.kinds import NNUE_ACTOR_KIND
 from splendor_ai.artifacts.output import atomic_output
 from splendor_ai.bindings import _cppsml as _native
+from splendor_ai.bindings.columns import Segments
 from splendor_ai.nnue.actor import (
     POLICY_WEIGHTS,
     VALUE_WEIGHTS,
     NnueActorArtifact,
-    open_nnue_actor,
 )
 from splendor_ai.nnue.inference import nnue_policy_logits
 from splendor_ai.nnue.model import NnuePolicyNetwork, NnueValueNetwork
@@ -40,8 +36,7 @@ def _write_value(
     network: NnueValueNetwork, weights: Path, decisions: pa.Table, catalog_path: Path,
     max_game_plies: int,
 ) -> dict[str, Any]:
-    """Round the value network into `weights`; its manifest entry, with how far the
-    integer network's win share for the actor is from the float network's on `decisions`."""
+    """Manifest entry with the actor win-share error."""
     quantization = _native._write_nnue_weights(
         str(catalog_path), str(weights), network.seat_offsets,
         _float32(network.table()), _float32(network.bias),
@@ -79,11 +74,10 @@ def _write_policy(
     network: NnuePolicyNetwork, weights: Path, decisions: pa.Table, catalog_path: Path,
     max_game_plies: int,
 ) -> dict[str, Any]:
-    """Round the policy network into `weights`; its manifest entry, with the share of
-    `decisions` whose first-maximum choice differs between the integer and float policies,
-    the mean KL divergence of the integer policy from the float one, and the largest logit
-    difference."""
-    flat = lambda tensor: _float32(tensor).reshape(-1)  # noqa: E731
+    """Manifest entry with argmax disagreement, mean KL and max logit error."""
+    def flat(tensor: torch.Tensor) -> np.ndarray:
+        return _float32(tensor).reshape(-1)
+
     quantization = _native._write_nnue_policy_weights(
         str(catalog_path), str(weights), network.seat_offsets, int(network.bias.shape[0]),
         flat(network.state_table()), flat(network.bias), flat(network.choice_table()),
@@ -119,12 +113,8 @@ def export_nnue_actor(
     check_decisions: pa.Table,
     source_checkpoint: Mapping[str, str] | None = None,
 ) -> NnueActorArtifact:
-    """Publish `output` as one `sml-nnue-actor-v1` of the two networks, which must index
-    one row layout; `source_checkpoint`, when given, is the trained state they came from.
-
-    `check_decisions` are staged decisions (`observation`, `decision_phase`): the manifest
-    records each network's rounding error measured on the artifact itself.
-    """
+    """`sml-nnue-actor-v1` of both networks; rounding error measured on
+    `check_decisions`."""
     if value.seat_offsets != policy.seat_offsets:
         raise ValueError("the NNUE value and policy networks index different row layouts")
     catalog_path = Path(catalog_path)
@@ -149,31 +139,17 @@ def export_nnue_actor(
             "policy": policy_entry,
             "source_checkpoint": None if source_checkpoint is None else dict(source_checkpoint),
         }
-        manifest["payload_sha256"] = manifest_payload_sha256(manifest)
-        (scratch / "manifest.json").write_bytes(canonical_json_bytes(manifest))
-        open_nnue_actor(scratch)
-    return open_nnue_actor(output)
+        (scratch / "manifest.json").write_bytes(seal_manifest(manifest))
+    return NnueActorArtifact(Path(output).absolute(), manifest)
 
 
 def _policy_gap(reference: np.ndarray, rounded: np.ndarray, counts: np.ndarray) -> tuple[float, float]:
-    """Share of decisions whose first-maximum choice differs, and the mean KL divergence of
-    the rounded policy from the reference, decisions given by consecutive `counts` choices."""
-    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    decision = np.repeat(np.arange(len(counts)), counts)
-
-    def log_policy(logits: np.ndarray) -> np.ndarray:
-        top = np.maximum.reduceat(logits, starts)
-        shifted = logits - top[decision]
-        return shifted - np.log(np.add.reduceat(np.exp(shifted), starts))[decision]
-
-    def first_maximum(logits: np.ndarray) -> np.ndarray:
-        top = np.maximum.reduceat(logits, starts)
-        position = np.arange(len(logits)) - starts[decision]
-        return np.minimum.reduceat(np.where(logits == top[decision], position, len(logits)), starts)
-
-    reference_log, rounded_log = log_policy(reference.astype(np.float64)), log_policy(rounded.astype(np.float64))
-    divergence = np.add.reduceat(np.exp(reference_log) * (reference_log - rounded_log), starts)
-    flips = first_maximum(reference) != first_maximum(rounded)
+    """Argmax disagreement share and mean KL over consecutive `counts` choices."""
+    seg = Segments(np.concatenate([[0], np.cumsum(counts, dtype=np.int64)]))
+    reference_log = seg.log_softmax(reference.astype(np.float64))
+    rounded_log = seg.log_softmax(rounded.astype(np.float64))
+    divergence = seg.sum(np.exp(reference_log) * (reference_log - rounded_log))
+    flips = seg.first_max(reference) != seg.first_max(rounded)
     return float(flips.mean()), float(divergence.mean())
 
 

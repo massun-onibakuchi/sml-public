@@ -1,16 +1,12 @@
-// The 3D table's DOM layer, element by element: a proxy button over each piece a player
-// can act on, labels for counts, and a plate per seat. Proxies carry the 2D board's names
-// (test IDs, `data-card`, `pickable`), so keyboard, screen readers and tests act through the
-// board's own callbacks, which a proxy's click hands to `onAct`.
+// DOM proxies over the 3D table carrying the 2D board's names, so keyboard, screen readers and
+// tests act through the board's callbacks.
 
 import { CARD_HEIGHT } from "../../pieces/pieces.mjs";
+import { deckStackHeight } from "./deck.ts";
 import { CHIP_STEP, hoverHeight, LAYER, type Arrangement, type Layout, type Pose } from "./layout.ts";
 import { COLORS, type Act, type Card, type Seat, type TableModel } from "./model.ts";
 import type { Box, Overlay } from "./overlay.ts";
 
-const DECK_CARD = 0.0065;
-
-// The words of a per-color count vector: "2 blue, 1 gold" (the 2D board's `tokenWords`).
 const countWords = (counts: readonly number[]) =>
   counts.map((count, index) => (count ? `${count} ${COLORS[index]}` : "")).filter(Boolean).join(", ");
 
@@ -18,7 +14,6 @@ const cardLabel = (card: Card) =>
   `Tier ${card.tier} ${card.bonus} card #${card.id}, ${card.prestige} points, costs ${countWords(card.cost)}`;
 
 export class Proxies {
-  // What each proxy acts on, and what each buyable card's proxy would pay, from the latest model.
   readonly acts = new Map<string, Act>();
   readonly payments = new Map<string, number[]>();
   private layout!: Layout;
@@ -42,8 +37,7 @@ export class Proxies {
     return node;
   }
 
-  // A stack's count: beside it on a wide table, below it on a phone, where stacks stand
-  // closer than a label is wide.
+  // Phones put counts below: stacks stand closer than a label is wide.
   private count(key: string, text: string, pose: Pose, scale: number, classes: string): void {
     const wide = this.arrangement === "wide";
     const anchor = wide
@@ -52,8 +46,7 @@ export class Proxies {
     this.label(key, text, anchor, `tl-count ${wide ? "tl-side" : "tl-below"} ${classes}`, { spoken: "" });
   }
 
-  // A label's visible text, and what a screen reader says for it when the text alone is
-  // ambiguous (whose, which color); an empty `spoken` leaves it to the proxy it annotates.
+  // An empty `spoken` leaves speech to the annotated proxy.
   private label(key: string, text: string, box: Box, className: string, options: { testid?: string; spoken?: string } = {}): HTMLElement {
     const node = this.overlay.claim(key, () => {
       const made = document.createElement("div");
@@ -72,7 +65,6 @@ export class Proxies {
     return node;
   }
 
-  // Claims, labels and places every element for `model`, dropping the rest.
   sync(model: TableModel, layout: Layout, arrangement: Arrangement): void {
     this.layout = layout;
     this.arrangement = arrangement;
@@ -87,7 +79,7 @@ export class Proxies {
       const node = this.proxy(key, `bank-${stack.color}`, `${stack.color}: ${stack.held} in the bank`);
       node.className = `table-proxy is-chip ${stack.pickable ? "pickable" : stack.blocked ? "blocked" : ""}`;
       this.acts.set(key, stack.act);
-      // The settled stack only: lifted chips hover over the next stack's place on screen.
+      // The settled stack only.
       overlay.place(key, { x: pose.x, z: pose.z, halfX: 0.34, halfZ: 0.34, height: Math.max(1, stack.count) * CHIP_STEP });
       const text = stack.taking ? `${stack.count} +${stack.taking}` : String(stack.count);
       this.count(`bank-count:${color}`, text, pose, 1, stack.taking ? "tl-taking" : "");
@@ -100,9 +92,10 @@ export class Proxies {
       node.className = `table-proxy is-card ${deck.selected ? "selected" : ""}`;
       if (node instanceof HTMLButtonElement) node.disabled = !deck.enabled;
       this.acts.set(key, deck.act);
-      overlay.place(key, { x: pose.x, z: pose.z, halfX: 0.5, halfZ: CARD_HEIGHT / 2, height: deck.count * DECK_CARD });
+      const height = deckStackHeight(deck.count);
+      overlay.place(key, { x: pose.x, z: pose.z, halfX: 0.5, halfZ: CARD_HEIGHT / 2, height });
       this.label(`deck-count:${deck.tier}`, String(deck.count),
-        { x: pose.x, z: pose.z, halfX: 0, halfZ: 0, height: deck.count * DECK_CARD + 0.01 }, "tl-count tl-deck", { spoken: "" });
+        { x: pose.x, z: pose.z, halfX: 0, halfZ: 0, height: height + 0.01 }, "tl-count tl-deck", { spoken: "" });
     }
 
     for (const slot of model.market) {
@@ -131,8 +124,7 @@ export class Proxies {
 
     for (const seat of model.seats) this.seat(model, seat);
 
-    // Pending chips hover over the shown seat's stacks until confirmed, chips given back below
-    // chips taken; touching one undoes it. Claimed last, so they sit above the stacks.
+    // Pending chips are claimed last, so they sit above the stacks; touching one undoes it.
     const shown = model.seats[model.shownSeat];
     const zone = layout.zone(model.shownSeat);
     shown.tokens.forEach((count, color) => {
@@ -171,10 +163,8 @@ export class Proxies {
     overlay.layout();
   }
 
-  // The draft's confirmation inside the table, on the shown seat's plate row: the plate's
-  // line, kept below the seat's holdings, holds the seat's plate at its left end and the dock
-  // at its right, under the gold stack and the bank, so it never covers a stack and the table
-  // keeps its size. A phone confirms from the composer pinned to the screen instead.
+  // Wide tables only: the dock sits at the right of the shown seat's plate row, never over a
+  // stack. Phones use the pinned composer.
   private dock(model: TableModel): void {
     const confirm = model.confirm;
     if (!confirm || this.arrangement !== "wide") return;
@@ -222,7 +212,6 @@ export class Proxies {
     tags.replaceChildren();
     if (seat.first) tags.append(Object.assign(document.createElement("span"), { className: "tag", textContent: "first player" }));
     if (seat.active) {
-      // Label a live agent turn "thinking"; label reviewed turns "to move".
       const thinking = !seat.human && model.live && model.thinking();
       tags.append(Object.assign(document.createElement("span"), {
         className: `tag turn ${thinking ? "thinking" : ""}`, textContent: thinking ? "thinking" : "to move",
@@ -252,7 +241,7 @@ export class Proxies {
       this.count(`chips-count:${id}:${color}`, giving ? `${count} −${giving}` : String(count), pose, s,
         `tl-small ${giving ? "tl-giving" : ""} ${count ? "" : "tl-zero"}`);
       if (color < 5) {
-        // Every bonus is named for screen readers; only the ones held show.
+        // Every bonus is spoken; only held ones show.
         const bonus = seat.bonuses[color];
         const first = zone.card(color, 0, 1);
         this.label(`bonus:${id}:${color}`, `+${bonus}`,

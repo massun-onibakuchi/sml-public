@@ -20,6 +20,10 @@
 namespace {
 
 using namespace cppsml;
+using cppsml::internal::prove_losing_choice;
+using cppsml::internal::prove_sure_win;
+using cppsml::internal::SureWinResult;
+using cppsml::internal::SureWinStatus;
 using fixtures::closer_can_score;
 using fixtures::closer_threatens_win;
 using fixtures::starter_can_close;
@@ -41,7 +45,6 @@ SureWinResult prove(
     return prove_sure_win(observe(decision, seat), {horizon, budget}, max_game_plies, catalog);
 }
 
-// The certificate of a proven query, checked over every compatible complete world.
 internal::CertificateCheck certify(
     const Decision& view,
     const std::uint8_t seat,
@@ -61,9 +64,8 @@ internal::CertificateCheck certify(
         solver.certificate(), view, max_game_plies, catalog, 5'000'000);
 }
 
-// Plays a staged game from `decision` with a greedy builder's weights, recording every
-// discretionary decision once some seat holds `prestige`: the actor's view and the
-// complete world. Blind reservations are common enough to leave concealed cards about.
+// Greedy-builder staged games; records every discretionary decision once a seat holds
+// `prestige` (actor view and complete world).
 struct Sample {
     Decision world;
     Decision view;
@@ -91,8 +93,8 @@ std::vector<Sample> endgame_samples(
             std::vector<double> weights;
             for (const TurnChoice& choice : choices) {
                 double weight = 1.0;
-                if (choice.phase == DecisionPhase::Main) {
-                    const Primary& primary = choice.primary;
+                if (choice.is_main()) {
+                    const Primary primary = choice.primary();
                     if (primary.family == PrimaryFamily::BuyVisible
                         || primary.family == PrimaryFamily::BuyReserved) {
                         weight = 6.0 + 4.0 * catalog.card(*primary.target_card_id).prestige;
@@ -129,12 +131,8 @@ std::vector<Sample> endgame_samples(
     return samples;
 }
 
-// The exact fewest own turns before buying a card of cost (c0, c1, 0, 0, 0), from every
-// resource state of its two colors, in a one-seat game that allows at least every real
-// turn: a bank of `supply` per color that no other seat holds, one token of each of up to
-// two colors or two of one color while four remain, a gold up to five, a purchase that
-// grants any bonus for any payment, and any returns that end within the hold limit.
-// Bonuses beyond the cost and tokens of other colors cannot help, so neither is modelled.
+// Exact fewest own turns to buy a (c0, c1, 0, 0, 0) card in a one-seat game that allows at
+// least every real turn, with a bank of `supply` per color.
 class RelaxedPurchaseGame {
 public:
     static constexpr int kUnreachable = std::numeric_limits<int>::max() / 2;
@@ -171,7 +169,6 @@ public:
         }
     }
 
-    // Calls `visit(b0, b1, t0, t1, g)` for every state within the hold limit.
     template <typename Visit>
     void for_each(Visit&& visit) const {
         for (int b0 = 0; b0 <= c0_; ++b0) {
@@ -196,9 +193,7 @@ private:
             (((b0 * (c1_ + 1) + b1) * (supply_ + 1) + t0) * (supply_ + 1) + t1) * (kGoldMost + 1) + g);
     }
 
-    // `least_` at a token vector: the fewest turns from any vector at or below it within
-    // the hold limit -- where returns and payments may lead. States above the limit stay
-    // unreachable themselves but pass on the minimum below them.
+    // Fewest turns from any vector at or below this one within the hold limit.
     void refresh_least() {
         for (int b0 = 0; b0 <= c0_; ++b0) {
             for (int b1 = 0; b1 <= c1_; ++b1) {
@@ -226,7 +221,6 @@ private:
 
 }  // namespace
 
-// Small workloads seldom exercise the narrow -> wide row-address transition.
 // Rehash must retain open work and large witness indices, not just solved tags.
 TEST(SureWinProof, TableRetainsProgressAcrossIndexWidening) {
     internal::ProofTable table;
@@ -249,7 +243,7 @@ TEST(SureWinProof, TableRetainsProgressAcrossIndexWidening) {
         ASSERT_EQ(entry->best, 65000);
     }
     table.clear();
-    // Simulate a complete hash collision in this level, not just a common home slot.
+    // Full hash collision, not just a shared home slot.
     const auto a = key_of(0), b = key_of(1);
     table.store(a, 42, {1, 17}, 1);
     table.store(b, 42, {19, 2}, 2);
@@ -271,8 +265,6 @@ TEST(SureWinProof, DetachedMoveKeysDoNotAliasQueryLocalContexts) {
     EXPECT_NE(internal::proof_key(node), key);
 }
 
-// The closing seat's affordable target-reaching purchase ends the game in its favour; one
-// completed turn suffices and the certificate holds in every compatible world.
 TEST(SureWinProof, ClosingSeatWinsWithItsFinalPurchase) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -281,14 +273,12 @@ TEST(SureWinProof, ClosingSeatWinsWithItsFinalPurchase) {
     const SureWinResult result = prove(root, state.current_player, 1, max_game_plies, catalog);
     ASSERT_EQ(result.status, SureWinStatus::WinProven);
     ASSERT_TRUE(result.choice);
-    EXPECT_EQ(catalog.card(*result.choice->primary.target_card_id).prestige, catalog.card(card).prestige);
+    EXPECT_EQ(catalog.card(*result.choice->target_card_id()).prestige, catalog.card(card).prestige);
     const auto check = certify(root, state.current_player, 1, max_game_plies, catalog);
     EXPECT_EQ(check.verdict, internal::CertificateVerdict::Valid);
     EXPECT_EQ(check.longest_win, 1U);
 }
 
-// Reaching the target as the starting seat only starts the final round: the win needs the
-// closing seat's every reply covered, one turn beyond the existing exact resolution.
 TEST(SureWinProof, StartingSeatTriggerNeedsTheClosingReply) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -298,14 +288,12 @@ TEST(SureWinProof, StartingSeatTriggerNeedsTheClosingReply) {
     EXPECT_EQ(prove(root, starter, 1, max_game_plies, catalog).status, SureWinStatus::NoForcedWin);
     const SureWinResult result = prove(root, starter, 2, max_game_plies, catalog);
     ASSERT_EQ(result.status, SureWinStatus::WinProven);
-    EXPECT_EQ(result.choice->primary.target_card_id, card);
+    EXPECT_EQ(result.choice->target_card_id(), card);
     const auto check = certify(root, starter, 2, max_game_plies, catalog);
     EXPECT_EQ(check.verdict, internal::CertificateVerdict::Valid);
     EXPECT_EQ(check.longest_win, 2U);
 
-    // The closer's affordable reserved card wins its reply: the starter cannot force a win
-    // however long it looks, while the closer proves its own win from its view of the
-    // starter's decision, covering every starter choice.
+    // The closer's reserved card wins its reply; it proves its win from the starter's decision.
     const State threatened = closer_threatens_win(catalog, max_game_plies);
     const Decision threat = main_of(threatened);
     const auto closer = next_seat(threatened, threatened.current_player);
@@ -316,12 +304,8 @@ TEST(SureWinProof, StartingSeatTriggerNeedsTheClosingReply) {
     EXPECT_FALSE(reply.choice) << "the prover does not act at the root";
 }
 
-// The starter, to move, holds the cost of a market card that takes it to the target; the
-// closer holds the cost of scoring market cards and stands one point above what any of
-// them needs to reach 15. With two such threats, whichever card the starter takes, the
-// closer buys another and finishes on 16: the opponent purchase race refutes the root in
-// one node, where the envelope alone only reaches the target, and the exhaustive reference
-// agrees. With one threat the starter can take it, so the race must leave the root open.
+// Two closer threats: the purchase race refutes the root in one node. One threat: the starter
+// takes it, so the root stays open.
 TEST(SureWinProof, OpponentPurchaseRaceRefutesOnlyUnavoidableThreats) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -332,7 +316,7 @@ TEST(SureWinProof, OpponentPurchaseRaceRefutesOnlyUnavoidableThreats) {
     base.current_player = base.starting_player;
     const std::uint8_t starter = base.starting_player;
     const std::uint8_t closer = next_seat(base, starter);
-    // Hands `seat` the cost from the bank, gold standing in for missing colored tokens.
+    // Gold stands in for missing colors.
     const auto hand = [&](State& state, const std::uint8_t seat,
                           const std::array<std::uint8_t, kGemColorCount>& cost) {
         int held = 0;
@@ -412,13 +396,7 @@ TEST(SureWinProof, OpponentPurchaseRaceRefutesOnlyUnavoidableThreats) {
     EXPECT_EQ(solve(*one, 200'000, true) == internal::ProofStatus::Proven, *exact);
 }
 
-// The starter holds two reserved scoring cards that its tokens pay for in turn, two own
-// turns short of the target; the closer, far behind, cannot catch up by the closing after
-// the starter's trigger. The win covers every closer reply and draw at the middle turn, yet
-// a secured plan decides the root: the plan-free solver needs search to agree, the
-// reference agrees, and the certificate follows the plan in every compatible world. A
-// closer within reach of a tie it wins on purchases voids the plan, as the reference does
-// the win.
+// A secured plan decides the root; a closer within reach of a winning tie voids the plan.
 TEST(SureWinProof, SecuredPlanProvesAMultiTurnWinWithoutSearch) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -468,7 +446,7 @@ TEST(SureWinProof, SecuredPlanProvesAMultiTurnWinWithoutSearch) {
         query.horizon_turns = horizon;
         query.node_budget = 2'000'000;
         query.terms.secure_plan = plan;
-        // One horizon only: the node count is the plan's own.
+        // Single horizon: the node count is the plan's own.
         query.deepening = false;
         return solver.solve(internal::decision_node(main_of(position)), query);
     };
@@ -476,7 +454,7 @@ TEST(SureWinProof, SecuredPlanProvesAMultiTurnWinWithoutSearch) {
     ASSERT_EQ(planned.status, internal::ProofStatus::Proven);
     EXPECT_EQ(planned.nodes, 1U);
     ASSERT_TRUE(planned.choice);
-    EXPECT_EQ(planned.choice->primary.family, PrimaryFamily::BuyReserved);
+    EXPECT_EQ(planned.choice->family(), PrimaryFamily::BuyReserved);
     internal::ProofCertificate certificate = solver.certificate();
     const internal::CertificateCheck check =
         internal::check_certificate(certificate, main_of(state), max_game_plies, catalog, 20'000'000);
@@ -486,13 +464,12 @@ TEST(SureWinProof, SecuredPlanProvesAMultiTurnWinWithoutSearch) {
     EXPECT_EQ(searched.status, internal::ProofStatus::Proven);
     EXPECT_GT(searched.nodes, 100U);
     internal::ProofGame game(starter, internal::ProverKnowledge::OwnView, max_game_plies, catalog);
-    // A detached invocation may present the same legal purchase and ply, but with
-    // a rival already too far ahead. Legality of the step is not a membership test.
+    // Same legal step on a detached state with a rival too far ahead; legality is not
+    // membership.
     State unrelated = state;
     unrelated.players[closer].prestige = kTargetPrestige - 1;
     EXPECT_FALSE(certificate.choice(internal::decision_node(main_of(unrelated)), game));
-    // The independent oracle must reject a broken step, not accept the theorem
-    // in lieu of executing it (or crash while decoding the witness).
+    // The oracle must execute the step, not trust the theorem.
     ASSERT_FALSE(certificate.plans.empty());
     certificate.plans.front().plan.front().card = kCardCount;
     EXPECT_EQ(internal::check_certificate(certificate, main_of(state), max_game_plies, catalog, 2000).verdict,
@@ -520,11 +497,7 @@ TEST(SureWinProof, SecuredPlanProvesAMultiTurnWinWithoutSearch) {
     EXPECT_EQ(solve(reach, true).status == internal::ProofStatus::Proven, *exact);
 }
 
-// A choice is proven losing when another seat forces its win after it, from public
-// knowledge: every starter choice loses to the closer's reserved purchase, while the
-// starter's own winning purchase is not losing and nothing is proven within one turn. The
-// closer's purchase cannot be disturbed, so a secured plan proves each loss at the first
-// node after the choice: a one-node budget suffices and is never exceeded.
+// One-node budget suffices: a secured plan proves each loss at the first node after the choice.
 TEST(SureWinProof, LosingChoicesAreProvenFromPublicKnowledge) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -543,8 +516,7 @@ TEST(SureWinProof, LosingChoicesAreProvenFromPublicKnowledge) {
             prove_losing_choice(starter_view, choice, {1, 200'000}, max_game_plies, catalog)
                 .losing)
             << "the closer needs its own turn to win";
-        // A settled primary has already used one turn of the caller's horizon.
-        // Even for H=4 the first closing is at H=2, not an empty H=1 level.
+        // A settled primary already used one turn; the first closing is at H=2.
         for (const auto horizon : {2U, 4U}) {
             const LosingChoiceResult least =
                 prove_losing_choice(starter_view, choice, {horizon, 1}, max_game_plies, catalog);
@@ -558,7 +530,7 @@ TEST(SureWinProof, LosingChoicesAreProvenFromPublicKnowledge) {
     const Decision root = main_of(safe);
     const PlayerView view = observe_actor(root);
     for (const TurnChoice& choice : decision_choices(root, max_game_plies, catalog)) {
-        if (choice.primary.target_card_id != card) continue;
+        if (choice.target_card_id() != card) continue;
         EXPECT_FALSE(prove_losing_choice(view, choice, {4, 200'000}, max_game_plies, catalog).losing);
     }
     EXPECT_THROW(
@@ -568,8 +540,6 @@ TEST(SureWinProof, LosingChoicesAreProvenFromPublicKnowledge) {
         std::invalid_argument);
 }
 
-// An equal final score goes to fewer purchased cards; equal purchases draw, and a draw is
-// not a win.
 TEST(SureWinProof, ScoreTiesGoToFewerPurchases) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -584,8 +554,7 @@ TEST(SureWinProof, ScoreTiesGoToFewerPurchases) {
     }
 }
 
-// Matching prestige by buying costs a card; it cannot repair a purchased-card tie.
-// Verify both sides of equality and the bound's certificate, not just its arithmetic.
+// Buying to match prestige costs a card, so it cannot repair a purchased-card tie.
 TEST(SureWinProof, FinalPurchaseTieBreakIsDecidedWithoutExpansion) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -618,9 +587,7 @@ TEST(SureWinProof, FinalPurchaseTieBreakIsDecidedWithoutExpansion) {
     }
 }
 
-// A public refill on the opening seat's reservation: one actual card wins the
-// closing turn, but many do not. Buying after seeing a refill is legal; choosing
-// which card refills is not. A known reserved copy changes the universal answer.
+// Buying after a refill is legal; choosing the refill is not.
 TEST(SureWinProof, ClosingRaceSeparatesAnAvailableBuyFromAFavourableRefill) {
     const auto catalog = load_catalog();
     constexpr unsigned cap = 160;
@@ -636,7 +603,7 @@ TEST(SureWinProof, ClosingRaceSeparatesAnAvailableBuyFromAFavourableRefill) {
             ASSERT_NE(zero, pool.end());
             pool.erase(*zero);
             pool.insert(*slot);
-            *slot = *zero;
+            slot = *zero;
         }
     }
     const auto scoring = std::find_if(pool.begin(), pool.end(), [&](auto id) {
@@ -658,7 +625,7 @@ TEST(SureWinProof, ClosingRaceSeparatesAnAvailableBuyFromAFavourableRefill) {
         std::vector<TurnChoice> legal;
         game.choices(root, legal);
         const auto reserve = std::find_if(legal.begin(), legal.end(), [](const auto& c) {
-            return c.primary.family == PrimaryFamily::ReserveVisible && c.primary.source_tier == 1;
+            return c.family() == PrimaryFamily::ReserveVisible && c.source_tier() == 1;
         });
         ASSERT_NE(reserve, legal.end());
         internal::ProofNode draw;
@@ -680,15 +647,13 @@ TEST(SureWinProof, ClosingRaceSeparatesAnAvailableBuyFromAFavourableRefill) {
         EXPECT_GT(winning, 0U);
         EXPECT_EQ(winning == cards.size(), guaranteed);
         if (guaranteed) {
-            // All replies and reveals from the original world, not just this refill.
+            // All replies and reveals from the original world.
             const auto audit = certify(main_of(s), closer, 2, cap, catalog);
             EXPECT_EQ(audit.verdict, internal::CertificateVerdict::Valid) << audit.failure;
         }
     }
 }
 
-// The ply cap ends the game without a winner whatever the scores, unless the ordinary
-// ending coincides with it.
 TEST(SureWinProof, CapOnlyEndingIsNoWin) {
     const Catalog catalog = load_catalog();
     const State starter = starter_can_close(catalog, 3).first;
@@ -699,9 +664,7 @@ TEST(SureWinProof, CapOnlyEndingIsNoWin) {
               SureWinStatus::WinProven);
 }
 
-// The budget caps generated nodes, the root's included, even mid-expansion of a wide node;
-// an unfinished query is Unknown, never a proof or refutation of a partial expansion.
-// Without secured plans the starter's trigger needs the closer's every reply covered.
+// Unfinished queries are Unknown, even mid-expansion.
 TEST(SureWinProof, ExhaustedBudgetIsUnknown) {
     const Catalog catalog = load_catalog();
     const State state = starter_can_close(catalog, 160).first;
@@ -718,8 +681,7 @@ TEST(SureWinProof, ExhaustedBudgetIsUnknown) {
     EXPECT_FALSE(result.choice);
     EXPECT_EQ(result.nodes, 1U);
 
-    // The initial deal is refuted in one node at the first closing. No node
-    // remains for the next window; neither run it nor promote the shorter verdict.
+    // Refuted in one node; the next window must not run or inherit that verdict.
     const State opening = initial_state(catalog, cppsml::kPlayerCount, 160, 42);
     for (const auto& [horizon, status] : {
              std::pair{2U, SureWinStatus::NoForcedWin}, std::pair{4U, SureWinStatus::Unknown}}) {
@@ -745,10 +707,7 @@ TEST(SureWinProof, ExhaustedBudgetIsUnknown) {
     }
 }
 
-// A forced pass is legal only in the worlds where every concealed reserve is unaffordable,
-// so it reveals what the view forgets. The other seat's choices cover it whenever some
-// world allows it, beside every concealed purchase; a prover that cannot see its own
-// reserves has no choice legal in every world.
+// A forced pass is legal only where every concealed reserve is unaffordable.
 TEST(SureWinProof, CoversAPassOnlySomeHiddenIdentitiesAllow) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -778,10 +737,10 @@ TEST(SureWinProof, CoversAPassOnlySomeHiddenIdentitiesAllow) {
     affordable.unknown_card_ids.insert(4);
     const std::vector<TurnChoice> pass_only = decision_choices(main_of(world), max_game_plies, catalog);
     ASSERT_EQ(pass_only.size(), 1U);
-    ASSERT_EQ(pass_only.front().primary.family, PrimaryFamily::PassForced);
+    ASSERT_EQ(pass_only.front().family(), PrimaryFamily::PassForced);
     const std::vector<TurnChoice> buy = decision_choices(main_of(affordable), max_game_plies, catalog);
     ASSERT_TRUE(std::none_of(buy.begin(), buy.end(), [](const TurnChoice& choice) {
-        return choice.primary.family == PrimaryFamily::PassForced;
+        return choice.family() == PrimaryFamily::PassForced;
     }));
 
     internal::ProofGame other(1, internal::ProverKnowledge::OwnView, max_game_plies, catalog);
@@ -801,8 +760,6 @@ TEST(SureWinProof, CoversAPassOnlySomeHiddenIdentitiesAllow) {
     EXPECT_TRUE(covered.empty());
 }
 
-// For every decision of generated games whose actor conceals a card, the other seat's
-// covered choices include every legal choice of every compatible world.
 TEST(SureWinProof, OtherSeatChoicesCoverEveryCompatibleWorld) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -824,9 +781,6 @@ TEST(SureWinProof, OtherSeatChoicesCoverEveryCompatibleWorld) {
     EXPECT_GT(checked, 20U);
 }
 
-// DFPN with its bounds and estimates, plain DFPN and the exhaustive reference agree on
-// every decided query; every proof's certificate wins in every compatible world, and
-// playing it through actual turns against arbitrary replies wins within the horizon.
 TEST(SureWinProof, AgreesWithTheReferenceAndCertifiesEveryWin) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -864,8 +818,7 @@ TEST(SureWinProof, AgreesWithTheReferenceAndCertifiesEveryWin) {
                 certificate, sample.view, max_game_plies, catalog, 5'000'000);
             EXPECT_NE(check.verdict, internal::CertificateVerdict::Invalid) << check.failure;
 
-            // The actual world, the certificate's choice at each of the prover's decisions,
-            // seeded arbitrary choices and draws everywhere else.
+            // Certificate choices for the prover, seeded arbitrary play elsewhere.
             internal::ProofGame projector(
                 prover, internal::ProverKnowledge::OwnView, max_game_plies, catalog);
             Decision decision = sample.world;
@@ -907,13 +860,8 @@ TEST(SureWinProof, AgreesWithTheReferenceAndCertifiesEveryWin) {
     EXPECT_GT(references, 50U);
 }
 
-// Every verdict of the bounds, at generated endgame decisions and at the node after each of
-// their choices -- pending draws and cleanups included -- for each seat's own view and for
-// public knowledge, agrees with the bounds-free exhaustive reference wherever it fits its
-// node limit: a refuted node has no forced win, and a node the bounds call won by an
-// unrestricted prover is one. Refutations the envelope alone misses -- found by the
-// opponent purchase race or another seat's secured lead -- occur at decisions and at
-// pending draws alike, and some only the secured lead finds; secured plans prove wins.
+// Bound verdicts at decisions and post-choice nodes (own view and public knowledge) agree with
+// the exhaustive reference; some refutations need the purchase race or a secured lead.
 TEST(SureWinProof, BoundVerdictsAgreeWithTheReference) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -991,11 +939,7 @@ TEST(SureWinProof, BoundVerdictsAgreeWithTheReference) {
     EXPECT_GT(blocked, 20U);
 }
 
-// One choice per last-round class -- a purchase whatever its payment, any one of the takes,
-// blind reservations and pass, a cleanup whatever its return -- decides what every choice
-// decides: with and without the classes the solver agrees with itself and with the
-// exhaustive reference, and every proof's certificate holds in every world, though the
-// prover's decisions it covers only played one choice of each class.
+// Covering one choice per last-round class decides what every choice decides.
 TEST(SureWinProof, LastRoundClassesDecideWhatEveryChoiceDecides) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -1041,11 +985,8 @@ TEST(SureWinProof, LastRoundClassesDecideWhatEveryChoiceDecides) {
     EXPECT_GT(referenced, 40U);
 }
 
-// Horizon deepening keeps the solver's answers monotone in the horizon: a win proven within
-// some horizon is proven within every longer one, a refutation within some horizon holds for
-// every shorter one, and horizons sharing an ending window share their answer. Decided answers
-// agree with the single-horizon solver, and every deepened proof's certificate holds within
-// the horizon it was proven at.
+// Wins hold at longer horizons, refutations at shorter ones; shared ending windows share
+// answers.
 TEST(SureWinProof, DeepeningIsMonotoneInTheHorizon) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -1101,10 +1042,8 @@ TEST(SureWinProof, DeepeningIsMonotoneInTheHorizon) {
     EXPECT_GT(shorter, 15U);
 }
 
-// A forced win through the prover's own blind draw of a tier's last unknown card: the
-// closer reserves it blind, buys it on its next turn and ends the game ahead. With the
-// deck down to cards it can use in time, the draws bound must count the draw, and the
-// solver proves what the bounds-free reference finds, where no other first choice wins.
+// The prover's own blind draw of a tier's last unknown card wins; the draws bound must count
+// it.
 TEST(SureWinProof, CountsADrawThatOnlyUsableCardsRemainFor) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -1128,7 +1067,6 @@ TEST(SureWinProof, CountsADrawThatOnlyUsableCardsRemainFor) {
         for (const std::uint16_t id : tier3) {
             if (id != last) buy(state.starting_player, id);
         }
-        // The closer's bonuses pay for `last` outright.
         const Card& card = catalog.card(last);
         bool enough = true;
         for (std::size_t color = 0; color < kGemColorCount && enough; ++color) {
@@ -1155,7 +1093,7 @@ TEST(SureWinProof, CountsADrawThatOnlyUsableCardsRemainFor) {
         game.choices(root, first);
         internal::ProofNode after;
         const bool only_blind = std::ranges::all_of(first, [&](const TurnChoice& choice) {
-            if (choice.primary.family == PrimaryFamily::ReserveBlind) return true;
+            if (choice.family() == PrimaryFamily::ReserveBlind) return true;
             game.after_choice(root, choice, after);
             return internal::exhaustive_win(game, after, state.game_ply, horizon, 2'000'000) == false;
         });
@@ -1163,7 +1101,7 @@ TEST(SureWinProof, CountsADrawThatOnlyUsableCardsRemainFor) {
         found = true;
         const SureWinResult result = prove(main_of(state), closer, horizon, max_game_plies, catalog);
         ASSERT_EQ(result.status, SureWinStatus::WinProven) << "last tier-3 card " << last;
-        EXPECT_EQ(result.choice->primary.family, PrimaryFamily::ReserveBlind);
+        EXPECT_EQ(result.choice->family(), PrimaryFamily::ReserveBlind);
         EXPECT_EQ(certify(main_of(state), closer, horizon, max_game_plies, catalog).verdict,
                   internal::CertificateVerdict::Valid);
         break;
@@ -1171,12 +1109,8 @@ TEST(SureWinProof, CountsADrawThatOnlyUsableCardsRemainFor) {
     EXPECT_TRUE(found) << "no setup needs the blind draw";
 }
 
-// The purchase-turn bound against native turns (docs/specs/sure-win-proof.md, "Purchase
-// releases").
-// At every MAIN of generated games each card's bound is one exactly when the actor can
-// afford it; no legal choice lowers it by more than one, and the rest of that turn -- the
-// draw and every cleanup -- lowers it no further. Other seats never move the actor's
-// resources, so by induction no play buys a card before its bound.
+// docs/specs/sure-win-proof.md, "Purchase releases": bound is 1 exactly when affordable and
+// falls at most one per own turn.
 TEST(SureWinProof, PurchaseBoundFallsAtMostOnePerOwnTurn) {
     const Catalog catalog = load_catalog();
     constexpr std::uint32_t max_game_plies = 160;
@@ -1234,9 +1168,7 @@ TEST(SureWinProof, PurchaseBoundFallsAtMostOnePerOwnTurn) {
     EXPECT_GT(turns, 5'000U);
 }
 
-// The bound for two-, three- and four-player supplies never exceeds the exact fewest turns
-// of the relaxed purchase game, and equals it for a one-color cost, where pairs, single
-// tokens, gold and bonuses are the only progress.
+// Exact for one-color costs.
 TEST(SureWinProof, PurchaseBoundIsAdmissibleInTheRelaxedGame) {
     for (const int supply : {4, 5, 7}) {
         std::size_t states = 0;

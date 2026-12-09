@@ -3,6 +3,7 @@
 #include "splendor/seed.hpp"
 #include "cppsml/common/categorical.hpp"
 #include "cppsml/common/game.hpp"
+#include "cppsml/common/softmax.hpp"
 #include "draw_internal.hpp"
 
 #include <algorithm>
@@ -15,31 +16,7 @@
 namespace cppsml::internal {
 namespace {
 
-// Subtracts in double before scaling: finite float logits can differ by more than FLT_MAX.
-template <typename Logit>
-void softmax_into(
-    const std::vector<Logit>& logits, std::vector<double>& result, const double temperature) {
-    if (logits.empty()) throw std::invalid_argument("policy logits are empty");
-    if (std::any_of(logits.begin(), logits.end(), [](const Logit value) {
-            return !std::isfinite(value);
-        })) {
-        throw std::invalid_argument("policy logits must be finite");
-    }
-    const double maximum = *std::max_element(logits.begin(), logits.end());
-    result.resize(logits.size());
-    double total = 0.0;
-    for (std::size_t index = 0; index < logits.size(); ++index) {
-        result[index] = std::exp((static_cast<double>(logits[index]) - maximum) / temperature);
-        total += result[index];
-    }
-    if (!std::isfinite(total) || total <= 0.0) {
-        throw std::invalid_argument("policy softmax is invalid");
-    }
-    for (double& value : result) value /= total;
-}
-
-// The uniform words of one event, in draw order: Philox4x32-10 at counter `(0, n)` for the
-// event's `n`-th word.
+// Philox4x32-10 at counter `(0, n)` for the `n`-th word.
 class AddressedEngine {
 public:
     using result_type = std::uint64_t;
@@ -54,19 +31,6 @@ private:
 };
 
 }  // namespace
-
-void softmax(const std::vector<float>& logits, std::vector<double>& result) {
-    softmax_into(logits, result, 1.0);
-}
-
-void softmax(
-    const std::vector<float>& logits, std::vector<double>& result, const double temperature) {
-    softmax_into(logits, result, temperature);
-}
-
-void softmax(const std::vector<double>& logits, std::vector<double>& result) {
-    softmax_into(logits, result, 1.0);
-}
 
 std::vector<double> policy_distribution(std::vector<double> values) {
     const double total = std::accumulate(values.begin(), values.end(), 0.0);
@@ -97,17 +61,24 @@ std::uint64_t eligible_maximum_visits(const InfoEntry& entry, const std::vector<
     return maximum;
 }
 
-// Softmax over the eligible choices; every other choice gets no mass.
+// Double logits are computed here, so they are checked; float logits are validated on supply.
+void finite_softmax(std::vector<double>& values) {
+    if (std::any_of(values.begin(), values.end(), [](double v) { return !std::isfinite(v); })) {
+        throw std::invalid_argument("policy logits must be finite");
+    }
+    softmax(std::span<const double>(values), values);
+}
+
 void eligible_softmax(std::vector<double>& values, const std::vector<bool>* eligible) {
     if (!eligible) {
-        softmax(values, values);
+        finite_softmax(values);
         return;
     }
     std::vector<double> kept;
     for (std::size_t action = 0; action < values.size(); ++action) {
         if ((*eligible)[action]) kept.push_back(values[action]);
     }
-    softmax(kept, kept);
+    finite_softmax(kept);
     std::size_t next = 0;
     for (std::size_t action = 0; action < values.size(); ++action) {
         values[action] = (*eligible)[action] ? kept[next++] : 0.0;
@@ -125,20 +96,19 @@ void completed_q(const InfoEntry& entry, std::vector<double>& q, const std::vect
     if (total != 0) {
         double q_prior = 0.0;
         if (eligible) {
-            // The eligible visited choices' priors renormalized among themselves, from their
-            // logits: the prior-weighted mean survives priors that underflow in the full
-            // softmax once a dominant choice leaves play.
+            // Renormalized from logits so the prior-weighted mean survives full-softmax
+            // underflow once a dominant choice leaves play.
             float greatest = -std::numeric_limits<float>::infinity();
             for (std::size_t action = 0; action < entry.edges.size(); ++action) {
                 if (entry.edges[action].visits != 0 && (*eligible)[action]) {
-                    greatest = std::max(greatest, (*entry.logits)[action]);
+                    greatest = std::max(greatest, entry.logits[action]);
                 }
             }
             double weighted = 0.0;
             double weight_total = 0.0;
             for (std::size_t action = 0; action < entry.edges.size(); ++action) {
                 if (entry.edges[action].visits == 0 || !(*eligible)[action]) continue;
-                const double weight = std::exp(static_cast<double>((*entry.logits)[action] - greatest));
+                const double weight = std::exp(static_cast<double>(entry.logits[action] - greatest));
                 weighted += weight * entry.edges[action].value_total / entry.edges[action].visits;
                 weight_total += weight;
             }
@@ -175,7 +145,7 @@ void improved_policy(
     const double scale =
         improvement_scale * (50.0 + static_cast<double>(eligible_maximum_visits(entry, eligible)));
     for (std::size_t action = 0; action < policy.size(); ++action) {
-        policy[action] = static_cast<double>((*entry.logits)[action]) + scale * policy[action];
+        policy[action] = static_cast<double>(entry.logits[action]) + scale * policy[action];
     }
     eligible_softmax(policy, eligible);
 }

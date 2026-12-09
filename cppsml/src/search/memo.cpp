@@ -14,53 +14,46 @@ constexpr std::uint32_t kPositionMask = 0xffff;
 static_assert(kRecordBound <= kPositionMask);
 
 std::uint32_t tag(const std::uint64_t hash) { return (hash >> 32) & ~kPositionMask; }
-unsigned plus_one(const std::optional<std::uint16_t>& id) { return id ? *id + 1U : 0U; }
+unsigned plus_one(const OptionalCardId id) { return id ? *id + 1U : 0U; }
 
 }  // namespace
 
 ViewKey::ViewKey(const Decision& view) {
-    const auto& [state, phase] = view;
-    const auto& [player_count, current_player, starting_player, game_ply, endgame_triggered,
-                 endgame_trigger_player, players, bank_tokens, market_card_ids,
-                 unknown_card_ids, noble_ids] = state;
-    // validate_state: actor follows starter and ply; bank is supply minus holdings;
-    // trigger presence is its flag. Preserve the full ply and even non-game-like but
-    // valid prestige/bonus counts (not empirical maxima from two-player games).
+    const State& state = view.state;
+    const DecisionPhase phase = view.phase;
+    // Preserve full ply and any valid prestige/bonus counts (not empirical two-player maxima).
     static_assert(kMaxPlayers <= 4 && kNobleCount < 255 && kGemSupply < 16 && kGoldSupply < 16);
-    static_cast<void>(current_player);
-    static_cast<void>(endgame_triggered);
-    static_cast<void>(bank_tokens);
-    if (player_count != kPlayerCount) throw std::logic_error("view key seat count mismatch");
+    if (state.player_count != kPlayerCount) throw std::logic_error("view key seat count mismatch");
     auto* const begin = reinterpret_cast<unsigned char*>(words_.data());
-    std::memcpy(begin, &game_ply, sizeof(game_ply));
-    auto* out = begin + sizeof(game_ply);
-    *out++ = (phase == DecisionPhase::Cleanup ? 1U : 0U) | (starting_player << 1)
-        | ((endgame_trigger_player ? *endgame_trigger_player + 1U : 0U) << 3);
+    std::memcpy(begin, &state.game_ply, sizeof(state.game_ply));
+    auto* out = begin + sizeof(state.game_ply);
+    *out++ = (phase == DecisionPhase::Cleanup ? 1U : 0U) | (state.starting_player << 1)
+        | ((state.endgame_trigger_player ? *state.endgame_trigger_player + 1U : 0U) << 3);
     for (std::size_t seat = 0; seat < kPlayerCount; ++seat) {
-        const auto& [tokens, bonuses, prestige, purchased_cards, noble_count, reserves] = players[seat];
-        static_cast<void>(purchased_cards);  // sum of bonuses
+        const PlayerState& player = state.players[seat];
         static_assert(kTokenColorCount % 2 == 0);
-        for (std::size_t i = 0; i < tokens.size(); i += 2) *out++ = tokens[i] | (tokens[i + 1] << 4);
-        out = std::copy(bonuses.begin(), bonuses.end(), out);
-        *out++ = static_cast<unsigned char>(prestige);
-        *out++ = prestige >> 8;
-        *out++ = noble_count;
-        // 0: empty; 1..C: public identity; 129..128+C: private identity;
-        // C+1..C+tiers: an unknown private card. A known card fixes its tier.
+        for (std::size_t i = 0; i < player.tokens.size(); i += 2) {
+            *out++ = player.tokens[i] | (player.tokens[i + 1] << 4);
+        }
+        out = std::copy(player.bonuses.begin(), player.bonuses.end(), out);
+        *out++ = static_cast<unsigned char>(player.prestige);
+        *out++ = player.prestige >> 8;
+        *out++ = player.noble_count;
+        // 0 empty; 1..C public; 129..128+C private; C+1..C+tiers unknown private card.
         static_assert(kCardCount + kTierCount < 128);
-        for (const auto& reserve : reserves) {
+        for (const auto& reserve : player.reserves) {
             if (!reserve) {
                 *out++ = 0;
                 continue;
             }
-            const auto& [tier, id, concealed] = *reserve;
-            *out++ = id ? (plus_one(id) | (concealed ? 128U : 0U)) : kCardCount + tier;
+            const auto id = reserve->card_id;
+            *out++ = id ? (plus_one(id) | (reserve->concealed ? 128U : 0U)) : kCardCount + reserve->tier;
         }
     }
-    for (const auto& id : market_card_ids) *out++ = plus_one(id);
-    for (std::size_t i = 0; i < kVisibleNobleCount; ++i) *out++ = plus_one(noble_ids[i]);
+    for (const auto& id : state.market_card_ids) *out++ = plus_one(id);
+    for (std::size_t i = 0; i < kVisibleNobleCount; ++i) *out++ = plus_one(state.noble_ids[i]);
     if (out != begin + kFieldBytes) throw std::logic_error("view key field width mismatch");
-    std::copy(unknown_card_ids.words().begin(), unknown_card_ids.words().end(), words_.begin() + kFieldWords);
+    std::copy(state.unknown_card_ids.words().begin(), state.unknown_card_ids.words().end(), words_.begin() + kFieldWords);
 }
 
 std::uint64_t ViewKey::progress() const noexcept {
@@ -93,16 +86,15 @@ const MemoizedEvaluation* EvaluationMemo::find(const ViewKey& key) const {
 }
 
 void EvaluationMemo::insert(
-    const ViewKey& key, const std::shared_ptr<const std::vector<float>>& logits,
+    const ViewKey& key, const SharedLogits& logits,
     const SeatUtilities& utility) {
     if (find(key)) return;
     if (records_.size() >= kRecordBound) {
         records_.erase(records_.begin(), records_.begin() + static_cast<std::ptrdiff_t>(kRecordBound / 2));
         rebuild_index();
     }
-    // A worker retains its capacity across roots. Doubling a full table pays for up
-    // to a whole unused generation of exact keys (and both buffers during growth).
-    // Geometric growth still amortizes moves, without this high-water ratchet.
+    // Workers keep capacity across roots; doubling a full table would ratchet a whole unused
+    // generation of keys.
     const auto size = records_.size();
     if (size == records_.capacity() && size >= 16) {
         records_.reserve(std::min(kRecordBound, size + size / 4));

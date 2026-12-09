@@ -145,7 +145,7 @@ def test_random_and_teacher_evaluation_arena_is_native_and_deterministic(
         model_locations={model.artifact_ref["payload_sha256"]: model},
         catalog_path=CATALOG,
     )
-    # Resolution fills the defaulted prior opening schedule (`sml-puct-v12`).
+    # Resolution fills the defaulted opening schedule (`sml-puct-v12`).
     assert mixed["players"]["player_b"] == {
         **search_policy, "search": {**search, "prior_opening": None}
     }
@@ -272,7 +272,6 @@ def test_random_and_teacher_evaluation_arena_is_native_and_deterministic(
             for key in ("orientation", "episode_seed", "terminal_reason", "result")
         }
         assert promotion_game["challenger_seat"] == evaluation_game["player_a_seat"]
-    # Work is attributed per arena player and aggregated from the game records.
     assert peer_search["budget_matched"] and not mixed["budget_matched"]
     for evidence, searchers in ((peer_search, ("player_a", "player_b")), (mixed, ("player_b",))):
         totals = {player: dict.fromkeys(evidence["work"][player], 0) for player in evidence["work"]}
@@ -288,8 +287,7 @@ def test_random_and_teacher_evaluation_arena_is_native_and_deterministic(
             player: {name: str(value) for name, value in counts.items()}
             for player, counts in totals.items()
         }
-    # A clean, fresh-tree arena search stops once its selection is decided and is
-    # charged only the simulations it ran.
+    # Fresh-tree search stops once decided; charged only simulations run.
     stopping = {**search_policy, "search": {**search, "simulation_budget": 8, "reuse_tree": False}}
     early = run_evaluation_arena(
         {**request, "player_a": stopping, "player_b": stopping, "pair_count": 1},
@@ -367,14 +365,14 @@ def test_inference_parity_separates_head_rounding_from_scalar_conversion():
     rounded_wdl = wdl + torch.tensor([[0.0, 0.0, 6e-6]])
     probabilities = rounded_wdl.double().softmax(-1)
     value = (probabilities[:, 2] - probabilities[:, 0]).float()
-    # Neither a common policy offset nor propagated WDL rounding is a conversion defect.
+    # Common policy offsets and WDL rounding are not conversion defects.
     _assert_inference_parity((policy, wdl), (rounded_policy, rounded_wdl, value), mask)
     with pytest.raises(AssertionError):
         _assert_inference_parity(
             (policy, wdl), (rounded_policy, rounded_wdl, value + 2e-6), mask
         )
     changed_policy = policy.clone()
-    changed_policy[0, 0] += 8e-5  # Raw ceiling passes but the prior error does not.
+    changed_policy[0, 0] += 8e-5  # Raw ceiling passes; the prior error does not.
     with pytest.raises(AssertionError):
         _assert_inference_parity((policy, wdl), (changed_policy, wdl), mask)
 
@@ -414,8 +412,7 @@ def test_export_publishes_closed_dynamic_artifact_and_rejects_tampering(
         assert np.isfinite(policy).all()
         assert np.isfinite(wdl).all()
 
-    # Widening a batch's candidate grid with illegal rows must move no legal
-    # logit and no WDL: the padded columns are masked, not scored.
+    # Padded illegal columns are masked, not scored.
     legal = probe(2, 4)
     pad_values = {
         "candidate_action_tokens": 0.0,
@@ -461,24 +458,30 @@ def test_cuda_fp16_graph_preserves_io_but_needs_explicit_native_opt_in(tmp_path:
     import onnx
     from splendor_ai.bindings.onnx_runtime import runtime_library
     from splendor_ai.eat.config import EAT_MODEL_CONTRACT, REFERENCE_ARCHITECTURE
-    from splendor_ai.eat.cuda_fp16 import lower
-    from splendor_ai.eat.onnx_export import _create_session, _native_outputs, _run_session as heads
+    from splendor_ai.eat.onnx_export import (
+        _check_mixed_outputs, _create_session, _mixed_graph, _native_outputs, _run_session as heads,
+    )
 
     config = dict(contract=EAT_MODEL_CONTRACT, width=256, state_layers=6, attention_heads=8,
                   feed_forward_width=640, dropout=0., value_readout=dict(kind='candidate_pool', heads=4),
                   architecture=dict(REFERENCE_ARCHITECTURE, feed_forward='swiglu', attention_gate=True))
     model = build_eat_model(config, 7).eval()
     actor = export_onnx_model(save_eat_checkpoint(tmp_path/'weights.pt', model), tmp_path/'full')
-    graph = onnx.load(actor.root/'model.onnx')
-    lower(graph, model.config)
+    graph = _mixed_graph(model, onnx.load(actor.root/'model.onnx'), 'packed')
     marked = tmp_path/'half.onnx'
     onnx.save(graph, marked)
     session = _create_session(marked, ['CPUExecutionProvider'])
+    reference = _create_session(actor.root/'model.onnx', ['CPUExecutionProvider'])
     for probe in (_probe(2, 1, (1, 1)), _probe(2, 557, (557, 3))):
         policy, wdl = heads(session, probe)
         assert policy.dtype == wdl.dtype == torch.float32
         assert torch.all(policy[~probe.action_masks] == -1e9)
         assert torch.isfinite(policy).all() and torch.isfinite(wdl).all()
+        # Probe what search consumes, QKV folded or not.
+        wdl_prob = wdl.double().softmax(-1)
+        _check_mixed_outputs(
+            heads(reference, probe), policy, wdl_prob[:, 2] - wdl_prob[:, 0], probe.action_masks
+        )
     with pytest.raises(ValueError, match='requires SML_ONNX_PROVIDER=cuda-fp16'):
         _native_outputs(marked, runtime_library(), probe)
 
@@ -551,8 +554,6 @@ def test_export_and_native_arena_canary(
 
 
 def test_a_timed_arena_searches_each_turn_on_its_clock(checkpoint, tmp_path: Path) -> None:
-    """Unresolved clocked searches exceed the training budget; resolved decisions stop
-    without heuristic settling. Clock charges and simulated replay remain consistent."""
     model = export_onnx_model(checkpoint, tmp_path / "model")
     search = {
         "contract": "sml-puct-v12",
@@ -598,7 +599,12 @@ def test_a_timed_arena_searches_each_turn_on_its_clock(checkpoint, tmp_path: Pat
     }
     for game in evidence["pairs"][0]["games"]:
         work = game["work"]["player_a"]
-        assert work["clock_ms"] >= 20 * (work["main_decisions"] - work["resolved_stops"]) > 0
+        budget_ms = clock["milliseconds"] * (work["main_decisions"] - work["resolved_stops"])
+        # The timer rounds clock time already spent to whole milliseconds on
+        # each decision. The arena rounds the sum of actual elapsed time once.
+        decisions = work["main_decisions"] + work["cleanup_decisions"]
+        assert budget_ms > 0
+        assert work["clock_ms"] >= budget_ms - (decisions + 1) // 2
         assert work["simulations"] > work["main_decisions"] + work["cleanup_decisions"]
     assert sum(
         game["work"]["player_a"]["resolved_stops"] for game in evidence["pairs"][0]["games"]
@@ -635,10 +641,49 @@ def test_a_timed_arena_searches_each_turn_on_its_clock(checkpoint, tmp_path: Pat
         run_timed_arena({**request, "player_a": unreused}, model_locations=locations)
 
 
+def test_graph_reuse_rejects_untraced_integer_initializer(monkeypatch):
+    import onnx
+    from splendor_ai.eat import graph_reuse
+
+    class Weighted(torch.nn.Module):
+        config = {}
+        weight: torch.nn.Parameter
+
+        def __init__(self, weight):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor([weight]))
+
+    def trace(model, optimize):
+        make = onnx.helper
+        weight = model.weight.detach().numpy()
+        initializers = [onnx.numpy_helper.from_array(weight, "weight")]
+        nodes = []
+        if optimize:
+            initializers.append(onnx.numpy_helper.from_array(weight.astype(np.int64), "new_int"))
+            converted = "new_int"
+        else:
+            nodes.append(make.make_node("Cast", ["weight"], ["raw_int"], to=onnx.TensorProto.INT64))
+            converted = "raw_int"
+        nodes.extend([
+            make.make_node("Cast", [converted], ["t"], to=onnx.TensorProto.FLOAT),
+            make.make_node("Add", ["t", "weight"], ["result"]),
+        ])
+        output = make.make_tensor_value_info("result", onnx.TensorProto.FLOAT, [1])
+        return make.make_model(make.make_graph(nodes, "threshold", [], [output], initializers))
+
+    monkeypatch.setattr(graph_reuse, "_last", None)
+    monkeypatch.setattr(graph_reuse, "_declined", set())
+    first = Weighted(0.25)
+    graph_reuse.remember(first, trace(first, True))
+    # The differential probe stays below 1, so cannot detect the fold.
+    assert graph_reuse.refreshed(Weighted(0.5), trace) is None
+    assert graph_reuse.refreshed(Weighted(1.25), trace) is None
+
+
 def test_repeated_export_writes_the_graph_a_fresh_export_writes(
     checkpoint, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A later export of the same configuration rebinds the earlier graph to new weights."""
+    """A later export rebinds the earlier graph to new weights."""
     from splendor_ai.eat import graph_reuse
 
     monkeypatch.setattr(graph_reuse, "_last", None)
@@ -665,10 +710,7 @@ def test_repeated_export_writes_the_graph_a_fresh_export_writes(
 def test_structural_variants_export_qualified_actors_that_play(
     checkpoint, tmp_path: Path, variant: str
 ) -> None:
-    """Export qualifies the graph against PyTorch, Python ORT and native execution over
-    both phases, K=1 and K=557, concealed reserves and empty tiers; every structural
-    variant, alone and together, its initially inert branches activated, must pass and
-    then play natively."""
+    """Every variant alone and together, both phases, K=1 and K=557."""
     config = {
         **checkpoint.manifest["resolved_run"]["model"]["resolved_config"],
         "architecture": ARCHITECTURE_VARIANTS[variant],
@@ -696,12 +738,6 @@ def test_structural_variants_export_qualified_actors_that_play(
 def test_evaluation_arena_choices_replay_each_game_exactly(
     checkpoint, tmp_path: Path
 ) -> None:
-    """A model-vs-model game replays from its start coordinate and episode seed, and a
-    sampled raw player's recorded behavior log-probabilities are its weights' softmax.
-
-    Player A is exported from a standalone EAT weights file, as an experiment-owned
-    learner publishes its actor.
-    """
     model = build_eat_model(
         checkpoint.manifest["resolved_run"]["model"]["resolved_config"], 0
     )
@@ -776,7 +812,6 @@ def test_evaluation_arena_choices_replay_each_game_exactly(
                 blind[not sampled] += key.startswith("main|reserve_blind|")
                 null[not sampled] += key.startswith("main|take|d=0,0,0,0,0,0|")
                 if sampled:
-                    # The recorded behavior law is the exported weights' softmax.
                     batch = pack_eat_rows([episode.features()])
                     with torch.no_grad():
                         logits, _ = model(*batch.model_args())
@@ -788,7 +823,7 @@ def test_evaluation_arena_choices_replay_each_game_exactly(
             assert episode.is_terminal()
             terminal = json.loads(episode.terminal())
             assert terminal["reason"] == game["terminal_reason"]
-            # The sole winner; a shared win or none is a draw.
+            # Sole winner; else a draw.
             winner = terminal["winners"][0] if len(terminal["winners"]) == 1 else None
             assert game["result"] == (
                 "draw"
@@ -803,12 +838,12 @@ def test_evaluation_arena_choices_replay_each_game_exactly(
 
 
 def test_raw_policy_records_the_mixture_law(checkpoint, tmp_path: Path) -> None:
-    """Recorded log μ agrees with replay through the actor's view, including CLEANUP: μ
-    mixes the softmax with the exploration law, the product of the declared stage
-    reference (uniform over the families present, a family's intents and an intent's
-    parameters, the null holding its declared share of the take family)."""
+    """μ mixes the softmax with the stage reference (uniform over present families,
+    intents, parameters; null holds its take share).
+    """
     from collections import Counter
 
+    from splendor_ai.bindings._cppsml import _evaluator_work
     from splendor_game import ACTION_FAMILIES
 
     model = build_eat_model(
@@ -827,6 +862,7 @@ def test_raw_policy_records_the_mixture_law(checkpoint, tmp_path: Path) -> None:
         "exploration": {"floor": floor, "reference": {"null_share": share}},
         "proof": None,
     }
+    before = _evaluator_work()["evaluator_requests"]
     value = run_evaluation_arena(
         {
             "max_game_plies": max_game_plies,
@@ -840,6 +876,10 @@ def test_raw_policy_records_the_mixture_law(checkpoint, tmp_path: Path) -> None:
         catalog_path=CATALOG,
         concurrent_games=4,
         parallel_workers=1,
+    )
+    # Decoders share each request; the longest game sets the count.
+    assert _evaluator_work()["evaluator_requests"] - before == max(
+        len(game["choices"]) for pair in value["pairs"] for game in pair["games"]
     )
     families_seen: Counter[str] = Counter()
     checked = shared = 0
@@ -887,7 +927,7 @@ def test_raw_policy_records_the_mixture_law(checkpoint, tmp_path: Path) -> None:
                 episode.select(key)
             assert episode.is_terminal()
     assert checked > 20 and shared > 0
-    # The uniform reference retains support for the model's starved blind-reserve family.
+    # The uniform reference keeps support for the starved blind-reserve family.
     assert families_seen["reserve_blind"] > 0
 
     with pytest.raises(ValueError, match="sampled selection"):
@@ -906,9 +946,9 @@ def test_raw_policy_records_the_mixture_law(checkpoint, tmp_path: Path) -> None:
 
 
 def _game_facts(episode, seat: int) -> tuple[int, int, list[bool], list[bool]]:
-    """The recorded game facts of the episode's decision, from the catalog and the seat's
-    board: leading prestige, the seat's bonuses, and per choice whether it reserves blind
-    and whether it takes the seat to the target and the lead (purchase plus one noble)."""
+    """Leading prestige, seat bonuses, and per choice: blind reserve, reaches target and
+    lead (purchase plus one noble).
+    """
     import json
 
     catalog = json.loads(CATALOG.read_bytes())
@@ -934,10 +974,7 @@ def _game_facts(episode, seat: int) -> tuple[int, int, list[bool], list[bool]]:
 def test_recorded_rows_are_the_learner_seats_decisions(
     checkpoint, tmp_path: Path, learner: str
 ) -> None:
-    """An arena run records exactly each matchup's learner seats' exposed decisions, as
-    the turn episode shows them, grouped by game and seat in play order: features, the
-    privileged view, the sampled choice, its behavior log-probability, the own-turn clock,
-    the seat's terminal reward (a capped game pays 0), the game facts and the action tree."""
+    """Grouped by game and seat in play order; a capped game pays 0."""
     from splendor_ai.arena.play import RecordedMatchup, record_initial_setups
     from splendor_ai.policies.evaluation import raw_policy
 
@@ -945,13 +982,13 @@ def test_recorded_rows_are_the_learner_seats_decisions(
     models = {actor.artifact_ref["payload_sha256"]: actor}
     floored = raw_policy(actor, exploration={"floor": 0.5, "reference": {"null_share": None}})
     plain = raw_policy(actor)
-    max_game_plies = 80  # with this seed, some games end at the cap and some decided
+    max_game_plies = 80  # some games hit the cap
     matchups = [
         RecordedMatchup(floored, plain, learner, 6262, 2),
         RecordedMatchup(floored, plain, "player_a", 6363, 1),
     ]
     played, rows = record_initial_setups(
-        matchups, models, privileged=True, max_game_plies=max_game_plies,
+        matchups, models, max_game_plies=max_game_plies,
         catalog_path=CATALOG, workers=2, concurrent=3,
     )
     view_fields = ("entity_tokens", "entity_masks", "unknown_cards")
@@ -975,7 +1012,7 @@ def test_recorded_rows_are_the_learner_seats_decisions(
                     seat = episode.current_player()
                     if matchup.learner == "both" or seat == orientation:
                         trajectories.setdefault(seat, []).append((
-                            episode.features(), episode.privileged_features(), episode.choices(),
+                            episode.features(), episode.choices(),
                             episode.phase(),
                             episode.game_ply() // 2, key, log_probability,
                             _game_facts(episode, seat),
@@ -986,13 +1023,13 @@ def test_recorded_rows_are_the_learner_seats_decisions(
                 games += 1
                 capped += terminal["reason"] == "max_game_plies"
                 for seat in sorted(trajectories):
-                    # The sole winner; a shared win or none is a draw.
+                    # Sole winner; else a draw.
                     winner = terminal["winners"][0] if len(terminal["winners"]) == 1 else None
                     reward = (
                         0.0 if terminal["reason"] == "max_game_plies" or winner is None
                         else 1.0 if winner == seat else -1.0
                     )
-                    for features, hidden, keys, phase, turn, key, logp, facts, tree in trajectories[seat]:
+                    for features, keys, phase, turn, key, logp, facts, tree in trajectories[seat]:
                         first, end = offsets[row], offsets[row + 1]
                         assert rows["game"][row] == 2 * (first_pair + pair) + orientation
                         assert rows["seat"][row] == seat
@@ -1014,10 +1051,6 @@ def test_recorded_rows_are_the_learner_seats_decisions(
                             np.testing.assert_array_equal(rows[column][first:end], tree[name])
                         for name in (*view_fields, "decision_context"):
                             np.testing.assert_array_equal(rows[name][row], features[name])
-                        for name in view_fields:
-                            np.testing.assert_array_equal(
-                                rows["privileged"][name][row], hidden[name]
-                            )
                         for name in ("candidate_action_tokens", "entity_reference_indices",
                                      "eligible_nobles"):
                             np.testing.assert_array_equal(rows[name][first:end], features[name])
@@ -1084,11 +1117,13 @@ def test_fixed_state_search_preserves_addresses_and_rejects_reuse(checkpoint, tm
     def search_rows(search, concurrent_roots):
         coordinates = np.arange(initial_rows.num_rows, dtype=np.uint64)
         states = pa.Table.from_arrays(
-            [pa.array(coordinates), initial_rows["observation"]],
+            [pa.array(coordinates), initial_rows["observation"],
+             pa.nulls(len(coordinates), pa.string())],
             schema=pa.schema(
                 [
                     pa.field("start_coordinate", pa.uint64(), nullable=False),
                     initial_rows.schema.field("observation").with_name("state"),
+                    pa.field("first_choice", pa.string(), nullable=True),
                 ]
             ),
         )

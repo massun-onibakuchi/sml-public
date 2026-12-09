@@ -1,5 +1,3 @@
-"""Lossless storage boundaries shared by prepared-cache and evidence consumers."""
-
 import numpy as np
 import pytest
 
@@ -8,8 +6,7 @@ from splendor_ai.preparation._storage import PAGE_ROWS, TokenRows, dictionary_pa
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
 def test_native_dictionary_gather_preserves_bits_at_page_and_prefix_boundaries(dtype):
-    # Every row in the first page is distinct: exercise code 65535, not just
-    # a frequently repeated small dictionary. Float rows include signed zero.
+    # Distinct first-page rows exercise code 65535; floats include signed zero.
     bits = np.arange(PAGE_ROWS + 13, dtype=np.uint32)
     if dtype == np.uint8:
         values = bits.view(np.uint8).reshape(-1, 4).copy()
@@ -28,6 +25,6 @@ def test_native_dictionary_gather_preserves_bits_at_page_and_prefix_boundaries(d
         joined[np.array([len(expected)])]
     with pytest.raises(IndexError):
         joined[np.array([-1])]
-    codes[-1] = 13  # second page has only 13 dictionary entries
+    codes[-1] = 13  # second page has 13 dictionary entries
     with pytest.raises(ValueError, match="code outside"):
         full[np.array([len(values) - 1])]

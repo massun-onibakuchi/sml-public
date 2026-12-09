@@ -12,23 +12,17 @@
 
 namespace cppsml {
 
-// Physical-seat-indexed utilities in `[-1, 1]` in the engine's seat-array convention: one
-// entry per seated seat, zero beyond the game's `player_count`.
+// Seat-indexed utilities in `[-1, 1]`; zero beyond `player_count`.
 using SeatUtilities = std::array<float, kMaxPlayers>;
 
-// One input's evaluation: `policy_logits[i]` is the logit of `SearchEvaluationInput::choices[i]`
-// under the evaluator's policy law (their softmax is the policy) and `utility[seat]` is each
-// seat's expected utility. Search reads a node's acting seat's component and never negates
-// a value. Which of the two an evaluation must hold is its input's `need`.
+// Logits align with `choices`; search reads the acting seat's utility and never negates. `need`
+// selects required fields.
 struct SearchEvaluation {
     std::vector<float> policy_logits;
     SeatUtilities utility{};
 };
 
-// The two-seat zero-sum utilities of `value`, the acting seat's expected utility: `value`
-// at `actor`, `-value` at the other seat. An evaluator whose head is actor-relative maps its
-// scalar through this; only two seats make that mapping exact, so an evaluator of a wider
-// game writes every seat's utility itself.
+// `value` at `actor`, `-value` at the other seat; exact only for two seats.
 inline SeatUtilities zero_sum_utility(const std::uint8_t actor, const float value) {
     if (actor >= 2) throw std::invalid_argument("acting seat is out of range");
     SeatUtilities utility{};
@@ -37,22 +31,15 @@ inline SeatUtilities zero_sum_utility(const std::uint8_t actor, const float valu
     return utility;
 }
 
-// What a search reads from one evaluation.
 enum class EvaluationNeed : std::uint8_t {
-    // Utilities and logits.
     Full,
-    // Utilities. The logits may be left empty: an evaluator that computes them apart from
-    // the utilities defers them, and search asks for them only when it first selects
-    // among the decision's choices. One that computes both together returns both.
+    // Logits may be left empty (deferred until search first selects among choices).
     Utility,
-    // Logits; the utilities are not read.
     Policy,
 };
 
-// One staged decision awaiting evaluation: a turn-start MAIN or a same-actor CLEANUP,
-// as its acting seat sees it.
 struct SearchEvaluationInput {
-    // References remain valid only for the duration of SearchEvaluator::evaluate.
+    // References valid only during SearchEvaluator::evaluate.
     const PlayerView& view;
     const std::vector<TurnChoice>& choices;
     EvaluationNeed need{EvaluationNeed::Full};
@@ -64,7 +51,7 @@ public:
     virtual std::vector<SearchEvaluation> evaluate(
         std::span<const SearchEvaluationInput> inputs) = 0;
     virtual std::string identity() const = 0;
-    // Utility requests may omit the legal list; such requests return no logits.
+    // Utility requests may omit the legal list and then return no logits.
     virtual bool state_only_value() const noexcept { return false; }
 };
 

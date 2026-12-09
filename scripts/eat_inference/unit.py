@@ -1,10 +1,7 @@
-"""One bounded Colab unit: FP32/TF32 CUDA and whole-graph FP32/FP16 TensorRT.
-
-Run from repo root: {python} {repo}/scripts/eat_inference/unit.py --work {work}
-The CUDA pair uses the current packed export; the TensorRT pair uses the dense
-export of the same checkpoint. An unavailable TRT engine is evidence, never a
-fallback timing. No production precision option or study training store is changed.
-"""
+"""From repo root: {python} {repo}/scripts/eat_inference/unit.py --work {work}
+Compare packed FP32/TF32 CUDA with dense whole-graph FP32/FP16 TensorRT on one checkpoint.
+Record unavailable engines without timing fallback; leave production precision and study
+training stores unchanged."""
 
 from __future__ import annotations
 
@@ -86,8 +83,8 @@ def agreement(base, probe):
         x, y = (np.array(list(v.values())) for v in (a, b))
         selected.append(x[:, 1].argmax() == y[:, 1].argmax())
         nx, ny = x[:, 0], y[:, 0]
-        # A proof may resolve a root without visits. The actual selected move is
-        # comparable for all roots, a visit distribution only when both have visits.
+        # Proofs can select moves without visits. Compare all selections, but distributions only
+        # for two visited roots.
         if nx.sum() and ny.sum():
             tv.append(float(np.abs(nx / nx.sum() - ny / ny.sum()).sum() / 2))
             top.append(nx.argmax() == ny.argmax())
@@ -158,16 +155,18 @@ def trt_build_outcome(code, stage, log):
         )
     ):
         return "engine_unavailable"
-    return None  # don't turn search, data, cache corruption or measurement failures into skips
+    return None  # Search, data, cache corruption and measurement failures are not skips.
 
 
 def environment(scratch):
+    import splendor_game
+
     packages = Path(sysconfig.get_path("purelib"))
     libs = [
         *packages.glob("nvidia/*/lib"),
         *packages.glob("tensorrt*libs"),
         packages / "torch/lib",
-        packages / "splendor_game/_core/lib",
+        Path(splendor_game.NATIVE_PREFIX) / "lib",
         packages / "onnxruntime/capi",
     ]
     return dict(
@@ -204,7 +203,6 @@ def run(work, scratch, out, summary, deadline):
                     del options["NVIDIA_TF32_OVERRIDE"]
                 start = time.monotonic()
                 remaining = deadline - start
-                # Share remaining time fairly across engine builds; CUDA controls run first.
                 limit = remaining / trt_left if trt else min(180, remaining)
                 if trt:
                     trt_left -= 1
@@ -270,7 +268,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--work", required=True, type=Path)
     args = p.parse_args()
-    # Keep retries disjoint. Only observations/logs are durable, never temporary engines.
+    # Isolate retries; retain observations and logs, not engines.
     work = args.work.resolve()
     out = work / "perf-inference" / f"run-{time.time_ns()}"
     out.mkdir(parents=True)
@@ -288,7 +286,6 @@ def main():
     write(out / "results.json", summary)
     try:
         with tempfile.TemporaryDirectory(prefix="eat-inference-") as tmp:
-            # Reserve a minute within the 40-minute contract for teardown/publication.
             run(work, Path(tmp), out, summary, start + 39 * 60)
         summary["status"] = "finished"
     except BaseException as exc:

@@ -1,4 +1,3 @@
-"""The EAT model family: feature layout, model configuration and network, packed rows,
-ONNX export and published ONNX actors."""
+"""EAT model family."""
 
 __all__: list[str] = []

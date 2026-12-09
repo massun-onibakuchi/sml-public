@@ -8,7 +8,6 @@
   it bounds native builds and the ones `uv sync` runs.
 - While `cppsml/` or the bindings are mid-edit, use `uv run --no-sync`: plain `uv run`
   rebuilds the extension and fails.
-- Never pandas. Use Polars or PyArrow (Parquet) for tabular work.
 - Use `docs/remote-compute.md` when choosing hosts for GPU/CPU work.
 
 ## Design stance
@@ -35,10 +34,17 @@
 - `docs/specs/` — normative contracts, one per subsystem.
 - `docs/research/<slug>.md` — supporting research.
 - `docs/reports/<date>-<slug>.md` — investigations and audits.
+- `docs/findings/<subsystem>-<slug>.md` — one verdict per mechanism tried, dead ends included;
+  query `python3 .agents/hooks/finding_catalog.py` before proposing an experiment or design.
+
+Unless asked for a specific doc change, add or edit Markdown (other than friction logs),
+reports, or artifacts only to repair a statement your change made false, or as the
+experiment-design skill requires. Repair by deleting the statement unless it states an
+intended contract; then update it in place.
 
 ## Working agreement
 
-- Built-in subagents are limited to review, web research, or context-heavy work.
+- Built-in subagents are limited to review, web research, or context-heavy task.
 - Log papercuts and friction (tooling, docs, chores, conventions) as you hit them with `frog log`.
   Run `frog list` first to see what is already known. Do not add global, system, or internal friction.
 - Split work when a non-mechanical change would exceed roughly 2,000 changed lines, or 1,000

@@ -96,17 +96,23 @@
             <td>An earlier LAPIS model won <strong>51 of 64 games</strong>
               against the <a href="https://github.com/paytonjjones/splendorust/blob/1828507b8d2f0e02bc03d102b9c6d29a54fa8d57/web/public/champion.json">SplendoRust batch-8 champion</a>
               on an L4 GPU with two seconds per turn. Endgame proofs cut missed forced wins from <strong>12.3% to 1.2%</strong>.
-              An earlier LAPIS model beat a strong human <strong>2–0</strong>.</td></tr>
+              An earlier LAPIS model beat a strong human <strong>2–0</strong>
+              (<a href="https://blog.bakuchi.workers.dev/posts/splendor-web-client/" target="_blank"
+              rel="noopener" data-testid="about-human-match">match report</a>).</td></tr>
           <tr><th scope="row">Search speed</th>
-            <td><strong>≈ 1,200 simulations/s</strong> on WebGPU (Chromium, Apple M2).</td></tr>
+            <td><strong>≈ 830 simulations/s</strong> with the larger model on WebGPU, <strong>≈ 630</strong> with
+              the smaller one on the CPU (Chromium, Apple M2).</td></tr>
           <tr><th scope="row">Inference latency</th>
-            <td><strong>≈ 11&nbsp;ms</strong> per position on the same WebGPU setup.</td></tr>
+            <td><strong>≈ 12&nbsp;ms</strong> per position on WebGPU with either model.</td></tr>
           <tr><th scope="row">Model</th>
-            <td>A 0.99&nbsp;M-parameter transformer learns from self-play and larger teacher models.
-              It ranks legal moves and estimates the chances of a win, draw or loss.</td></tr>
+            <td>With a GPU, a 6.5&nbsp;M-parameter transformer from the seventh generation of self-play
+              (Lapis XL); on a CPU, a 0.99&nbsp;M-parameter student of larger teachers (Lapis). Both rank legal
+              moves and estimate the chances of a win, draw or loss.</td></tr>
           <tr><th scope="row">Thinking engine</th>
             <td>Chance-aware tree search (PUCT) explores moves with tree reuse and pondering on the opponent's
-              turn. A df-pn prover checks endgames at the root (4 turns, 100,000 nodes).</td></tr>
+              turn. It infers a hidden reserved card from how its owner has played since, and judges the
+              opponent's replies knowing its own hidden cards. A df-pn prover checks endgames at the root
+              (4 turns, 100,000 nodes).</td></tr>
         </tbody>
       </table>
       <p class="notes">Browser speeds depend on the device and position.</p>

@@ -25,12 +25,16 @@ the composition adds; [browser play](web.md) shares it.
 
 ## Actors
 
-[ui/versus.json](../../ui/versus.json) supplies rules, search and pinned actors to both
-surfaces. Resolve actor paths relative to setup and verify payload digests. The last
-configured actor is the default AI seat. Labels are display-only; actor identity, game IDs
-and archive records use the actor's payload digest, never labels or paths. Each agent seat
-has its own search and retained tree, also when two seats play one actor. Both boards
-offer every configured actor.
+[ui/versus.json](../../ui/versus.json) pins the offered actors and the default AI seat of each
+production target: native GPU, browser WebGPU, browser CPU and native CPU. A target offers
+every actor unless an entry lists its `targets`. Localhost serves its host's native target,
+chosen by whether native inference runs on a GPU; [browser play](web.md) offers the actors of
+both browser targets and defaults to the one of the backend the player prefers. Models may
+differ by target: a large network is the default only where its evaluations are cheap enough.
+Resolve actor paths relative to setup and verify payload digests. Labels are display-only;
+actor identity, game IDs and archive records use the actor's payload digest, never labels or
+paths. Each agent seat has its own search, retained tree and belief, also when two seats play
+one actor.
 
 ## Views
 
@@ -56,13 +60,25 @@ URL-hash views: start (`#/`, default), board (`#/play`), About (`#/about`).
 
 ## Agent search
 
-Use the setup's clean deterministic PUCT with reuse enabled and
-[open-ended invocations](search.md#open-ended-invocations). Budget is measured time, not
+Rules and each model family's play operator, its search and belief, come from the
+package's deployed policies ([`board_play`](../../splendor_ai/policies/deployed.py)), as
+fixed-work studies use them; the board adds no search setting of its own. Both surfaces
+drive one native [`TurnSearchDriver`](../../cppsml/include/cppsml/play/turn.hpp) per agent
+seat: clean deterministic PUCT with tree reuse and
+[open-ended invocations](search.md#open-ended-invocations). An EAT plays the operator measured
+against the earlier one at equal turn time: no opponent-model simulations,
+[world-valued leaves](search.md#world-valued-leaves) (`own`) and a
+[belief](search.md#belief-tracking) over other seats' concealed reserves. The belief folds
+the other seats' choices of the game's public history before each search, so a restored match
+rebuilds it from its log; the agent's own reserves stay uniform to a ponder rooted at a
+human's decision. Its evaluations are the decision's time. Budget is measured time, not
 simulations: results are not comparable to fixed-budget arena evidence. Optional pondering
 searches a human's current decision and re-roots through the actual choice. The
-[leaf batch](search.md#leaf-batches) is the setup's `leaf_batch` on the localhost board and
-per model family and backend in [browser play](web.md#model-and-search). The log records
-search and leaf batching as the match's conditions.
+[leaf batch](search.md#leaf-batches) is resolved per model family and backend. On the
+localhost board `leaf_batch: null` selects 16 for a GPU EAT and one for CPU EAT or
+NNUE; a positive integer explicitly fixes the batch for all seats. Both localhost and
+[browser play](web.md#model-and-search) record the resolved operators and family leaf
+batches in the match conditions.
 
 To bound retained trees even during untimed pondering, localhost caps aggregate root visits;
 [browser play](web.md#model-and-search) limits memory per agent seat instead.

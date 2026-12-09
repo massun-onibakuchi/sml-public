@@ -1,8 +1,7 @@
 // Reproducible style and shared-state diagnostics for the native rule policies.
-// No model, Python, or hosted compute is required.
 
 #include "splendor/seed.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "splendor/catalog.hpp"
 #include "splendor/state.hpp"
 #include "splendor/turn.hpp"
@@ -47,7 +46,6 @@ struct Options {
     std::uint32_t max_game_plies = 160;
 };
 
-// The named rule policy at its default configuration.
 cppsml::RulePolicy named_policy(const std::string& policy, const std::string& opponent_profile) {
     if (policy == "opponent-denial") {
         const auto profile = opponent_profile == "engine-builder"
@@ -117,7 +115,6 @@ Options parse(const int argc, char** argv) {
     return options;
 }
 
-// The profiled seat's turns, from its MAIN choices.
 struct Style {
     std::array<std::uint64_t, splendor::kTierCount> bought_by_tier{};
     std::uint64_t cards_bought{};
@@ -127,12 +124,13 @@ struct Style {
     std::uint64_t longest_non_buy_run{};
 
     void observe(const TurnChoice& main, const Catalog& catalog) {
-        const auto family = main.primary.family;
+        const auto family = main.family();
         if (family == PrimaryFamily::BuyVisible || family == PrimaryFamily::BuyReserved) {
             current_non_buy_run = 0;
             ++cards_bought;
-            if (!main.primary.target_card_id) throw std::logic_error("buy action has no card id");
-            const auto tier = catalog.card(*main.primary.target_card_id).tier;
+            const auto card = main.target_card_id();
+            if (!card) throw std::logic_error("buy action has no card id");
+            const auto tier = catalog.card(*card).tier;
             ++bought_by_tier[tier - 1];
         } else {
             ++current_non_buy_run;
@@ -144,7 +142,6 @@ struct Style {
     }
 };
 
-// The profiled seat's MAIN decisions and how the rule policies agree on them.
 struct Coverage {
     std::vector<std::size_t> candidate_counts;
     std::uint64_t late_states{};
@@ -179,11 +176,11 @@ struct Coverage {
         ++compared_states;
     }
 
-    // A MAIN choice's action apart from its payment.
     static std::string action_group(const TurnChoice& choice) {
-        TurnChoice collapsed = choice;
-        collapsed.primary.payment.fill(0);
-        return splendor::choice_key(collapsed);
+        if (choice.is_cleanup()) return splendor::choice_key(choice);
+        splendor::Primary collapsed = choice.primary();
+        collapsed.payment.fill(0);
+        return splendor::choice_key(TurnChoice::from_primary(collapsed, choice.eligible_nobles()));
     }
 
     static std::string greedy_action(const std::vector<float>& probabilities,

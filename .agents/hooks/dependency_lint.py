@@ -1,28 +1,6 @@
 #!/usr/bin/env python3
-"""Check the capability dependency graphs of `splendor_ai` and `cppsml` statically.
-
-Python 3.11+; standard library only; nothing is imported or compiled. Every
-`splendor_ai` module's local imports, lazy ones included, may reach only the capability
-packages its own package declares in `PACKAGES`: the graph points downward, and an
-undeclared package is a finding. The torch-free modules (`TORCH_FREE`: execution drivers,
-their contracts and published-actor access) must not reach the training stack through any
-chain of local imports. Literal `importlib.import_module`/`__import__` calls are
-followed; unresolved dynamic imports fail inspection rather than passing. Native includes
-across capabilities must use public `cppsml/<capability>/` headers allowed by
-`NATIVE_CAPABILITIES`. This is a static source boundary, not a runtime isolation proof. The
-game engine and the play host live in the `splendor-game` repository, which cannot import
-this one.
-
-Source rules keep eliminated duplication from returning. `[private]`: `splendor_ai` and
-`ui` modules reach no `_private` name of another `splendor_ai` module, by import or by
-attribute of an imported module; the native extension's raw entry points
-(`splendor_ai.bindings._cppsml`) are the one exception.
-`[catalog]`: `splendor_ai.bindings.STANDARD_CATALOG` is the one path of the standard catalog
-in Python; no other module spells it (`CATALOG_PATH_EXEMPT` lists remote-tree templates).
-`[native-sha256]`, `[native-json]`: native code (engine, cppsml, browser glue, tools) has one
-SHA-256 (`splendor/sha256.hpp`) and one JSON parser (`splendor/json.hpp`): no second
-implementation, vendored library or hand-written JSON cursor.
-"""
+"""Lint Python imports, native includes, public APIs without a product caller and per-element
+bridge conversions, without loading code. This checks source boundaries, not runtime isolation."""
 
 from __future__ import annotations
 
@@ -31,12 +9,13 @@ import ast
 import json
 import re
 import sys
-from collections import deque
+import tomllib
+from collections import Counter, deque
 from functools import cache
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-# Each capability package and the packages it may import besides itself. `cli` (with
-# `__main__`) composes every capability; the package root imports none.
+# Allowed imports beyond self. cli and __main__ compose all capabilities; the root imports none.
 PACKAGES: dict[str, tuple[str, ...]] = {
     "artifacts": (),
     "bindings": (),
@@ -56,8 +35,10 @@ PACKAGES: dict[str, tuple[str, ...]] = {
     ),
 }
 _COMPOSITION_ROOTS = {"cli", "__main__"}
-# Arenas, episode producers and boards open published actors without the training stack:
-# these modules, and everything they import, never reach it.
+# These checkout trees consume the installed product, never the reverse.
+_OUTER_TREES = {"ui", "web", "scripts", "tests", "artifacts"}
+# Published-actor consumers, offline preparation, rollout collection and lightweight contracts
+# must stay transitively training-free.
 TORCH_FREE = (
     "splendor_ai/artifacts",
     "splendor_ai/bindings",
@@ -66,17 +47,43 @@ TORCH_FREE = (
     "splendor_ai/sources",
     "splendor_ai/arena",
     "splendor_ai/actors",
+    "splendor_ai/preparation",
     "splendor_ai/eat/layout.py",
     "splendor_ai/eat/config.py",
     "splendor_ai/eat/actor.py",
+    "splendor_ai/eat/features.py",
     "splendor_ai/nnue/actor.py",
     "splendor_ai/nnue/config.py",
+    "splendor_ai/training/contracts.py",
+    "splendor_ai/training/window/cadence.py",
+    "splendor_ai/training/window/currency.py",
+    "splendor_ai/training/window/metrics.py",
+    "splendor_ai/training/window/plan.py",
+    "splendor_ai/ppo/game_stages.py",
+    "splendor_ai/ppo/rollout.py",
+    "splendor_ai/ppo/value_targets.py",
+    "splendor_ai/loop/elo.py",
+    "splendor_ai/loop/records.py",
 )
 TRAINING_STACK = ("torch", "lightning", "pytorch_lightning")
 
-# Each native capability (`cppsml/include/cppsml/<name>/`, `cppsml/src/<name>/`) and the
-# capabilities its includes may reach besides itself; the engine (`splendor/`) and vendored
-# libraries are always available.
+# Prepared caches and EAT evidence windows feed one update engine as separate row sources
+# (docs/specs/experiment-system.md#architecture): the evidence side never reads the prepared-cache
+# path, and only composition roots reach into the evidence side.
+EVIDENCE_WINDOW = ("splendor_ai.preparation.evidence", "splendor_ai.training.window")
+PREPARED_CACHE = (
+    *(f"splendor_ai.preparation.{name}" for name in (
+        "cache", "composition", "features", "policy_targets", "sampling", "split")),
+    *(f"splendor_ai.training.{name}" for name in (
+        "data", "evaluation", "fit", "learner", "reference_entropy", "row_metrics", "value_means")),
+)
+
+# Public functions and classes need a product caller; tests alone do not keep one (AGENTS.md:
+# no test-only helpers on a public API). `path:name` entries are reviewed exceptions.
+PUBLIC_API_EXEMPT: set[str] = set()
+_PRODUCT_TREES = ("splendor_ai", "scripts", "ui", "artifacts")
+
+# Allowed includes beyond self; engine and vendored headers are always available.
 NATIVE_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "common": (),
     "policy": ("common",),
@@ -87,17 +94,44 @@ NATIVE_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "nnue": ("common",),
     "inference": ("common", "eat", "policy"),
     "actor": ("common", "inference", "nnue", "policy"),
-    "play": ("actor", "common", "eat", "policy", "search"),
+    "play": ("actor", "common", "search"),
     "episode": ("actor", "common", "policy", "rule", "search"),
-    "arena": ("actor", "common", "dfpn", "eat", "episode", "policy", "rule", "search"),
+    "arena": ("actor", "common", "eat", "policy", "rule", "search"),
     "training": ("common", "search"),
-    "arrow": ("actor", "common", "eat", "episode", "nnue", "policy", "rule", "search"),
+    "arrow": ("actor", "common", "eat", "episode", "nnue"),
     "bindings": (
         "actor", "arena", "arrow", "common", "eat", "episode", "inference", "nnue", "play",
         "policy", "rule", "search", "training",
     ),
 }
+# Browser-facing `turn.{hpp,cpp}` (`cppsml_play`) must remain actor-free.
+_NATIVE_FILE_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "cppsml/include/cppsml/play/turn.hpp": ("common", "search"),
+    "cppsml/src/play/turn.cpp": ("common", "search"),
+}
+_CMAKE_TARGET_CAPABILITY: dict[str, tuple[str, tuple[str, ...] | None]] = {
+    "cppsml_common": ("common", None),
+    "cppsml_policy": ("policy", None),
+    "cppsml_rules": ("rule", None),
+    "cppsml_dfpn": ("dfpn", None),
+    "cppsml_search": ("search", None),
+    "cppsml_eat": ("eat", None),
+    "cppsml_nnue": ("nnue", None),
+    "cppsml_onnx": ("inference", None),
+    "cppsml_actor": ("actor", None),
+    "cppsml_play": ("play", ("common", "search")),
+    "cppsml_play_actor": ("play", None),
+    "cppsml_episode": ("episode", None),
+    "cppsml_arena": ("arena", None),
+    "cppsml_training": ("training", None),
+    "cppsml_arrow": ("arrow", None),
+    "cppsml_bindings": ("bindings", None),
+}
+_CMAKE_VENDORED_TARGETS = frozenset({"cppsml_nanoarrow"})
 _NATIVE_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.MULTILINE)
+_CYTHON_EXTERN = re.compile(r'^[ \t]*cdef[ \t]+extern[ \t]+from[ \t]+"([^"]+)"', re.MULTILINE)
+_CMAKE_ADD_LIBRARY = re.compile(r"\badd_library\(\s*(cppsml_\w+)\b")
+_CMAKE_LINK_LIBRARIES = re.compile(r"\btarget_link_libraries\(\s*(cppsml_\w+)\b([^)]*)\)", re.DOTALL)
 
 
 def _matches(module: str, prefixes: tuple[str, ...]) -> bool:
@@ -117,7 +151,9 @@ def _absolute(root: Path, path: Path, module: str, level: int) -> str:
     return ".".join([*package[: len(package) - level + 1], *filter(None, module.split("."))])
 
 
-def _imports(root: Path, path: Path, tree: ast.AST) -> list[tuple[int, str]]:
+def _imports(
+    root: Path, path: Path, tree: ast.AST, *, require_resolved: bool,
+) -> list[tuple[int, str]]:
     edges = []
     loaders = {"__import__"}
     importlib_names = {"importlib"}
@@ -128,6 +164,8 @@ def _imports(root: Path, path: Path, tree: ast.AST) -> list[tuple[int, str]]:
                 if alias.name == "importlib":
                     importlib_names.add(alias.asname or alias.name)
         elif isinstance(node, ast.ImportFrom):
+            if node.level and not require_resolved:
+                continue
             module = _absolute(root, path, node.module or "", node.level)
             edges.append((node.lineno, module))
             for alias in node.names:
@@ -154,11 +192,15 @@ def _imports(root: Path, path: Path, tree: ast.AST) -> list[tuple[int, str]]:
             else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
         )
         if not isinstance(name_arg, ast.Constant) or not isinstance(name_arg.value, str):
+            if not require_resolved:
+                continue
             raise ValueError(
                 f"{path.relative_to(root)}:{node.lineno}: cannot statically resolve dynamic import"
             )
         name = name_arg.value
         if name.startswith("."):
+            if not require_resolved:
+                continue
             raise ValueError(
                 f"{path.relative_to(root)}:{node.lineno}: unresolved relative dynamic import"
             )
@@ -167,8 +209,6 @@ def _imports(root: Path, path: Path, tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def _capability(root: Path, path: Path) -> str:
-    """The capability package of a module below `splendor_ai`: its first path component
-    (a top-level module's stem), or the empty string for the package root."""
     parts = path.relative_to(root / "splendor_ai").parts
     if len(parts) > 1:
         return parts[0]
@@ -177,16 +217,17 @@ def _capability(root: Path, path: Path) -> str:
 
 def _layer_findings(root: Path, path: Path, edges: list[tuple[int, str]]) -> list[str]:
     own = _capability(root, path)
-    if own in _COMPOSITION_ROOTS:
-        return []
     location = path.relative_to(root)
-    if own and own not in PACKAGES:
+    if own and own not in PACKAGES and own not in _COMPOSITION_ROOTS:
         return [f"{location}:1: [layer] undeclared capability package: splendor_ai.{own}"]
     allowed = {own, *PACKAGES.get(own, ())}
     findings = []
     for line, module in edges:
         parts = module.split(".")
-        if parts[0] != "splendor_ai" or len(parts) < 2 or parts[1] in allowed:
+        if parts[0] in _OUTER_TREES:
+            findings.append(f"{location}:{line}: [layer] product code may not import {module}")
+        if (own in _COMPOSITION_ROOTS or parts[0] != "splendor_ai"
+                or len(parts) < 2 or parts[1] in allowed):
             continue
         findings.append(
             f"{location}:{line}: [layer] splendor_ai.{own or '__init__'} may not import "
@@ -195,17 +236,46 @@ def _layer_findings(root: Path, path: Path, edges: list[tuple[int, str]]) -> lis
     return findings
 
 
-# Python trees whose modules may not spell the catalog path, and those that may not import
-# another module's private names.
+def _row_source_findings(root: Path, path: Path, edges: list[tuple[int, str]]) -> list[str]:
+    if _capability(root, path) in _COMPOSITION_ROOTS:
+        return []
+    location = path.relative_to(root)
+    module = ".".join(location.with_suffix("").parts).removesuffix(".__init__")
+    forbidden = PREPARED_CACHE if _matches(module, EVIDENCE_WINDOW) else EVIDENCE_WINDOW
+    return [
+        f"{location}:{line}: [row-source] {module} may not import {prefix}"
+        for line, target in edges
+        for prefix in forbidden
+        if _matches(target, (prefix,))
+    ]
+
+
+def _module_cycle(root: Path, modules: dict[Path, list[tuple[int, str]]]) -> list[str]:
+    """Exclude implicit parent initialization from the import graph."""
+    graph = {
+        ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__"):
+        {module for _, module in edges}
+        for path, edges in modules.items()
+    }
+    try:
+        TopologicalSorter({
+            name: sorted((edges & graph.keys()) - {name}) for name, edges in graph.items()
+        }).prepare()
+    except CycleError as error:
+        # Reverse graphlib's order for importer -> importee.
+        return ["[module-cycle] " + " -> ".join(reversed(error.args[1]))]
+    return []
+
+
 _CATALOG_TREES = ("splendor_ai", "ui", "tests", "web", "scripts")
+_PYTHON_TREES = (*_CATALOG_TREES, ".agents", ".github", "artifacts", "cppsml", "examples")
 _PRIVATE_TREES = ("splendor_ai", "ui")
 _CATALOG_SUFFIX = "sml-standard-catalog-v1/catalog.json"
 CATALOG_PATH_EXEMPT = {
-    "splendor_ai/bindings/__init__.py",  # the owner
-    "scripts/kaggle/python_entry.py",  # a path in the remote kernel's source tree
+    "splendor_ai/bindings/__init__.py",
+    "scripts/kaggle/python_entry.py",  # Remote kernel source tree.
 }
-# Generated, vendored and environment directories inside the scanned trees.
-_SKIPPED_PARTS = frozenset({"node_modules", "build", "dist", "target", ".venv", "__pycache__"})
+_SKIPPED_PARTS = frozenset({"node_modules", "build", "dist", "target", ".venv", "venv", "__pycache__"})
 
 
 _NATIVE_MODULE = "splendor_ai.bindings._cppsml"
@@ -232,10 +302,8 @@ def _is_module(root: Path, module: str) -> bool:
 
 
 def _private_findings(root: Path, path: Path, tree: ast.AST, location: str) -> list[str]:
-    """`_private` names of another `splendor_ai` module reached by `from m import _x` or by
-    attribute access through an imported module (`m._x`), except native entry points."""
     findings = []
-    modules: dict[str, str] = {}  # local name -> imported splendor_ai module
+    modules: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -288,9 +356,100 @@ def _source_findings(root: Path, path: Path, tree: ast.AST) -> list[str]:
     return findings
 
 
+_PANDAS_REMEDY = "use Polars or PyArrow instead"
+_REQUIREMENT_NAME = re.compile(r"\s*([A-Za-z0-9_.-]+)")
+
+
+def _pandas_metadata_findings(root: Path) -> list[str]:
+    findings = []
+    manifest = root / "pyproject.toml"
+    if manifest.is_file():
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        project = data.get("project", {})
+        sections = {
+            "build-system.requires": data.get("build-system", {}).get("requires", []),
+            "project.dependencies": project.get("dependencies", []),
+            **{f"project.optional-dependencies.{key}": value
+               for key, value in project.get("optional-dependencies", {}).items()},
+            **{f"dependency-groups.{key}": value
+               for key, value in data.get("dependency-groups", {}).items()},
+        }
+        for section, requirements in sections.items():
+            for requirement in requirements:
+                # Dependency groups may also contain {include-group = "..."} entries.
+                match = _REQUIREMENT_NAME.match(requirement) if isinstance(requirement, str) else None
+                if match and match[1].lower() == "pandas":
+                    findings.append(f"pyproject.toml: {section}: [pandas] {requirement}; {_PANDAS_REMEDY}")
+
+    lock = root / "uv.lock"
+    if lock.is_file():
+        data = tomllib.loads(lock.read_text(encoding="utf-8"))
+        if any(package["name"].lower() == "pandas" for package in data.get("package", [])):
+            findings.append(f"uv.lock: [pandas] pandas is in the resolved dependencies; {_PANDAS_REMEDY}")
+    return findings
+
+
+def _check_header_boundary(
+    location: str, text: str, own: str, allowed: set[str], pattern: re.Pattern[str]
+) -> list[str]:
+    findings = []
+    for match in pattern.finditer(text):
+        header = match.group(1)
+        parts = Path(header).parts
+        if ".." in parts:
+            reason = f"parent-relative include: {header}"
+        elif len(parts) > 1 and parts[0] in NATIVE_CAPABILITIES and parts[0] != own:
+            reason = f"{own} may not include a private header of {parts[0]}: {header}"
+        elif len(parts) > 2 and parts[0] == "cppsml" and parts[1] not in allowed:
+            reason = f"{own} may not include {header}"
+        else:
+            continue
+        line = text.count("\n", 0, match.start()) + 1
+        findings.append(f"{location}:{line}: [native-layer] {reason}")
+    return findings
+
+
+def _cmake_link_findings(root: Path) -> list[str]:
+    cmake = root / "cppsml/CMakeLists.txt"
+    if not cmake.is_file():
+        return []
+    raw_lines = cmake.read_text(errors="replace").splitlines()
+    stripped_lines = []
+    for raw in raw_lines:
+        if raw.lstrip().startswith("enable_testing("):
+            break
+        stripped_lines.append(raw.split("#", 1)[0])
+    product_cmake = "\n".join(stripped_lines)
+    findings = []
+    for match in _CMAKE_ADD_LIBRARY.finditer(product_cmake):
+        target = match.group(1)
+        if target not in _CMAKE_TARGET_CAPABILITY and target not in _CMAKE_VENDORED_TARGETS:
+            line = product_cmake.count("\n", 0, match.start()) + 1
+            findings.append(
+                f"cppsml/CMakeLists.txt:{line}: [native-layer] undeclared CMake library: {target}"
+            )
+    for match in _CMAKE_LINK_LIBRARIES.finditer(product_cmake):
+        target = match.group(1)
+        if target in _CMAKE_VENDORED_TARGETS or target not in _CMAKE_TARGET_CAPABILITY:
+            continue
+        own, override = _CMAKE_TARGET_CAPABILITY[target]
+        allowed = {own, *(NATIVE_CAPABILITIES[own] if override is None else override)}
+        line = product_cmake.count("\n", 0, match.start()) + 1
+        for token in match.group(2).split():
+            if not token.startswith("cppsml_") or token in _CMAKE_VENDORED_TARGETS:
+                continue
+            if token not in _CMAKE_TARGET_CAPABILITY:
+                findings.append(
+                    f"cppsml/CMakeLists.txt:{line}: [native-layer] {target} may not link {token}"
+                )
+            elif _CMAKE_TARGET_CAPABILITY[token][0] not in allowed:
+                findings.append(
+                    f"cppsml/CMakeLists.txt:{line}: [native-layer] {target} may not link {token}"
+                )
+    return findings
+
+
 def _native_findings(root: Path) -> list[str]:
-    """Every include of a native capability that reaches a capability its entry in
-    `NATIVE_CAPABILITIES` does not allow, and every undeclared capability directory."""
     findings = []
     for base in (root / "cppsml/include/cppsml", root / "cppsml/src"):
         if not base.is_dir():
@@ -302,30 +461,30 @@ def _native_findings(root: Path) -> list[str]:
                     f"{directory.relative_to(root)}: [native-layer] undeclared capability: {own}"
                 )
                 continue
-            allowed = {own, *NATIVE_CAPABILITIES[own]}
+            default_allowed = {own, *NATIVE_CAPABILITIES[own]}
             for path in sorted(directory.rglob("*")):
                 if path.suffix not in {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"}:
                     continue
-                text = path.read_text()
-                for match in _NATIVE_INCLUDE.finditer(text):
-                    header = match.group(1)
-                    parts = Path(header).parts
-                    if ".." in parts:
-                        reason = f"parent-relative include: {header}"
-                    elif len(parts) > 1 and parts[0] in NATIVE_CAPABILITIES and parts[0] != own:
-                        reason = f"{own} may not include a private header of {parts[0]}: {header}"
-                    elif len(parts) > 2 and parts[0] == "cppsml" and parts[1] not in allowed:
-                        reason = f"{own} may not include {header}"
-                    else:
-                        continue
-                    line = text.count("\n", 0, match.start()) + 1
-                    findings.append(f"{path.relative_to(root)}:{line}: [native-layer] {reason}")
+                location = path.relative_to(root).as_posix()
+                override = _NATIVE_FILE_CAPABILITIES.get(location)
+                allowed = default_allowed if override is None else {own, *override}
+                findings.extend(
+                    _check_header_boundary(location, path.read_text(), own, allowed, _NATIVE_INCLUDE)
+                )
+    bindings_allowed = {"bindings", *NATIVE_CAPABILITIES["bindings"]}
+    for path in sorted((root / "splendor_ai/bindings").glob("*.p*")):
+        if path.suffix not in {".pxi", ".pyx"}:
+            continue
+        location = path.relative_to(root).as_posix()
+        text = path.read_text(errors="replace")
+        for pattern in (_NATIVE_INCLUDE, _CYTHON_EXTERN):
+            findings.extend(_check_header_boundary(location, text, "bindings", bindings_allowed, pattern))
+    findings.extend(_cmake_link_findings(root))
     return findings
 
 
-# The engine owns the one SHA-256 and the one JSON parser (game-engine spec, dependency
-# boundary). A second SHA-256 carries its first round constant; a second JSON parser is a
-# vendored library or a hand-written cursor.
+# Detect duplicate SHA-256 by its first round constant; check for vendored JSON parsers and
+# hand-written cursors.
 _SHA256_OWNER = "extern/splendor-game/include/splendor/sha256.hpp"
 _SHA256_CONSTANT = re.compile(r"0x428a2f98", re.IGNORECASE)
 _FOREIGN_JSON = re.compile(r"nlohmann|rapidjson|simdjson|picojson|yyjson|picosha2|class\s+Json\w*Cursor")
@@ -356,6 +515,221 @@ def _one_owner_findings(root: Path) -> list[str]:
     return findings
 
 
+_WORD = re.compile(r"[A-Za-z_]\w*")
+
+
+def _product_words(root: Path, trees: tuple[str, ...], suffixes: set[str]) -> dict[Path, Counter]:
+    """Identifier counts per product source; tests never count as callers."""
+    counts = {}
+    for tree in trees:
+        for path in sorted((root / tree).rglob("*")):
+            parts = set(path.relative_to(root).parts)
+            if path.suffix in suffixes and not parts & (_SKIPPED_PARTS | {"tests"}):
+                counts[path] = Counter(_WORD.findall(path.read_text(errors="replace")))
+    return counts
+
+
+def _defined_top_level_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+                elif isinstance(target, ast.Tuple):
+                    names.update(elt.id for elt in target.elts if isinstance(elt, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name.split(".", 1)[0])
+    return names
+
+
+def _has_main_guard(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and len(test.comparators) == 1
+            and isinstance(test.left, ast.Name)
+            and test.left.id == "__name__"
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__"
+        ):
+            return True
+    return False
+
+
+def _unused_public_findings(root: Path, trees: dict[Path, ast.AST]) -> list[str]:
+    """Public top-level functions and classes of `splendor_ai` that no other product source names."""
+    per_file = _product_words(root, _PRODUCT_TREES, {".py", ".pxi", ".pyx"})
+    words = Counter()
+    for counts in per_file.values():
+        words.update(counts)
+    findings = []
+    for path, tree in trees.items():
+        location = path.relative_to(root).as_posix()
+        defined = _defined_top_level_names(tree)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+            ):
+                for element in getattr(node.value, "elts", ()):
+                    if not isinstance(element, ast.Constant) or not isinstance(element.value, str):
+                        continue
+                    if _private_name(element.value):
+                        findings.append(
+                            f"{location}:{node.lineno}: [public-unused] __all__ may not export "
+                            f"private symbol {element.value}"
+                        )
+                    elif element.value not in defined:
+                        findings.append(
+                            f"{location}:{node.lineno}: [public-unused] __all__ exports undefined "
+                            f"symbol {element.value}"
+                        )
+        cli_entry = _has_main_guard(tree) or _capability(root, path) in _COMPOSITION_ROOTS
+        own_counts = per_file.get(path, Counter())
+        for node in tree.body:
+            if (not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    or node.name.startswith("_") or f"{location}:{node.name}" in PUBLIC_API_EXEMPT):
+                continue
+            if cli_entry and node.name == "main":
+                continue
+            if words[node.name] - own_counts[node.name] <= 0:
+                findings.append(
+                    f"{location}:{node.lineno}: [public-unused] {node.name} has no product caller "
+                    f"outside {location}; tests or same-file calls alone do not keep a public helper"
+                )
+    return findings
+
+
+# A free function declared at namespace scope of a public header.
+_NATIVE_DECLARATION = re.compile(
+    r"^(?:\[\[nodiscard\]\]\s*)?(?:(?:inline|constexpr|static)\s+)*"
+    r"(?!return\b|if\b|for\b|while\b|switch\b|case\b|else\b|using\b|typedef\b|template\b|friend\b)"
+    r"[A-Za-z_][\w:]*(?:<[^;(){}]*>)?[\s*&]+[*&]?([a-z_]\w*)\s*\(",
+    re.MULTILINE,
+)
+_NATIVE_USERS = ("cppsml/src", "cppsml/include", "cppsml/tools", "cppsml/benchmarks", "web/engine")
+
+
+def _unused_native_findings(root: Path) -> list[str]:
+    """Public cppsml functions that nothing outside their own capability names."""
+    include = root / "cppsml/include/cppsml"
+    if not include.is_dir():
+        return []
+    words = _product_words(root, _NATIVE_USERS, {".c", ".cc", ".cpp", ".h", ".hh", ".hpp", ".inl"})
+    words.update(_product_words(root, ("splendor_ai/bindings",), {".pxi", ".pyx"}))
+    findings = []
+    for header in sorted(include.rglob("*.hpp")):
+        own = header.relative_to(include).parts[0]
+        own_include = include / own
+        own_src = root / "cppsml/src" / own
+        text = header.read_text(errors="replace")
+        for match in _NATIVE_DECLARATION.finditer(text):
+            name = match.group(1)
+            elsewhere = sum(
+                counts[name]
+                for path, counts in words.items()
+                if not (path.is_relative_to(own_include) or path.is_relative_to(own_src))
+            )
+            if not elsewhere:
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(
+                    f"{header.relative_to(root)}:{line}: [native-unused] {name} has no product caller "
+                    f"outside cppsml/{own}"
+                )
+    return findings
+
+
+_STD_CONTAINER = r"(?:vector|deque|map|set|unordered_map|unordered_set)"
+# A std container initialized or assigned from a Python object converts it element by element.
+_PYTHON_COERCION = re.compile(
+    rf"^[ \t]*cdef[ \t]+(?:const[ \t]+)?{_STD_CONTAINER}\[[^\]\n]*\]"
+    r"[ \t]+(\w+)[ \t]*=[ \t]*(?![ \t]*[A-Za-z_][\w.]*[ \t]*\()\S.*$",
+    re.MULTILINE,
+)
+_CONTAINER_DECL = re.compile(
+    rf"^[ \t]*cdef[ \t]+(?:const[ \t]+)?{_STD_CONTAINER}\[([^\]\n]+)\][ \t]+(\w+)\b",
+    re.MULTILINE,
+)
+_CONTAINER_CAST = re.compile(rf"<(?:const[ \t]+)?{_STD_CONTAINER}\[[^\]\n]*\]>")
+_NUMERIC_TYPES = frozenset({
+    "int", "long", "float", "double", "size_t", "Py_ssize_t", "bint",
+    "int8_t", "int16_t", "int32_t", "int64_t",
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+})
+
+
+def _bridge_findings(root: Path) -> list[str]:
+    findings = []
+    for path in sorted((root / "splendor_ai/bindings").glob("*.p*")):
+        if path.suffix not in {".pxi", ".pyx"}:
+            continue
+        location = path.relative_to(root).as_posix()
+        text = path.read_text(errors="replace")
+        if location not in CATALOG_PATH_EXEMPT:
+            for line_no, raw in enumerate(text.splitlines(), 1):
+                if _CATALOG_SUFFIX in raw:
+                    findings.append(
+                        f"{location}:{line_no}: [catalog] use splendor_ai.bindings.STANDARD_CATALOG"
+                    )
+        for match in _PYTHON_COERCION.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            findings.append(
+                f"{location}:{line}: [bridge-buffer] {match.group(1)} is filled from a "
+                "Python object element by element; pass a typed contiguous buffer"
+            )
+        for match in _CONTAINER_CAST.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            findings.append(
+                f"{location}:{line}: [bridge-buffer] Cython container cast converts a Python object "
+                "element by element; pass a typed contiguous buffer"
+            )
+        declared = [(m.group(1).strip(), m.group(2)) for m in _CONTAINER_DECL.finditer(text)]
+        for elem_type, name in declared:
+            assign = re.compile(
+                rf"^[ \t]*{re.escape(name)}[ \t]*=(?!=)[ \t]*(?![ \t]*[A-Za-z_][\w.]*[ \t]*\()\S.*$",
+                re.MULTILINE,
+            )
+            for match in assign.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(
+                    f"{location}:{line}: [bridge-buffer] {name} is filled from a "
+                    "Python object element by element; pass a typed contiguous buffer"
+                )
+            to_seq = re.compile(
+                rf"(?:\b(?:list|tuple)\([ \t]*{re.escape(name)}[ \t]*\)"
+                rf"|<(?:list|tuple|object)>[ \t]*{re.escape(name)}\b)"
+            )
+            for match in to_seq.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(
+                    f"{location}:{line}: [bridge-buffer] {name} is converted to a Python sequence "
+                    "element by element; write into a typed contiguous buffer"
+                )
+            if elem_type in _NUMERIC_TYPES:
+                ret_vec = re.compile(
+                    rf"^[ \t]*return(?![^\n]*\b\w+\([^\n]*\b{re.escape(name)}\b)[^\n]*\b{re.escape(name)}\b",
+                    re.MULTILINE,
+                )
+                for match in ret_vec.finditer(text):
+                    line = text.count("\n", 0, match.start()) + 1
+                    findings.append(
+                        f"{location}:{line}: [bridge-buffer] {name} is returned as a Python list "
+                        "element by element; return a NumPy array"
+                    )
+    return findings
+
+
 def scan(root: Path) -> list[str]:
     root = root.resolve()
     findings: list[str] = []
@@ -367,25 +741,35 @@ def scan(root: Path) -> list[str]:
         result.append(root.joinpath(*parts).with_suffix(".py"))
         return tuple(path for path in result if path.is_file())
 
-    @cache
-    def imports(path: Path) -> list[tuple[int, str]]:
+    def inspect(path: Path) -> None:
+        location = path.relative_to(root)
+        if _SKIPPED_PARTS.intersection(location.parts):
+            return
+        top = location.parts[0]
         try:
-            return _imports(root, path, ast.parse(path.read_text(), filename=str(path)))
+            tree = ast.parse(path.read_bytes(), filename=str(location))
         except SyntaxError as error:
-            raise ValueError(f"{path.relative_to(root)}:{error.lineno}: {error.msg}") from error
-
-    modules = sorted((root / "splendor_ai").rglob("*.py"))
-    for path in modules:
-        findings.extend(_layer_findings(root, path, imports(path)))
-    for tree_name in _CATALOG_TREES:
-        for path in sorted((root / tree_name).rglob("*.py")):
-            if _SKIPPED_PARTS.intersection(path.relative_to(root).parts):
-                continue
-            try:
-                tree = ast.parse(path.read_text(), filename=str(path))
-            except SyntaxError as error:
-                raise ValueError(f"{path.relative_to(root)}:{error.lineno}: {error.msg}") from error
+            raise ValueError(f"{location}:{error.lineno}: {error.msg}") from error
+        edges = _imports(root, path, tree, require_resolved=top == "splendor_ai")
+        for line in {line for line, module in edges if _matches(module, ("pandas",))}:
+            findings.append(f"{location}:{line}: [pandas] pandas import; {_PANDAS_REMEDY}")
+        if top == "splendor_ai":
+            modules[path] = edges
+            trees[path] = tree
+            findings.extend(_layer_findings(root, path, edges))
+            findings.extend(_row_source_findings(root, path, edges))
+        if top in _CATALOG_TREES:
             findings.extend(_source_findings(root, path, tree))
+
+    modules: dict[Path, list[tuple[int, str]]] = {}
+    trees: dict[Path, ast.AST] = {}
+    for path in sorted(root.glob("*.py")):
+        inspect(path)
+    for tree_name in _PYTHON_TREES:
+        for path in sorted((root / tree_name).rglob("*.py")):
+            inspect(path)
+    findings.extend(_pandas_metadata_findings(root))
+    findings.extend(_module_cycle(root, modules))
 
     def torch_free(path: Path) -> bool:
         location = path.relative_to(root).as_posix()
@@ -400,7 +784,11 @@ def scan(root: Path) -> list[str]:
         if path in seen:
             continue
         seen.add(path)
-        for line, module in imports(path):
+        edges = modules.get(path)
+        if edges is None:
+            edges = _imports(root, path, ast.parse(path.read_bytes(), filename=str(path)),
+                             require_resolved=True)
+        for line, module in edges:
             if _matches(module, TRAINING_STACK):
                 findings.append(
                     f"{path.relative_to(root)}:{line}: [torch-free] forbidden dependency: "
@@ -412,6 +800,9 @@ def scan(root: Path) -> list[str]:
             )
     findings.extend(_native_findings(root))
     findings.extend(_one_owner_findings(root))
+    findings.extend(_unused_public_findings(root, trees))
+    findings.extend(_unused_native_findings(root))
+    findings.extend(_bridge_findings(root))
     return sorted(set(findings))
 
 

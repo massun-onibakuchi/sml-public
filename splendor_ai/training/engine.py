@@ -10,19 +10,16 @@ import torch
 from torch import Tensor
 
 from splendor_ai.training.network import TrainingNetwork
-from splendor_ai.training.optimization import build_adamw, clip_gradient_norm, learning_rate_at_step, update_average
+from splendor_ai.training.optimization import (
+    build_optimizer, clip_gradient_norm, learning_rate_at_step, update_average,
+)
 from splendor_ai.training.runtime import lightning_accelerator, lightning_precision
 
 
 def _inherit_adamw_state(
     optimizer: torch.optim.AdamW, parent: Mapping[str, Any]
 ) -> None:
-    """Load a parent's per-parameter AdamW state under this run's group settings.
-
-    Moments and step counters continue; learning rate, weight decay and the other
-    group options stay the child's, which an unmodified ``load_state_dict`` would
-    overwrite with the parent's. Parameters the parent never updated stay fresh.
-    """
+    """Moments and steps continue; group options (lr, decay) stay the child's."""
     child = optimizer.state_dict()
     parameters = [p for group in optimizer.param_groups for p in group["params"]]
     parent_groups = parent.get("param_groups")
@@ -42,8 +39,7 @@ def _inherit_adamw_state(
             or state["exp_avg_sq"].shape != parameters[index].shape
         ):
             raise ValueError("warm-start optimizer state does not match the model")
-    # load_state_dict keeps same-device tensors as-is; clone so updates never write
-    # through to the parent checkpoint's loaded state.
+    # Clone: updates must not write through to the parent's loaded state.
     inherited = {
         index: {name: value.clone() for name, value in state.items()}
         for index, state in parent_state.items()
@@ -52,11 +48,7 @@ def _inherit_adamw_state(
 
 
 class SupervisedLearner(L.LightningModule):
-    """A row source supplies a network batch; a recipe observes losses and publishes results.
-
-    Neither source nor recipe drives backward, accumulation, clipping or optimizer progress.
-    The optimizer owns the online model and any auxiliary heads, never the EMA shadow.
-    """
+    """Owns backward, accumulation, clipping and steps; the optimizer never sees the EMA."""
 
     def __init__(self, network: TrainingNetwork, objective: Mapping[str, Any],
                  optimization: Mapping[str, Any], total_steps: int, device: str | torch.device,
@@ -86,14 +78,17 @@ class SupervisedLearner(L.LightningModule):
 
     def configure_optimizers(self):
         config = self.optimization
-        adamw = config["adamw"]
-        optimizer = build_adamw(
-            (p for name, p in self.named_parameters() if not name.startswith("average.")),
-            adamw,
+        heads = getattr(self.model, "config", {}).get("attention_heads")
+        optimizer = build_optimizer(
+            ((name, p) for name, p in self.named_parameters() if not name.startswith("average.")),
+            config,
             device_type=self.execution_device_type,
             gradient_scaler=config["precision"] == "float16-mixed",
+            attention_heads=heads,
         )
         if self.initial_optimizer_state is not None:
+            if not isinstance(optimizer, torch.optim.AdamW):
+                raise ValueError("warm-start optimizer state inheritance supports AdamW only")
             _inherit_adamw_state(optimizer, self.initial_optimizer_state)
         if config["schedule"] is None:
             return optimizer
@@ -110,8 +105,7 @@ class SupervisedLearner(L.LightningModule):
         }
 
     def optimizer_step(self, epoch: int, batch_idx: int, optimizer: Any, optimizer_closure: Any = None) -> None:
-        """Steps, then projects the parameters the network constrains (an NNUE value tail),
-        before any callback, checkpoint publication included, reads them."""
+        """Projects constrained parameters before any callback reads them."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
         self.network.after_step()
         if self.average is not None:
@@ -123,9 +117,7 @@ class SupervisedLearner(L.LightningModule):
         gradient_clip_val: int | float | None = None,
         gradient_clip_algorithm: str | None = None,
     ) -> None:
-        # Fused AdamW advertises AMP unscaling, so Lightning's mixed-precision
-        # plugin refuses to clip. bfloat16-mixed uses no gradient scaler, so the
-        # gradients are already unscaled and clipping here is exact.
+        # Fused AdamW makes Lightning refuse to clip; bf16 has no scaler, so this is exact.
         if gradient_clip_val is None:
             return
         if gradient_clip_algorithm not in (None, "norm"):

@@ -9,8 +9,7 @@
 
 namespace cppsml::arrow {
 
-// A null `selected_state_stream` plays initial setups; otherwise the stream supplies the
-// window's selected states from a population of `state_count`.
+// Null `selected_state_stream` plays initial setups.
 ArrowStreamPair generate_supervised_arrow(
     const std::string& catalog_path,
     std::uint32_t max_game_plies,

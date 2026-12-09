@@ -1,11 +1,8 @@
-//! SplendoRust owns the deal, rules, action validation and result. The C++ player
-//! gets only an actor Observation; no deck order, setup seed or private referee state.
+//! SplendoRust referees the deal, rules, actions and result.
+//! C++ sees only the actor Observation, not deck order, setup seed or private referee state.
+mod champion;
 mod network;
 use serde_json::{Value, json};
-use splendor_agents::{
-    Agent, PuctProfileOverrides, SearchConfig, SearchProfileOverrides, make_agent_with_profile,
-    transfer::Model,
-};
 use splendor_core::{
     Action, ActionSet, GameState, NONE, Observation, Phase,
     data::{CARDS, NOBLES},
@@ -25,7 +22,14 @@ mod ffi {
         sml_tactics: String,
         actor_id: String,
         sml_provider: String,
+        sml_threads: u32,
+        sml_reserve_ms: f64,
+        // PUCT simulations per decision; zero uses the clock.
+        sml_budget: u32,
         sr_cuda: bool,
+        sr_iterations: u32,
+        sr_threads: u32,
+        sr_reserve_ms: f64,
     }
     struct Seat {
         tokens: [u8; 6],
@@ -65,6 +69,9 @@ mod ffi {
         returned: [u8; 6],
         noble: u8,
         simulations: u32,
+        model_simulations: u32,
+        // Policy decides CLEANUP after the turn's search deadline.
+        expired: bool,
     }
     unsafe extern "C++" {
         include!("player.hpp");
@@ -197,8 +204,8 @@ impl Catalog {
     }
 }
 
-// A primary payment and a normalized take/return are already committed in sml.
-// A reservation's cleanup, in contrast, must wait until the real draw is visible.
+// sml commits primary payment and normalized take/return up front. Reservation cleanup waits for
+// the visible draw.
 #[derive(Default)]
 struct Continuations {
     pay: Option<Action>,
@@ -268,35 +275,6 @@ impl Continuations {
     }
 }
 
-fn bot(model: &'static Model) -> Result<Box<dyn Agent>> {
-    Ok(make_agent_with_profile(
-        "flywheel-best",
-        0x5352,
-        &SearchConfig {
-            iterations: 6400,
-            depth: 64,
-            ..Default::default()
-        },
-        Some(model),
-        Some(SearchProfileOverrides {
-            clock: Some(now_ms),
-            world_pool: 3,
-            gumbel_max_considered: 16,
-            gumbel_cvisit: 50.,
-            gumbel_cscale: 0.1,
-            gumbel_noise: 0.,
-            puct: Some(PuctProfileOverrides {
-                cpuct: 0.4,
-                fpu_reduction: 0.02965,
-                dynamic_fpu: true,
-                chance_universes: 3,
-                uniform_prior: 0.,
-                root_only: false,
-            }),
-        }),
-    )?)
-}
-
 fn game(
     mut player: Pin<&mut ffi::Player>,
     catalog: &str,
@@ -311,14 +289,26 @@ fn game(
         cap,
         greedy,
         sr_cuda: cuda,
+        sr_iterations,
+        sr_threads,
+        sml_reserve_ms,
+        sr_reserve_ms,
         ..
     } = *conditions;
-    if sml_seat > 1 || turn_ms == 0 || !(1..=124).contains(&cap) {
+    let budget = f64::from(turn_ms);
+    let reserve_ok = |ms: f64| (0. ..budget).contains(&ms);
+    if sml_seat > 1
+        || turn_ms == 0
+        || !(1..=124).contains(&cap)
+        || sr_iterations == 0
+        || sr_threads == 0
+        || !reserve_ok(sml_reserve_ms)
+        || !reserve_ok(sr_reserve_ms)
+    {
         return Err("invalid match conditions".into());
     }
     let cat = Catalog::read(catalog)?;
-    // This executable plays exactly one game: each process gets fresh trees and history.
-    let (model, sr_batch) = network::open(ort, weights, cuda)?;
+    let (model, sr_batch) = network::open(ort, weights, cuda, sr_threads)?;
     let mut rng = splendor_core::Rng::new(0x5352);
     let warm = GameState::new(2, 42)?;
     let mut legal = ActionSet::new();
@@ -327,10 +317,9 @@ fn game(
     player.as_mut().choose(&cat.board(&obs), 0., true)?;
     network::greedy(model, &obs, &legal, &mut splendor_core::Rng::new(42));
     let warm_calls = network::call_histogram();
-    let mut sr = bot(model)?;
-    sr.set_inference_batch_size(sr_batch);
-    let budget = f64::from(turn_ms);
-    let search_ms = budget - (budget * 0.2).min(100.);
+    let mut sr = champion::bot(model, sr_iterations, sr_batch, now_ms)?;
+    // Same hard limit; each side reserves time for its own in-flight work.
+    let (sml_search_ms, sr_search_ms) = (budget - sml_reserve_ms, budget - sr_reserve_ms);
     let mut state = GameState::new(2, setup)?;
     let mut turns = Vec::new();
     let (reason, winners) = 'game: loop {
@@ -343,9 +332,9 @@ fn game(
         let actor = state.current_player();
         let mut plan = Continuations::default();
         let start = now_ms();
-        let deadline = start + search_ms;
-        sr.set_search_deadline(Some(deadline));
-        let mut simulations = 0;
+        let deadline = start + sml_search_ms;
+        sr.set_search_deadline(Some(start + sr_search_ms));
+        let (mut simulations, mut model_simulations, mut expired) = (0, 0, 0);
         let before = sr.work_counts().0;
         let mut actions = Vec::new();
         let mut buy_available = false;
@@ -380,6 +369,8 @@ fn game(
                 } else {
                     let c = player.as_mut().choose(&cat.board(&o), deadline, false)?;
                     simulations += c.simulations;
+                    model_simulations += c.model_simulations;
+                    expired += u32::from(c.expired);
                     plan.action(&c, &o, &legal, &cat)?
                 }
             };
@@ -394,7 +385,8 @@ fn game(
             actions.push(a);
             if state.current_player() != actor || ms > f64::from(turn_ms) {
                 turns.push(
-                    json!({"ms":ms,"sims": u64::from(simulations) + sr.work_counts().0-before, "buy_available":buy_available,
+                    json!({"ms":ms,"sims": u64::from(simulations) + sr.work_counts().0-before, "model_sims":model_simulations,
+                        "expired":expired, "buy_available":buy_available,
                         "actions":actions.iter().map(|a|format!("{a:?}")).collect::<Vec<_>>()}),
                 );
                 if ms > f64::from(turn_ms) {
@@ -408,7 +400,7 @@ fn game(
     let calls = network::call_histogram();
     let hist: [u64; 9] = std::array::from_fn(|i| calls[i] - warm_calls[i]);
     let tactics: Value = serde_json::from_str(&conditions.sml_tactics)?;
-    Ok(json!({"sr_batch":sr_batch, "sr_calls_by_rows":hist, "sml_tactics":tactics, "search_ms":search_ms, "actor": conditions.actor_id, "leaf_batch":conditions.leaf_batch, "sml_provider":conditions.sml_provider,
-        "sr_graph":std::path::Path::new(weights).file_name().and_then(|n|n.to_str()), "seed":setup,"sml_seat":sml_seat,"turn_ms":turn_ms,"mode":if greedy {"greedy"} else {"search"},"sr_provider":if cuda {"cuda"} else {"cpu"},"cap":cap,"reason":reason,"winner_mask":winners,
+    Ok(json!({"sr_batch":sr_batch, "sr_iterations":sr_iterations, "sr_threads":sr_threads, "sml_threads":conditions.sml_threads, "sml_budget":conditions.sml_budget, "sr_calls_by_rows":hist, "sml_tactics":tactics, "sml_search_ms":sml_search_ms, "sr_search_ms":sr_search_ms, "actor": conditions.actor_id, "leaf_batch":conditions.leaf_batch, "sml_provider":conditions.sml_provider,
+        "sr_graphs":network::graph_names(), "seed":setup,"sml_seat":sml_seat,"turn_ms":turn_ms,"mode":if greedy {"greedy"} else {"search"},"sr_provider":if cuda {"cuda"} else {"cpu"},"cap":cap,"reason":reason,"winner_mask":winners,
         "score":[end.players[0].score,end.players[1].score],"plies":state.turns(),"turns":turns}).to_string())
 }

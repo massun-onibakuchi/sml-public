@@ -1,6 +1,4 @@
-// The browser board's match owner: the localhost server's JSON API (`splendor_play/server.py`),
-// answered inside a Web Worker by the same native match host. One live match; a new or
-// restored match replaces it.
+// The localhost board's JSON API, answered in a Web Worker.
 
 import { engineError, loadEngine } from "./engine.js";
 import type { Engine, HostMatch } from "./engine.js";
@@ -8,8 +6,8 @@ import { configureRuntime, LEAF_BATCH, webGpuAvailable, type Backend } from "./i
 import { openActor, NNUE_LEAF_BATCH, type OpenActor } from "./actors.js";
 import { LOG_CONTRACT, Match } from "./match.js";
 import { Searcher } from "./search.js";
-import { listing, Store, type Preferences } from "./store.js";
-import type { Json, Setup } from "./types.js";
+import { listing, Store, type Preferences, type PreferencesView } from "./store.js";
+import { loadSetup, type Json, type Setup } from "./types.js";
 
 interface Request {
   id: number;
@@ -20,9 +18,7 @@ interface Request {
 type Answer = string | object;
 
 const base = self.location.href;
-const SETUP_CONTRACT = "sml-web-setup-v5";
-// deviceMemory is a coarse, optional GiB hint, not free RAM. Leave room for
-// the board, weights, ORT and allocator growth. Use a modest unknown tier.
+// deviceMemory is a coarse optional GiB hint, not free RAM.
 const memoryGiB = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 3;
 const MATCH_SEARCH_BYTES = Math.min(256, Math.max(16, memoryGiB * 32)) * 2 ** 20;
 
@@ -32,16 +28,9 @@ function field(body: unknown, name: string): unknown {
   return record[name];
 }
 
-// A seat a request names, or null for the match's default.
-function seatField(body: unknown): number | null {
+function requestedSeat(body: unknown): number | null {
   const seat = field(body, "seat");
   return typeof seat === "number" ? seat : null;
-}
-
-async function fetchJson<T>(path: string): Promise<T> {
-  const response = await fetch(new URL(path, base));
-  if (!response.ok) throw new Error(`cannot load ${path}: HTTP ${response.status}`);
-  return await response.json() as T;
 }
 
 class Host {
@@ -49,7 +38,6 @@ class Host {
   private matchId = 0;
   private backend: Backend = "wasm";
   private readonly models = new Map<string, OpenActor>();
-  // Archive writes land in order; a game's latest log replaces its earlier ones.
   private saving: Promise<void> = Promise.resolve();
 
   constructor(
@@ -58,8 +46,11 @@ class Host {
     private readonly store: Store,
   ) {}
 
-  config(): string {
-    const actors = this.setup.models.map(({ label, actor }) => ({ label, actor }));
+  // The preferred backend's default AI seat is last (`docs/specs/versus.md#actors`).
+  async config(): Promise<string> {
+    const preferred = this.setup.defaults[await this.preferredBackend()];
+    const actors = this.setup.models.map(({ label, actor }) => ({ label, actor }))
+      .sort((a, b) => Number(a.label === preferred) - Number(b.label === preferred));
     return `{"actors":${JSON.stringify(actors)},"conditions":${JSON.stringify(this.conditions())}`
       + `,"max_game_plies":${this.setup.max_game_plies},"catalog":${this.engine.catalogView()}}`;
   }
@@ -67,8 +58,7 @@ class Host {
   state(query: unknown): string {
     if (this.match === null) return '{"match_id":null}';
     const since = field(query, "match") === this.matchId ? field(query, "since") : null;
-    const state = this.match.state(seatField(query), typeof since === "number" ? since : null);
-    // The native state is a JSON object; the worker names which match it belongs to.
+    const state = this.match.state(requestedSeat(query), typeof since === "number" ? since : null);
     return `{"match_id":${this.matchId},${state.slice(1)}`;
   }
 
@@ -85,13 +75,12 @@ class Host {
     });
   }
 
-  // Restart a logged match, from an uploaded log or an archived game.
   async restore(raw: unknown): Promise<void> {
     if ((field(raw, "log") === undefined) === (field(raw, "game_id") === undefined)) {
       throw new Error("restore needs exactly one of log or game_id");
     }
     await this.install("restored", async () => {
-      // Read an archived log only once the live match is closed and its last write landed.
+      // Only after the live match is closed and its last write landed.
       const log = field(raw, "log") === undefined
         ? await this.store.loadGame(String(field(raw, "game_id")))
         : JSON.stringify(field(raw, "log"));
@@ -100,18 +89,17 @@ class Host {
     });
   }
 
-  async preferencesView(): Promise<{ [key: string]: Json }> {
+  async preferencesView(): Promise<PreferencesView> {
     const { backend, table, effects } = await this.preferences();
     return {
       backend,
       table,
       effects,
-      webgpu: webGpuAvailable(),
+      webgpu: await webGpuAvailable(),
       active_backend: this.match === null ? null : this.backend,
     };
   }
 
-  // Saves the preferences a request names; each is optional.
   async setPreferences(raw: unknown): Promise<void> {
     const update: Partial<Preferences> = {};
     const backend = field(raw, "backend");
@@ -119,7 +107,7 @@ class Host {
       if (backend !== "auto" && backend !== "wasm" && backend !== "webgpu") {
         throw new Error("backend must be auto, wasm or webgpu");
       }
-      if (backend === "webgpu" && !webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
+      if (backend === "webgpu" && !await webGpuAvailable()) throw new Error("WebGPU is unavailable in this browser");
       update.backend = backend;
     }
     const table = field(raw, "table");
@@ -143,14 +131,14 @@ class Host {
     if (this.match === null) throw new Error("no match has been set up");
     const name = `splendor-${this.match.gameId}`;
     return field(body, "format") === "json"
-      ? { name: `${name}.json`, text: this.match.exportLog(seatField(body)) }
-      : { name: `${name}.txt`, text: this.match.exportText(seatField(body)) };
+      ? { name: `${name}.json`, text: this.match.exportLog(requestedSeat(body)) }
+      : { name: `${name}.txt`, text: this.match.exportText(requestedSeat(body)) };
   }
 
-  // The stored preferences; a WebGPU choice this browser can no longer honour reverts to automatic.
+  // A WebGPU choice this browser can no longer honour reverts to automatic.
   private async preferences(): Promise<Preferences> {
     const preferences = await this.store.preferences();
-    if (preferences.backend === "webgpu" && !webGpuAvailable()) return this.store.savePreferences({ backend: "auto" });
+    if (preferences.backend === "webgpu" && !await webGpuAvailable()) return this.store.savePreferences({ backend: "auto" });
     return preferences;
   }
 
@@ -158,15 +146,14 @@ class Host {
     return (await this.preferences()).backend === "webgpu" ? "webgpu" : "wasm";
   }
 
-  // The execution settings that produced the moves. NNUE does not run on WebGPU.
+  // NNUE does not run on WebGPU.
   private conditions(backend: Backend = this.backend): { [key: string]: Json } {
     return {
-      search: this.setup.search, leaf_batches: { eat: LEAF_BATCH[backend], nnue: NNUE_LEAF_BATCH },
+      operators: { ...this.setup.operators }, leaf_batches: { eat: LEAF_BATCH[backend], nnue: NNUE_LEAF_BATCH },
       match_search_bytes: MATCH_SEARCH_BYTES,
     };
   }
 
-  // The native host description: the log contract, rules and the offered actors.
   private host(backend: Backend): string {
     return JSON.stringify({
       log_contract: LOG_CONTRACT,
@@ -178,20 +165,29 @@ class Host {
     });
   }
 
-  // Each agent seat's searcher, with its own tree; seats of one actor share its model.
   private async prepare(native: HostMatch, backend: Backend, searchers: Map<number, Searcher>): Promise<void> {
     const agents = [...native.seats().entries()].filter(([, seat]) => seat.kind === "agent");
-    for (const [seat, { identity }] of agents) {
+    for (const [identity, seats] of Map.groupBy(agents, ([, actor]) => actor.identity)) {
       const staged = this.setup.models.find((model) => model.actor.payload_sha256 === identity);
       if (!staged) throw new Error(`no staged actor ${identity}`);
-      const key = "graph" in staged ? `${identity}:${backend}` : identity;
+      const eat = "graph" in staged;
+      const key = eat ? `${identity}:${backend}` : identity;
       let model = this.models.get(key);
       if (!model) {
-        model = await openActor(this.engine, staged, base, backend);
+        model = await openActor(this.engine, staged, this.setup.operators[eat ? "eat" : "nnue"], base, backend);
         this.models.set(key, model);
       }
-      searchers.set(seat, new Searcher(this.engine, model, this.setup.max_game_plies, this.setup.search,
-        Math.floor(MATCH_SEARCH_BYTES / agents.length)));
+      if (model.warm) {
+        const root = native.root();
+        if (root) {
+          try { await model.warm(root, this.setup.max_game_plies); }
+          finally { root.delete(); }
+        }
+      }
+      for (const [seat] of seats) {
+        searchers.set(seat, new Searcher(this.engine, model, this.setup.max_game_plies, seat,
+          Math.floor(MATCH_SEARCH_BYTES / agents.length)));
+      }
     }
   }
 
@@ -201,39 +197,32 @@ class Host {
     });
   }
 
-  private async close(): Promise<void> {
-    const previous = this.match;
-    this.match = null;
-    if (previous !== null) await previous.close();
-    await this.saving;
-  }
-
   private async install(kind: "new" | "restored", create: () => Promise<[HostMatch, Backend]>): Promise<void> {
-    await this.close();
+    const previous = this.match;
+    await previous?.stop();
+    await this.saving; // Restoring this game must read its stopped clock.
     const [native, backend] = await create();
-    this.backend = backend;
     const searchers = new Map<number, Searcher>();
     try {
-      // A newly dealt match has no jobs until Start. Publish it to state polls
-      // while the serialized creation command is still preparing its players.
-      if (kind === "restored") await this.prepare(native, backend, searchers);
+      // Only a first deal may preview while loading.
+      const preview = previous === null && kind === "new";
+      if (!preview) await this.prepare(native, backend, searchers);
       this.match = new Match(this.engine, native, searchers, (gameId, log) => this.persist(gameId, log));
       this.matchId += 1;
-      if (kind === "new") await this.prepare(native, backend, searchers);
+      this.backend = backend;
+      if (preview) await this.prepare(native, backend, searchers);
     } catch (error) {
-      if (this.match) await this.close();
-      else {
-        for (const searcher of searchers.values()) searcher.close();
-        native.delete();
-      }
+      this.match = previous;
+      for (const searcher of searchers.values()) searcher.close();
+      native.delete();
       throw error;
     }
+    previous?.dispose();
   }
 }
 
 let activeEngine: Engine | null = null;
 
-// A native exception's message once the engine is loaded; any other error's message.
 function errorMessage(error: unknown): string {
   if (activeEngine) return engineError(activeEngine, error).message;
   return error instanceof Error ? error.message : String(error);
@@ -242,19 +231,17 @@ function errorMessage(error: unknown): string {
 async function start(): Promise<Host> {
   const [engine, setup, store] = await Promise.all([
     loadEngine(new URL("engine/", base).href),
-    fetchJson<Setup>("setup.json"),
+    loadSetup(base),
     Store.open(),
   ]);
   activeEngine = engine;
-  if (setup.setup_contract !== SETUP_CONTRACT) throw new Error(`setup.json is not ${SETUP_CONTRACT}`);
   configureRuntime(base);
   return new Host(engine, setup, store);
 }
 
 const ready = start();
 void ready.catch((error: unknown) => self.postMessage({ fatal: errorMessage(error) }));
-// Mutations run one at a time, as the server serializes them: no command reaches a match
-// while it is being replaced.
+// Mutations are serialized, as on the server.
 let commands: Promise<unknown> = Promise.resolve();
 
 async function handle({ path, body }: Request): Promise<Answer> {

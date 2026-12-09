@@ -49,14 +49,13 @@ using internal::noble_prestige;
 using internal::softmax_float;
 
 bool terminal_buy(const State& state, const Catalog& catalog, const TurnChoice& choice) {
-    return is_buy(choice.primary)
+    return is_buy(choice)
         && state.players[state.current_player].prestige
                 + internal::reachable_prestige(state, catalog, choice)
             >= kTargetPrestige;
 }
 
-// A visible reservation of the card the opponent could buy next turn to reach the target;
-// with `require_ten_prestige`, only while the opponent holds at least ten prestige.
+// With `require_ten_prestige`, only at opponent prestige >= 10.
 bool terminal_block(
     const State& state,
     const Catalog& catalog,
@@ -111,7 +110,6 @@ double token_progress(
     return result;
 }
 
-// A MAIN primary's engine-builder utility with its turn claiming `noble_slot`.
 double primary_utility(
     const State& state,
     const Catalog& catalog,
@@ -155,14 +153,12 @@ double primary_utility(
         }
         case PrimaryFamily::PassForced: return -50.0;
         case PrimaryFamily::ReserveBlind:
-            // The teacher never reserves blind: the prior leaves the family out.
             break;
     }
     throw std::logic_error("the teacher has no utility for this primary");
 }
 
-// These means use only the best two nobles or three card routes. Keep those values
-// in descending order (including ties), the same order used for the floating-point sum.
+// Keep values descending (ties included): the floating-point sum order.
 template <std::size_t N>
 struct TopMean {
     std::array<double, N> best{};
@@ -248,9 +244,7 @@ double noble_value(
     return values.mean();
 }
 
-// `root_player`'s value of `state`: a completed turn, or a turn still owing its draw (its
-// vacated slot or unrevealed reservation as the turn start knows it, its cleanup not yet
-// chosen).
+// For `root_player`; the turn may still owe its draw.
 double leaf(
     const State& state,
     const std::uint32_t max_game_plies,
@@ -280,7 +274,6 @@ double leaf(
         - 2.5 * overflow;
 }
 
-// The `width` most probable choices with positive mass, most probable first.
 std::vector<std::size_t> top_k_indices(
     const std::vector<float>& probabilities,
     const std::size_t width) {
@@ -295,15 +288,13 @@ std::vector<std::size_t> top_k_indices(
     return indices;
 }
 
-// The engine-builder prior over a MAIN decision's choices: a choice is worth its best
-// noble claim, and blind reservations are outside the support.
+// Blind reservations outside the support.
 std::vector<float> engine_builder_prior(
     const State& state,
     const Catalog& catalog,
     const std::span<const TurnChoice> choices) {
     const Demand values = demand(state, catalog);
-    // All takes project from the same market. If any card is already affordable, no
-    // take can improve the minimum gap. An empty market likewise contributes nothing.
+    // Any affordable card or an empty market: takes cannot improve the minimum gap.
     unsigned market_gap = std::numeric_limits<unsigned>::max();
     for (const auto id : state.market_card_ids) {
         if (id) market_gap = std::min(market_gap, purchase_deficit(
@@ -315,17 +306,16 @@ std::vector<float> engine_builder_prior(
     for (std::size_t index = 0; index < choices.size(); ++index) {
         const TurnChoice& choice = choices[index];
         if (is_blind_reservation(choice)) continue;
+        const Primary primary = choice.primary();
         double best = std::numeric_limits<double>::lowest();
         for (const std::optional<std::uint8_t> noble : internal::NobleOptions(choice)) {
-            best = std::max(best, primary_utility(state, catalog, choice.primary, noble, values, market_gap));
+            best = std::max(best, primary_utility(state, catalog, primary, noble, values, market_gap));
         }
         utilities[index] = best;
     }
     return internal::softmax_float(std::move(utilities), 1.0);
 }
 
-// The best cleanup of a CLEANUP decision for its actor by the teacher's leaf, as the
-// lookahead assumes the actor, whichever seat it is, completes its turn.
 TurnStep best_cleanup(
     const Decision& decision,
     const std::uint32_t max_game_plies,
@@ -346,11 +336,8 @@ TurnStep best_cleanup(
     return std::move(*best);
 }
 
-// Where one lookahead turn leaves the game. A turn that owes a draw stops the lookahead at
-// its primary's state: the draw is unknown at the turn start, and its cleanup is taken after
-// it. Otherwise the turn completes, its discretionary cleanup by `best_cleanup`. The next
-// turn is expandable only when its actor's choices are known: a reservation that actor
-// holds concealed from the root seat hides them.
+// A turn owing a draw stops at its primary's state; the next turn expands only if no
+// reservation hides its actor's choices from the root seat.
 struct Afterstate {
     State state;
     bool expandable{};
@@ -372,8 +359,6 @@ Afterstate play_turn(
     return {std::move(step.decision.state), expandable};
 }
 
-// Fold the minimax tree as it is visited. Once a reply has contributed its minimum
-// and best continuation, the teacher never reads its individual descendant values.
 double continuation(
     const Decision& root,
     const std::uint32_t max_game_plies,
@@ -383,8 +368,7 @@ double continuation(
     const double baseline,
     const std::uint8_t root_player) {
     Afterstate after_root = play_turn(root, root_action, max_game_plies, catalog);
-    // Expandable nodes have a normalized prior and positive widths: each extremum
-    // below sees at least one supported child.
+    // Normalized prior and positive widths: each extremum sees a supported child.
     double opponent = std::numeric_limits<double>::infinity();
     double self_continuation = opponent;
     if (after_root.expandable) {
@@ -429,18 +413,16 @@ RootClassification classify_root(
     const State& state,
     const Catalog& catalog,
     const TurnChoice& choice) {
-    const Primary& primary = choice.primary;
+    const Primary primary = choice.primary();
     if (primary.family == PrimaryFamily::PassForced || is_null_take(primary)) {
         return {true, 0.0};
     }
     if (terminal_buy(state, catalog, choice)) return {true, 160.0};
-    if (is_buy(primary) && choice.eligible_nobles != 0) return {true, 80.0};
+    if (is_buy(primary) && choice.eligible_nobles() != 0) return {true, 80.0};
     if (terminal_block(state, catalog, primary, false)) return {true, 120.0};
     return {false, 0.0};
 }
 
-// A MAIN decision: the engine-builder prior refined by a top-k minimax over the turns that
-// follow, blind reservations outside the support.
 std::vector<float> main_policy(
     const Decision& decision,
     const std::uint32_t max_game_plies,
@@ -472,7 +454,6 @@ std::vector<float> main_policy(
     return internal::softmax_float(std::move(scores), teacher_config.output_temperature);
 }
 
-// A CLEANUP decision: each return and noble by the leaf value of the turn it completes.
 std::vector<float> cleanup_policy(
     const Decision& decision,
     const std::uint32_t max_game_plies,

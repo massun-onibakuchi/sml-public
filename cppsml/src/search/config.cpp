@@ -43,7 +43,7 @@ PuctSearchConfig parse_puct(const Json& raw) {
     closed(raw,
            {"contract", "simulation_budget", "c_puct", "prior_temperature", "fpu_reduction",
             "root_noise", "move_selection", "reuse_tree", "cleanup", "model_simulations", "proof"},
-           {"prior_opening"}, "PUCT search");
+           {"prior_opening", "world_leaves", "world_leaf_calibration"}, "PUCT search");
     PuctSearchConfig config;
     config.simulation_budget = uint32(raw, "simulation_budget");
     config.c_puct = number(raw, "c_puct");
@@ -70,6 +70,29 @@ PuctSearchConfig parse_puct(const Json& raw) {
     config.cleanup = parse_cleanup_allocation(raw.at("cleanup"));
     config.model_simulations = uint32(raw, "model_simulations");
     config.proof = parse_proof_config(raw.at("proof"));
+    if (const Json* leaves = raw.find("world_leaves")) {
+        const std::string& name = leaves->as_string("world_leaves");
+        if (name == "own") {
+            config.world_leaves = WorldLeaves::Own;
+        } else if (name == "own_known") {
+            config.world_leaves = WorldLeaves::OwnKnown;
+        } else if (name == "all") {
+            config.world_leaves = WorldLeaves::All;
+        } else {
+            throw std::invalid_argument("world_leaves is \"own\", \"own_known\", or \"all\"");
+        }
+    }
+    if (const Json* calibration = raw.find("world_leaf_calibration")) {
+        closed(*calibration, {"scale", "bias"}, {"two_plus_bias", "progress_bias"},
+               "world_leaf_calibration");
+        const auto optional_double = [&](const char* key) {
+            const Json* value = calibration->find(key);
+            return value && !value->is_null() ? value->as_double(key) : 0.0;
+        };
+        config.world_leaf_calibration = WorldLeafCalibration{
+            number(*calibration, "scale"), number(*calibration, "bias"),
+            optional_double("two_plus_bias"), optional_double("progress_bias")};
+    }
     return config;
 }
 
@@ -118,6 +141,30 @@ Json cleanup_allocation_json(const std::optional<PuctCleanupAllocation>& cleanup
         {"additional_simulations", cleanup->additional_simulations}});
 }
 
+std::optional<SearchBeliefConfig> parse_search_belief(const Json& raw) {
+    if (raw.is_null()) return std::nullopt;
+    closed(raw, {"temperature", "floor"}, {"max_concealed"}, "search belief");
+    std::uint8_t max_concealed = 1;
+    if (const Json* value = raw.find("max_concealed"); value && !value->is_null()) {
+        max_concealed = static_cast<std::uint8_t>(value->as_uint("max_concealed", 8));
+    }
+    const SearchBeliefConfig belief{number(raw, "temperature"), number(raw, "floor"), max_concealed};
+    if (const ValidationResult result = validate_search_belief(belief); !result) {
+        throw std::invalid_argument(result.message);
+    }
+    return belief;
+}
+
+Json search_belief_json(const std::optional<SearchBeliefConfig>& belief) {
+    if (!belief) return Json();
+    Json::Object fields{
+        {"temperature", Json(belief->temperature)}, {"floor", Json(belief->floor)}};
+    if (belief->max_concealed != 1) {
+        fields.emplace_back("max_concealed", Json(static_cast<std::uint64_t>(belief->max_concealed)));
+    }
+    return Json(std::move(fields));
+}
+
 SearchConfig parse_search_config(const Json& raw) {
     raw.as_object("search");
     const std::string& contract = raw.at("contract").as_string("search contract");
@@ -129,7 +176,7 @@ SearchConfig parse_search_config(const Json& raw) {
 Json search_config_json(const SearchConfig& config) {
     if (const auto* puct = std::get_if<PuctSearchConfig>(&config)) {
         const auto& opening = puct->move_selection.opening;
-        return Json(Json::Object{
+        Json::Object members{
             {"contract", kPuctContract},
             {"simulation_budget", puct->simulation_budget},
             {"c_puct", Json(puct->c_puct)},
@@ -155,7 +202,25 @@ Json search_config_json(const SearchConfig& config) {
             {"reuse_tree", puct->reuse_tree},
             {"cleanup", cleanup_allocation_json(puct->cleanup)},
             {"model_simulations", puct->model_simulations},
-            {"proof", proof_config_json(puct->proof)}});
+            {"proof", proof_config_json(puct->proof)}};
+        // Absent unless leaves are world-valued, so every other search keeps its one form.
+        if (puct->world_leaves != WorldLeaves::None) {
+            const char* label = puct->world_leaves == WorldLeaves::Own ? "own"
+                : puct->world_leaves == WorldLeaves::OwnKnown ? "own_known" : "all";
+            members.emplace_back("world_leaves", Json(label));
+        }
+        if (const auto& calibration = puct->world_leaf_calibration) {
+            Json::Object fields{
+                {"scale", Json(calibration->scale)}, {"bias", Json(calibration->bias)}};
+            if (calibration->two_plus_bias != 0.0) {
+                fields.emplace_back("two_plus_bias", Json(calibration->two_plus_bias));
+            }
+            if (calibration->progress_bias != 0.0) {
+                fields.emplace_back("progress_bias", Json(calibration->progress_bias));
+            }
+            members.emplace_back("world_leaf_calibration", Json(std::move(fields)));
+        }
+        return Json(std::move(members));
     }
     const auto& gumbel = std::get<GumbelSearchConfig>(config);
     return Json(Json::Object{

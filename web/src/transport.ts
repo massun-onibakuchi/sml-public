@@ -1,8 +1,9 @@
-// The browser build's `transport.js`: the shared board (ui/static) talks to a Web Worker
-// that owns the match, instead of the localhost server. It also adds this browser's own
-// setting: the inference backend.
+// The browser build's `transport.js`: the board talks to a Web Worker instead of the localhost
+// server.
 
-// An answer is a small object or JSON text (states, listings, the config), parsed here.
+import type { Backend } from "./worker/inference.js";
+import type { PreferencesView } from "./worker/store.js";
+
 interface Reply {
   id: number;
   ok: boolean;
@@ -56,7 +57,7 @@ function call(path: string, body?: unknown): Promise<unknown> {
   return waiter.promise;
 }
 
-// The server API's paths and JSON shapes; a GET query becomes the request body.
+// A GET query becomes the request body.
 function api(path: string, body?: unknown): Promise<unknown> {
   const url = new URL(path, "http://board");
   if (body === undefined && url.search) {
@@ -71,26 +72,19 @@ function exportLog(kind: "json" | "text", seat: number): Promise<unknown> {
   return call("/api/export", { format: kind, seat });
 }
 
-interface Preferences {
-  backend: string;
-  webgpu: boolean;
-  active_backend: string | null;
-}
+const BACKEND_NAMES: Record<Backend, string> = { wasm: "CPU", webgpu: "GPU" };
 
-const BACKEND_NAMES: Record<string, string> = { wasm: "CPU", webgpu: "GPU" };
-
-// The browser build's addition to the match dialog: the AI's processor, a developer choice,
-// inside the dialog's Advanced section.
+// Adds the AI processor choice to the dialog's Advanced section.
 function installPreferences(): void {
   const advanced = document.getElementById("set-advanced");
   if (!advanced) return;
   const backend = document.createElement("div");
   backend.innerHTML = `
     <label>Processor for compatible AI players
-      <select id="web-backend" data-testid="web-backend">
+      <select id="web-backend" data-testid="web-backend" disabled>
         <option value="auto">Automatic (CPU)</option>
         <option value="wasm">CPU (WebAssembly)</option>
-        <option value="webgpu">GPU (WebGPU)</option>
+        <option value="webgpu" disabled>GPU (WebGPU)</option>
       </select>
     </label>
     <p class="muted" id="web-backend-note"></p>`;
@@ -98,25 +92,28 @@ function installPreferences(): void {
   document.getElementById("web-backend")?.addEventListener("change", () => void savePreferences().catch(showError));
   document.getElementById("btn-settings")?.addEventListener("click", () => void refreshPreferences().catch(showError));
   void refreshPreferences().catch(showError);
-  // Pondering grows the search tree during a human's turn: opt-in where memory is scarce.
-  // The default, which Quick Game also reads, not merely the current state.
+  // Pondering grows the tree during a human's turn: opt-in where memory is scarce. Quick Game
+  // reads the default.
   (document.getElementById("set-ponder") as HTMLInputElement).defaultChecked = false;
 }
 
 async function refreshPreferences(): Promise<void> {
-  const preferences = await call("/api/preferences") as Preferences;
+  const preferences = await call("/api/preferences") as PreferencesView;
   const backend = document.getElementById("web-backend") as HTMLSelectElement;
   backend.value = preferences.backend;
   (backend.querySelector("option[value=webgpu]") as HTMLOptionElement).disabled = !preferences.webgpu;
-  const current = preferences.active_backend ? BACKEND_NAMES[preferences.active_backend] ?? preferences.active_backend : null;
+  backend.disabled = false;
+  const current = preferences.active_backend ? BACKEND_NAMES[preferences.active_backend] : null;
   (document.getElementById("web-backend-note") as HTMLElement).textContent =
     (current ? `Processor selected for this match: ${current}. ` : "") + "Changes apply to the next match. CPU-only players are unaffected.";
 }
 
+// The backend also chooses the default AI seat.
 async function savePreferences(): Promise<void> {
   const backend = (document.getElementById("web-backend") as HTMLSelectElement).value;
   await call("/api/preferences", { backend });
   await refreshPreferences();
+  window.dispatchEvent(new Event("board-config"));
 }
 
 installPreferences();

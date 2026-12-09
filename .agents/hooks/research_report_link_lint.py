@@ -1,21 +1,6 @@
 #!/usr/bin/env python3
-"""Reject links to prunable evidence from maintained code and documentation.
-
-Prose in README.md files, docs/*.md, and docs/specs/* is checked outside Markdown
-fences. README link destinations are resolved relative to the README; top-level docs
-also recognize research/... and reports/... links. Code is checked only in comments
-and Python docstrings/string statements, not ordinary string literals. Other files in
-docs/research/, docs/reports/, and artifacts/ are excluded. In addition,
-docs/remote-compute.md cannot link to the repository's artifacts/ tree.
-HTTP(S) web links are allowed.
-
-Research and report files are prunable investigation artifacts, not durable authority.
-Keep durable rationale inline or in a spec instead of linking to those files.
-
-By default, check added lines since the main merge-base plus untracked files; explicit
-paths check full files. OMP and Pi stop hooks use the exit status of `check`;
-`hook` mode emits the same findings as a JSON stop decision.
-"""
+"""Reject maintained code or docs linking to prunable research evidence. Scan prose and comments,
+not code examples or ordinary literals."""
 
 from __future__ import annotations
 
@@ -34,10 +19,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 LINK = re.compile(
-    r"(?:docs/research/|docs/reports/|\.\./research/|\.\./reports/)[\w./-]+\.md"
+    r"(?:docs/(?:research|reports|findings)/|\.\./(?:research|reports|findings)/)[\w./-]+\.md"
 )
 ROOT_DOC_LINK = re.compile(
-    LINK.pattern + r"|(?<![\w./-])(?:\./)?(?:research|reports)/[\w./-]+\.md"
+    LINK.pattern + r"|(?<![\w./-])(?:\./)?(?:research|reports|findings)/[\w./-]+\.md"
 )
 MARKDOWN_DESTINATION = re.compile(r"(?:\]\(\s*|\]:\s*)<?([^\s)>]+)")
 WEB_URL = re.compile(r"https?://[^\s<>()\"']+", re.IGNORECASE)
@@ -45,6 +30,7 @@ BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 FENCED_BLOCK = re.compile(r"^```.*?^```", re.DOTALL | re.MULTILINE)
 
 SPEC_DIR = "docs/specs/"
+FINDING_DIR = "docs/findings/"
 REMOTE_COMPUTE_DOC = "docs/remote-compute.md"
 EXCLUDED_DIRS = ("docs/research/", "docs/reports/", "artifacts/")
 
@@ -83,7 +69,6 @@ def _line_offsets(text: str) -> list[int]:
 
 
 def _comment_marker(line: str, markers: tuple[str, ...]) -> int | None:
-    """Index of the first marker outside a quoted string, else None."""
     quote = None
     i, n = 0, len(line)
     while i < n:
@@ -120,7 +105,7 @@ def _marker_comment_spans(text: str, markers: tuple[str, ...]) -> list[tuple[int
 
 
 def _python_comment_spans(text: str) -> list[tuple[int, int]] | None:
-    """Exact `#` comment spans via tokenize; None if the file fails to tokenize."""
+    """None on tokenization failure."""
     offsets = _line_offsets(text)
     spans = []
     try:
@@ -138,7 +123,6 @@ def _python_comment_spans(text: str) -> list[tuple[int, int]] | None:
 
 
 def _python_string_statement_spans(text: str) -> list[tuple[int, int]]:
-    """Spans of bare string-literal statements: docstrings and banner comments."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -181,7 +165,7 @@ def in_scope(rel: str) -> bool:
 
 
 def is_prose(rel: str) -> bool:
-    return Path(rel).name == "README.md" or rel.startswith(SPEC_DIR) or (
+    return Path(rel).name == "README.md" or rel.startswith((SPEC_DIR, FINDING_DIR)) or (
         Path(rel).parent == Path("docs") and rel.endswith(".md")
     )
 
@@ -192,6 +176,13 @@ def _local_link_path(path: str, target: str) -> str | None:
     except ValueError:
         return None
     if parsed.scheme or parsed.netloc or not parsed.path:
+        if path == REMOTE_COMPUTE_DOC:
+            parts = unquote(parsed.path).strip("/").split("/")
+            if [p.lower() for p in parts[:2]] == ["massun-onibakuchi", "sml"]:
+                if parsed.hostname == "github.com" and parts[2:3] in (["blob"], ["tree"], ["raw"]):
+                    return posixpath.normpath("/".join(parts[4:]))
+                if parsed.hostname == "raw.githubusercontent.com":
+                    return posixpath.normpath("/".join(parts[3:]))
         return None
     target_path = unquote(parsed.path)
     if target_path.startswith("/"):
@@ -212,20 +203,21 @@ def scan_prose(path: str, text: str) -> list[Finding]:
     remote_compute = path == REMOTE_COMPUTE_DOC
     if remote_compute or Path(path).name == "README.md":
         matched_lines = {finding.line for finding in findings}
-        for match in MARKDOWN_DESTINATION.finditer(text):
-            pos = match.start(1)
+        destinations = [(m.start(1), m.group(1)) for m in MARKDOWN_DESTINATION.finditer(text)]
+        if remote_compute:
+            destinations.extend((start, text[start:end]) for start, end in web_urls)
+        for pos, destination in destinations:
             line = _line_number(text, pos)
             if line in matched_lines or _in_spans(pos, fenced):
                 continue
-            target = _local_link_path(path, match.group(1))
+            target = _local_link_path(path, destination)
             if target is None:
                 continue
-            if remote_compute:
-                prohibited = target.partition("/")[0] == "artifacts"
-            else:
-                prohibited = target.endswith(".md") and target.startswith(("docs/research/", "docs/reports/"))
-            if prohibited:
-                findings.append(Finding(path, line, _context(text, pos), artifact_link=remote_compute))
+            artifact = remote_compute and target.partition("/")[0] == "artifacts"
+            report = remote_compute and (target == "docs/reports" or target.startswith("docs/reports/"))
+            research_or_report = target.endswith(".md") and target.startswith(("docs/research/", "docs/reports/", FINDING_DIR))
+            if artifact or report or research_or_report:
+                findings.append(Finding(path, line, _context(text, pos), artifact_link=artifact))
                 matched_lines.add(line)
     return sorted(findings, key=lambda finding: finding.line)
 
@@ -358,7 +350,7 @@ def render(findings: Sequence[Finding]) -> str:
     guidance = []
     if any(not finding.artifact_link for finding in findings):
         guidance.append(
-            "Do not cite docs/research/ or docs/reports/ from maintained prose or code comments."
+            "Do not cite docs/research/, docs/reports/ or docs/findings/ notes from maintained prose or code comments."
             " Inline the durable rationale or cite a spec instead."
         )
     if any(finding.artifact_link for finding in findings):

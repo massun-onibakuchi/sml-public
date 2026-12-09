@@ -16,7 +16,7 @@ from splendor_ai.artifacts.scalars import (
     finite,
     json_uint,
 )
-from splendor_ai.artifacts.identity import canonical_json_bytes, sha256_bytes
+from splendor_ai.artifacts.identity import canonical_json_sha256
 from splendor_ai.preparation.policy_targets import (
     REFERENCE_SOFTENED_POLICY_TARGET_CONTRACT,
     SELF_PLAY_POLICY_TARGET_CONTRACTS,
@@ -30,21 +30,19 @@ from splendor_ai.preparation.split import resolve_split
 from splendor_ai.sources.supervised import SUPERVISED_ARTIFACT_CONTRACT
 
 TRAINING_RUN_CONTRACT = "sml-training-run-v5"
-# Trained parameters a run may start from: a learner checkpoint (with its AdamW state) or a
-# PPO actor's `sml-eat-checkpoint-v5` weights file (parameters only).
+# A learner checkpoint (with AdamW state) or a PPO weights file (parameters only).
 MODEL_CHECKPOINT_KINDS = frozenset({PV_LEARNER_CHECKPOINT_KIND, EAT_CHECKPOINT_CONTRACT})
 _COSINE_DECAY_CONTRACT = "sml-cosine-decay-v1"
 _SETTINGS_FIELDS = {"preparation", "model", "objective", "optimization"}
 
 
 def _resolve_search_value_mix(raw: Any) -> dict[str, float] | None:
-    """`null` or `{weight}`, the searched-value share of a training value target."""
     if raw is None:
         return None
     closed(raw, {"weight"}, "search-value mix")
     weight = finite(raw["weight"], "search_value_mix.weight")
     if not 0 < weight < 1:
-        # Below 1 the terminal outcome always anchors the target.
+        # Below 1, the outcome always anchors the target.
         raise ValueError("search_value_mix.weight must be in (0, 1)")
     return {"weight": weight}
 
@@ -124,9 +122,8 @@ _PREPARATION_FIELDS = {
 }
 
 
-def resolve_policy_target(raw: Any) -> str | dict[str, Any]:
-    """A contract name, or the `sml-reference-softened-policy-target-v1` object naming its
-    frozen reference checkpoint and entropy ratio in `(0, 1]`."""
+def _resolve_policy_target(raw: Any) -> str | dict[str, Any]:
+    """A contract name or a softened-target object with entropy ratio in `(0, 1]`."""
     if isinstance(raw, str):
         if raw not in TRAINING_POLICY_TARGET_CONTRACTS or (
             raw == REFERENCE_SOFTENED_POLICY_TARGET_CONTRACT
@@ -151,7 +148,7 @@ def resolve_policy_target(raw: Any) -> str | dict[str, Any]:
 def _resolve_preparation_contracts(
     preparation: Mapping[str, Any], model: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """The preparation's contracts, whose features must be those `model` reads."""
+    """Features must be those `model` reads."""
     if model["contract"] == NNUE_MODEL_CONTRACT:
         features = nnue_features(model["resolved_config"])
     else:
@@ -161,7 +158,7 @@ def _resolve_preparation_contracts(
         or preparation["value_target_contract"] != VALUE_TARGET_CONTRACT
     ):
         raise ValueError("training preparation contracts are unsupported")
-    policy_target = resolve_policy_target(preparation["policy_target_contract"])
+    policy_target = _resolve_policy_target(preparation["policy_target_contract"])
     if features != EAT_INPUT_CONTRACT and isinstance(policy_target, Mapping):
         raise ValueError("a softened policy target's reference reads EAT features")
     return {
@@ -172,13 +169,12 @@ def _resolve_preparation_contracts(
 
 
 def _resolve_model(model: Any) -> dict[str, Any]:
-    """An EAT or NNUE model configuration and its digest."""
     closed(model, {"contract", "resolved_config", "config_sha256"}, "training model")
     if model["contract"] == NNUE_MODEL_CONTRACT:
         model_config = resolve_nnue_model_config(model["resolved_config"])
     else:
         model_config = resolve_eat_model_config(model["resolved_config"])
-    model_digest = sha256_bytes(canonical_json_bytes(model_config))
+    model_digest = canonical_json_sha256(model_config)
     if (
         model["contract"] != model_config["contract"]
         or model["config_sha256"] != model_digest
@@ -206,7 +202,6 @@ def _resolve_objective(objective: Any) -> dict[str, Any]:
 
 
 def resolve_adamw(adamw: Any) -> dict[str, Any]:
-    """Closed AdamW hyperparameters, shared by every learner driver."""
     closed(adamw, {"learning_rate", "betas", "eps", "weight_decay"}, "AdamW")
     if not isinstance(adamw["betas"], list) or len(adamw["betas"]) != 2:
         raise ValueError("AdamW betas must contain two values")
@@ -221,9 +216,10 @@ def resolve_adamw(adamw: Any) -> dict[str, Any]:
     }
 
 
-def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Resolve the source-independent part of a run: preparation, model, objective,
-    and optimization."""
+def resolve_training_settings(
+    raw: Mapping[str, Any], *, generation_sample_order: bool = False
+) -> dict[str, Any]:
+    """A loop supplies sample order per generation."""
     closed(raw, _SETTINGS_FIELDS, "training settings")
     preparation = raw["preparation"]
     closed(preparation, _PREPARATION_FIELDS, "training preparation")
@@ -236,20 +232,13 @@ def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
     resolved_objective = _resolve_objective(raw["objective"])
 
     optimization = raw["optimization"]
-    closed(
-        optimization,
-        {
-            "batch_size",
-            "sample_order_seed",
-            "adamw",
-            "schedule",
-            "precision",
-            "gradient_accumulation",
-            "gradient_clipping",
-            "stopping",
-        },
-        "optimization",
-    )
+    fields = {
+        "batch_size", "adamw", "schedule", "precision", "gradient_accumulation",
+        "gradient_clipping", "stopping",
+    }
+    if not generation_sample_order:
+        fields.add("sample_order_seed")
+    closed(optimization, fields, "optimization")
     resolved_adamw = resolve_adamw(optimization["adamw"])
 
     schedule = optimization["schedule"]
@@ -293,9 +282,6 @@ def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
         "batch_size": json_uint(
             optimization["batch_size"], 32, "batch_size", positive=True
         ),
-        "sample_order_seed": str(
-            json_uint(optimization["sample_order_seed"], 64, "sample_order_seed")
-        ),
         "adamw": resolved_adamw,
         "schedule": resolved_schedule,
         "precision": optimization["precision"],
@@ -313,6 +299,10 @@ def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
             "max_optimizer_steps": maximum_steps,
         },
     }
+    if not generation_sample_order:
+        resolved_optimization["sample_order_seed"] = str(
+            json_uint(optimization["sample_order_seed"], 64, "sample_order_seed")
+        )
     return {
         "preparation": resolved_preparation,
         "model": resolved_model,
@@ -322,7 +312,7 @@ def resolve_training_settings(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def training_identity(resolved_run: Mapping[str, Any]) -> str:
-    return sha256_bytes(canonical_json_bytes(resolved_run))
+    return canonical_json_sha256(resolved_run)
 
 
 def training_steps(
@@ -349,7 +339,6 @@ __all__ = [
     "MODEL_CHECKPOINT_KINDS",
     "TRAINING_RUN_CONTRACT",
     "resolve_adamw",
-    "resolve_policy_target",
     "resolve_training_run",
     "resolve_training_settings",
     "training_identity",

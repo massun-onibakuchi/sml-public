@@ -15,7 +15,7 @@ namespace {
 
 static_assert(std::endian::native == std::endian::little, "ONNX raw_data is little-endian");
 
-// Field numbers of the onnx.proto messages the binding reads or writes.
+// onnx.proto field numbers.
 constexpr std::uint32_t kModelGraph = 7;
 constexpr std::uint32_t kGraphInitializer = 5;
 constexpr std::uint32_t kGraphInput = 11;
@@ -49,7 +49,7 @@ struct Field {
     Wire wire{};
     std::uint64_t varint{};
     std::string_view payload;
-    std::string_view encoded;  // The whole field, tag included.
+    std::string_view encoded;
 };
 
 class FieldReader {
@@ -80,7 +80,7 @@ public:
             field.wire = Wire::Fixed32;
             take(4);
             break;
-        default:  // Groups are deprecated and absent from onnx.proto.
+        default:  // Groups: deprecated, absent from onnx.proto.
             malformed();
         }
         field.encoded = start.substr(0, start.size() - rest_.size());
@@ -110,7 +110,7 @@ private:
     std::string_view rest_;
 };
 
-// The last occurrence of a singular scalar or string field: protobuf's last-one-wins.
+// Protobuf last-one-wins.
 std::optional<Field> last_field(const std::string_view message, const std::uint32_t number, const Wire wire) {
     std::optional<Field> found;
     for (FieldReader fields(message); const std::optional<Field> field = fields.next();) {
@@ -126,8 +126,8 @@ std::optional<std::string_view> string_field(const std::string_view message, con
     return field ? std::optional<std::string_view>(field->payload) : std::nullopt;
 }
 
-// Protobuf merges repeated occurrences of a singular message (their payloads concatenated);
-// a later occurrence of another member of its oneof (`members`) clears it.
+// Repeated occurrences merge (payloads concatenated); a later oneof sibling in `members` clears
+// it.
 std::optional<std::string> message_field(
     const std::string_view message, const std::uint32_t number,
     const std::initializer_list<std::uint32_t> members) {
@@ -160,7 +160,6 @@ bool declares_pool_table(const std::string_view value_info) {
     for (FieldReader dimensions(*shape); const std::optional<Field> dimension = dimensions.next();) {
         if (dimension->number != kShapeDimension) continue;
         if (dimension->wire != Wire::Length) malformed();
-        // The `value` oneof: the last `dim_value` or `dim_param` occurrence is the set one.
         std::optional<std::uint64_t> value;
         for (FieldReader fields(dimension->payload); const std::optional<Field> field = fields.next();) {
             if (field->number == kDimensionValue) {
@@ -245,7 +244,6 @@ std::vector<char> bind_eat_pool_table(const std::span<const char> graph, const E
     const std::string_view model(graph.data(), graph.size());
     std::vector<char> out;
     out.reserve(model.size() + kCardCount * kEatEntityWidth * sizeof(float) + 64);
-    // Repeated occurrences of the singular graph merge, as their concatenation parses.
     std::optional<std::string> graph_fields;
     for (FieldReader fields(model); const std::optional<Field> field = fields.next();) {
         if (field->number != kModelGraph) {

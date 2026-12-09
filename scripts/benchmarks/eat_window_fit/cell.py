@@ -1,4 +1,4 @@
-"""Private worker for run.py: one model/variant, exclusive use of the assigned L4."""
+"""One model/variant per worker, with exclusive L4 access."""
 from __future__ import annotations
 
 import copy
@@ -13,11 +13,12 @@ import time
 import numpy as np
 import torch
 
-from splendor_ai.eat.config import default_eat_model_config
+from splendor_ai.eat.config import reference_eat_model_config
+from splendor_ai.preparation.evidence.store import EvidenceStore
 from splendor_ai.training.network import EatTrainingNetwork
 from splendor_ai.training.optimization import learning_rate_at_step, update_average
 from splendor_ai.training.window import fit
-from splendor_ai.training.window.data import Loader, Window
+from splendor_ai.training.window.data import Loader, Source, Window
 
 BATCH, WARMUP, TIMED = 1024, 24, 200
 PARAMETER_SEED, ORDER_SEED = 101, 201
@@ -39,7 +40,7 @@ class TimedWindow(Window):
 
 
 def parity(model, window, scratch, arm, width, *, batch=BATCH):
-    """Same initialized parameters and actual window batches in independent workers."""
+    """Independent workers must match initial parameters and window batches."""
     result = []
     for seed in (31, 37, 41):
         index = np.sort(np.random.default_rng(seed).choice(len(window), batch, replace=False))
@@ -73,8 +74,8 @@ def parity(model, window, scratch, arm, width, *, batch=BATCH):
 
 
 def measure(model, window, out):
-    # The initial 224 full batches of the study permutation. Same AdamW, clip, EMA and
-    # warmup/cosine schedule as a 45,080-step fit, not a cosine schedule shortened to 224.
+    # Use the study permutation's first 224 full batches with the 45,080-step fit's AdamW,
+    # clipping, EMA and unshortened warmup/cosine schedule.
     n = (WARMUP + TIMED) * BATCH
     if len(window) < n:
         raise ValueError('window is too small for the fixed full-batch timing prefix')
@@ -143,14 +144,14 @@ def main(arm, width, scratch, out, stores):
     if not torch.cuda.is_bf16_supported(including_emulation=False) or 'L4' not in torch.cuda.get_device_name():
         raise RuntimeError('requires native bf16 on the assigned Colab L4')
     torch.set_num_threads(2)
-    sources = [fit._source({**fit.SOURCE_FIELDS, 'store': str(path)}, None) for path in stores]
+    sources = [Source(store := EvidenceStore(path), policy=store.qpi) for path in stores]
     window = TimedWindow(sources, 'cuda')
     window.gather_ms = []
-    config = dict(default_eat_model_config(), width=width, state_layers=6, attention_heads=width // 32,
+    config = dict(reference_eat_model_config(), width=width, state_layers=6, attention_heads=width // 32,
                   feed_forward_width=4 * width, value_readout={'kind': 'candidate_pool', 'heads': 4})
     model = fit.build_initial({'config': config}, PARAMETER_SEED).to(window.device).train()
     if arm == 'compile':
-        # Compile the packed entry the fit actually calls (not forward's dense export interface).
+        # Fit uses the packed entry; dense forward is for export.
         model.forward_packed = torch.compile(model.forward_packed, dynamic=True, fullgraph=True)
     t = time.perf_counter()
     checks = parity(model, window, scratch, arm, width)

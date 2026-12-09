@@ -1,6 +1,5 @@
 #pragma once
 
-#include "splendor/action_tree.hpp"
 #include "cppsml/common/evaluator.hpp"
 #include "cppsml/policy/action_law.hpp"
 #include "cppsml/common/game.hpp"
@@ -11,8 +10,7 @@
 
 namespace cppsml {
 
-// `requests` counts driver batches of pending leaves; `calls` counts actual inference
-// Runs after width planning and provider row limits.
+// `requests`: driver batches; `calls`: actual Runs after chunking.
 struct EvaluatorWork {
     std::uint64_t requests{};
     std::uint64_t calls{};
@@ -21,24 +19,23 @@ struct EvaluatorWork {
     std::uint64_t padded_candidates{};
 };
 
-// Process-wide monotone counters, including all parallel evaluator workers.
+// Process-wide monotone counters.
 EvaluatorWork evaluator_work();
 
 class EatOnnxSearchEvaluator final : public SearchEvaluator {
 public:
-    // On CUDA, evaluate() extracts and packs rows on `cuda_feature_threads` threads (the
-    // caller included) and runs one or more inference chunks. Calls on the same CUDA
-    // evaluator must not run concurrently, as in one self-play or arena worker per CUDA
-    // session. A CPU session may serve concurrent callers and works on the calling thread.
-    // Thread counts never change the evaluations. `law` is the actor's policy law: every
-    // evaluation's policy logits are its law logits (`write_law_logits`).
+    // CUDA: rows extracted on `cuda_feature_threads` (caller included); calls must not be
+    // concurrent. CPU: concurrent callers ok; each Run uses `cpu_inference_threads` (caller
+    // included). Thread counts never change results. Policy logits are `law` logits
+    // (`write_law_logits`).
     EatOnnxSearchEvaluator(
         const std::string& graph_path,
         const std::string& runtime_library_path,
         std::string artifact_identity,
         PolicyLaw law,
         Catalog catalog,
-        std::size_t cuda_feature_threads = 1);
+        std::size_t cuda_feature_threads = 1,
+        std::size_t cpu_inference_threads = 1);
     ~EatOnnxSearchEvaluator() override;
 
     std::vector<SearchEvaluation> evaluate(

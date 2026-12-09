@@ -1,4 +1,4 @@
-"""Read and verify published ONNX actors without importing model implementations."""
+"""Read and verify published ONNX actors without model implementations."""
 
 from __future__ import annotations
 
@@ -16,14 +16,13 @@ from splendor_ai.artifacts.envelope import open_manifest, verify_descriptor, ver
 from splendor_ai.artifacts.kinds import EAT_ONNX_KIND, PV_LEARNER_CHECKPOINT_KIND
 from splendor_ai.artifacts.scalars import artifact_ref
 from splendor_ai.artifacts.identity import (
-    canonical_json_bytes, manifest_payload_sha256, sha256_bytes,
+    ManifestArtifact, canonical_json_sha256, manifest_payload_sha256,
 )
 
 
 @dataclass(frozen=True)
-class OnnxModelArtifact:
-    root: Path
-    manifest: Mapping[str, Any]
+class OnnxModelArtifact(ManifestArtifact):
+    family = "eat"
     files = ("manifest.json", "model.onnx")
 
     @property
@@ -31,25 +30,17 @@ class OnnxModelArtifact:
         return self.manifest["model_config"]
 
     @property
-    def artifact_ref(self) -> dict[str, str]:
-        return {
-            "kind": self.manifest["artifact_contract"],
-            "payload_sha256": self.manifest["payload_sha256"],
-        }
-
-    @property
     def policy_law(self) -> str:
-        """How the graph's policy scores become the actor's policy (its model
-        configuration's law); every consumer reads its logits under it."""
+        """Law turning policy scores into the policy."""
         return policy_law(self.manifest["model_config"])
 
     uses_onnx_runtime = True
 
     @property
     def native(self) -> dict[str, str]:
-        """The actor as native drivers open it (`cppsml::ActorSource`)."""
+        """`cppsml::ActorSource` form."""
         return {
-            "family": "eat",
+            "family": self.family,
             "graph": str(self.root / "model.onnx"),
             "law": self.policy_law,
             "identity": self.manifest["payload_sha256"],
@@ -57,7 +48,6 @@ class OnnxModelArtifact:
 
 
 def _contract_mismatch(manifest: Mapping[str, Any]) -> str | None:
-    """Name what differs between a manifest's contracts and interface and this build's."""
     for field, contract in (
         ("artifact_contract", EAT_ONNX_KIND),
         ("feature_contract", EAT_INPUT_CONTRACT),
@@ -94,8 +84,10 @@ def _contract_mismatch(manifest: Mapping[str, Any]) -> str | None:
     return f"{interface['contract']} declarations differ: {', '.join(differing)}"
 
 
-def open_onnx_model(path: str | Path) -> OnnxModelArtifact:
-    root, manifest = open_manifest(path, "ONNX artifact")
+def open_onnx_model(
+    path: str | Path, *, opened: tuple[Path, Any] | None = None
+) -> OnnxModelArtifact:
+    root, manifest = open_manifest(path, "ONNX artifact") if opened is None else opened
     fields = {
         "artifact_contract",
         "feature_contract",
@@ -116,7 +108,7 @@ def open_onnx_model(path: str | Path) -> OnnxModelArtifact:
             "re-export its source checkpoint"
         )
     config = resolve_eat_model_config(manifest["model_config"])
-    config_digest = sha256_bytes(canonical_json_bytes(config))
+    config_digest = canonical_json_sha256(config)
     if (
         manifest["model_config"] != config
         or config["contract"] != manifest["model_contract"]

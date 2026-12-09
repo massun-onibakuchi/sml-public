@@ -18,15 +18,14 @@ using internal::Bank;
 using internal::card_cost_summary;
 using internal::is_buy;
 
-// Every constant below is part of the sampled distribution: changing one changes the policy
-// and requires a new contract identifier.
-constexpr double kOwnDiscount = 0.9;  // own value retained per own turn of waiting
+// Every constant is contract-bound.
+constexpr double kOwnDiscount = 0.9;
 constexpr std::array<double, 2> kOwnWeights{1.0, 0.4};
-constexpr double kBonusValue = 0.25;  // a bonus card's engine worth beyond its prestige
-constexpr double kSnipeRisk = 0.6;    // value retained while the opponent can buy it first
+constexpr double kBonusValue = 0.25;  // engine worth beyond prestige
+constexpr double kSnipeRisk = 0.6;  // Fraction of contested card value retained.
 constexpr double kDenialWeight = 0.75;
-constexpr double kDenialCap = 2.0;  // maximum absolute denial contribution per candidate
-constexpr double kEngineDiscount = 0.6;  // an engine builder only takes cheap cards soon
+constexpr double kDenialCap = 2.0;
+constexpr double kEngineDiscount = 0.6;
 constexpr double kEngineBonus = 0.5;
 constexpr std::array<double, 2> kEngineWeights{1.0, 0.5};
 constexpr double kAnchorDiscount = 0.8;
@@ -36,11 +35,10 @@ constexpr std::array<double, 2> kRushWeights{1.0, 0.4};
 constexpr double kReserveOccupancy = 0.2;
 constexpr double kDecisiveValue = 1000.0;
 constexpr double kEndgameValue = 30.0;
-constexpr std::uint16_t kMaxTurnPrestige = 8;  // a five-prestige card plus a three-prestige noble
-constexpr int kMaxDeficitCost = 10;  // a payment never exceeds the ten-token hold cap
-constexpr double kLogitScale = 10.0;  // one prestige point is ten logits
+constexpr std::uint16_t kMaxTurnPrestige = 8;  // five-prestige card + three-prestige noble
+constexpr int kMaxDeficitCost = 10;
+constexpr double kLogitScale = 10.0;
 
-// Inserts score into the descending best-scores array, dropping the smallest.
 template <std::size_t N>
 void keep_best(std::array<double, N>& best, double score) {
     for (double& slot : best) {
@@ -55,8 +53,7 @@ double weighted(const std::array<double, N>& best, const std::array<double, N>& 
     return result;
 }
 
-// What the board looks like to depth zero after a candidate: the post-action bank, the card
-// it takes out of the opponent's reach, and the noble it claims. Refills are unknown.
+// Depth-zero board after a candidate; refills unknown.
 struct Board {
     const State& state;
     const Catalog& catalog;
@@ -70,8 +67,6 @@ double claim_value(const Board& board, const PlayerState& player, const Card& ca
         board.state, board.catalog, player, card, board.claimed_slot);
 }
 
-// Calls visit(card, reserved) for the remaining market and the supplied player's reserves.
-// A market reservation removes opponent access, not the projected owner's access.
 template <typename Visit>
 void for_each_reachable_card(const Board& board, const PlayerState& player, Visit&& visit) {
     for (const auto card_id : board.state.market_card_ids) {
@@ -82,8 +77,7 @@ void for_each_reachable_card(const Board& board, const PlayerState& player, Visi
     }
 }
 
-// The actor's progression: the best two cards it could buy next, valued by prestige, the
-// noble the purchase would bring, and the bonus, each discounted by the own turns it needs.
+// Best two next buys, discounted per own turn.
 double own_plan(const Board& board, const PlayerState& player) {
     const PlayerState& opponent = board.state.players[1 - board.state.current_player];
     std::array<double, kOwnWeights.size()> best{};
@@ -99,8 +93,6 @@ double own_plan(const Board& board, const PlayerState& player) {
     return weighted(best, kOwnWeights);
 }
 
-// Engine builder: cheap cards whose bonus advances a visible noble, nearer nobles weighing
-// more. Prestige is incidental to this opponent and ignored.
 double engine_prospect(const Board& board, const PlayerState& opponent) {
     std::array<double, kEngineWeights.size()> best{};
     for_each_reachable_card(board, opponent, [&](const Card& card, bool) {
@@ -119,8 +111,6 @@ double engine_prospect(const Board& board, const PlayerState& opponent) {
     return weighted(best, kEngineWeights);
 }
 
-// Reserve anchor: every reserved card is a committed purchase whose colors and gold the bank
-// must still supply, plus a small share of the best market card worth anchoring next.
 double anchor_prospect(const Board& board, const PlayerState& opponent) {
     double anchored = 0.0;
     double opportunity = 0.0;
@@ -138,7 +128,6 @@ double anchor_prospect(const Board& board, const PlayerState& opponent) {
     return anchored + kAnchorOpportunity * opportunity;
 }
 
-// Point rush: the best two scoring purchases, steeply discounted so efficiency dominates.
 double rush_prospect(const Board& board, const PlayerState& opponent) {
     std::array<double, kRushWeights.size()> best{};
     for_each_reachable_card(board, opponent, [&](const Card& card, bool) {
@@ -161,9 +150,7 @@ double opponent_prospect(const DenialOpponentProfile profile, const Board& board
     throw std::logic_error("unknown denial opponent profile");
 }
 
-// The actor's eligible targets: every market card and own reservation whose discounted cost
-// the hold cap can pay. The set is frozen at the decision: a reservation keeps its card in
-// the set, and the unknown refill is ignored.
+// Payable targets, frozen at the decision.
 struct Targets {
     std::array<std::uint16_t, kMarketSlotCount + kReserveSlotsPerPlayer> card_ids{};
     std::size_t size{};
@@ -186,9 +173,7 @@ Targets eligible_targets(const State& state, const Catalog& catalog) {
     return result;
 }
 
-// Tokens still missing for each eligible target, ascending. Its first entry is the minimum
-// deficit. Without a purchase only the actor's own token and gold changes move it, so over the
-// frozen targets a lexicographic decrease is a well-founded progress measure.
+// Ascending; lexicographic decrease is the progress measure.
 struct Gaps {
     std::array<std::uint16_t, kMarketSlotCount + kReserveSlotsPerPlayer> values{};
     std::size_t size{};
@@ -213,22 +198,16 @@ Gaps target_gaps(const Targets& targets, const Catalog& catalog, const PlayerSta
     return result;
 }
 
-// The exact closing outcome comes first: the policy samples only among the best class present.
-// Before the endgame triggers, a closing ply reaches the target against an opponent below it,
-// so it always wins; draws and losses arise only once the endgame is triggered, when every
-// candidate of the closing seat closes. Draws rank below Open conservatively, which only
-// matters if that invariant changes. A pure ply-cap truncation is not a game result: it stays
-// Open and keeps the progress support.
+// Only the best class present is sampled; ply-cap truncation stays Open.
 enum class Outcome : std::uint8_t { Win, Open, Draw, Loss };
 
-// Support tiers within an outcome class: the policy samples only the lowest tier present.
 enum class Tier : std::uint8_t {
-    Purchase,  // any purchase
-    Deficit,   // lowers the minimum target deficit, or claims a noble
-    Spread,    // same minimum, lexicographically smaller sorted target gaps
-    Reserve,   // any other reservation: bounded by the three slots
-    Token,     // any other take: starved bank or a full hand, no progress guarantee
-    Idle,      // no-op token exchange or forced pass
+    Purchase,
+    Deficit,
+    Spread,
+    Reserve,
+    Token,
+    Idle,
 };
 
 struct Scored {
@@ -269,9 +248,6 @@ Outcome outcome_class(const int outcome) {
     return outcome > 0 ? Outcome::Win : outcome == 0 ? Outcome::Draw : Outcome::Loss;
 }
 
-// The utility both phases share: prestige realized this turn, the actor's progression and
-// the denial of the opponent's prospect on the board the turn leaves, with the endgame
-// bonus once the turn reaches the target without an exact outcome.
 double turn_utility(
     const Context& context,
     const Board& board,
@@ -286,7 +262,6 @@ double turn_utility(
         kDenialCap);
     double utility = realized + own_plan(board, after) - context.plan + denial;
     if (!exact && score >= kTargetPrestige) {
-        // The starting seat triggers the endgame; the opponent still has its final turn.
         const int opponent = state.players[1 - state.current_player].prestige;
         // An eight-point reply can tie, then win on fewer purchased cards.
         utility += score > opponent + kMaxTurnPrestige ? kDecisiveValue : kEndgameValue;
@@ -294,7 +269,6 @@ double turn_utility(
     return utility;
 }
 
-// A MAIN choice's score with its turn claiming `noble_slot`.
 Scored score_main(
     const Context& context,
     const Primary& primary,
@@ -309,7 +283,6 @@ Scored score_main(
         ? primary.target_card_id
         : std::nullopt;
     const Board board{state, catalog, after.bank, removed, noble_slot};
-    // A noble visits after any action, not only after a purchase.
     const std::uint16_t noble = internal::noble_prestige(state, catalog, noble_slot);
     const std::uint16_t prestige = buy ? catalog.card(*primary.target_card_id).prestige : 0;
     Scored result{Outcome::Open, Tier::Idle, 0.0};
@@ -328,15 +301,13 @@ Scored score_main(
     return result;
 }
 
-// A CLEANUP choice's score: its return and noble against the board the draw left. Its
-// choices share one tier: the return only completes the turn MAIN chose.
 Scored score_cleanup(
     const Context& context,
     const TurnChoice& cleanup,
     const std::optional<int> outcome) {
     const State& state = context.state;
     const internal::Outlook after = internal::cleanup_outlook(state, context.catalog, cleanup);
-    const Board board{state, context.catalog, after.bank, std::nullopt, cleanup.noble_slot};
+    const Board board{state, context.catalog, after.bank, std::nullopt, cleanup.noble_slot()};
     Scored result{Outcome::Open, Tier::Purchase, 0.0};
     if (outcome) result.outcome = outcome_class(*outcome);
     result.utility = turn_utility(
@@ -347,10 +318,9 @@ Scored score_cleanup(
     return result;
 }
 
-// Rows that buy the same card differ only in payment: one purchase.
 bool same_purchase(const TurnChoice& left, const TurnChoice& right) {
-    return is_buy(left.primary) && is_buy(right.primary)
-        && left.primary.target_card_id == right.primary.target_card_id;
+    return is_buy(left) && is_buy(right)
+        && left.target_card_id() == right.target_card_id();
 }
 
 }  // namespace
@@ -384,8 +354,9 @@ std::vector<float> internal::opponent_denial_law(
             scored[index] = score_cleanup(context, choice, outcome);
             continue;
         }
+        const Primary primary = choice.primary();
         for (const std::optional<std::uint8_t> noble : internal::NobleOptions(choice)) {
-            const Scored option = score_main(context, choice.primary, noble, outcome);
+            const Scored option = score_main(context, primary, noble, outcome);
             if (!scored[index] || ranks_before(option, *scored[index])
                 || (!ranks_before(*scored[index], option)
                     && option.utility > scored[index]->utility)) {
@@ -393,11 +364,7 @@ std::vector<float> internal::opponent_denial_law(
             }
         }
     }
-    // Choices outside the best class and tier get exactly zero mass, so no temperature
-    // admits them. Over unchanged targets, consecutive own turns without a purchase strictly
-    // decrease the sorted gaps (Deficit, Spread), fill a reserve slot, or claim a noble, all
-    // finitely often. The opponent changes the targets, and the Token fallback (starved bank,
-    // full hand of useless colors) carries no bound: nothing guarantees termination.
+    // Termination is not guaranteed (Token fallback).
     std::optional<Scored> best;
     for (const std::optional<Scored>& row : scored) {
         if (row && (!best || ranks_before(*row, *best))) best = row;
@@ -406,15 +373,13 @@ std::vector<float> internal::opponent_denial_law(
     for (std::size_t index = 0; index < scored.size(); ++index) {
         if (scored[index] && !ranks_before(*best, *scored[index])) support.push_back(index);
     }
-    // Sampling law: a purchase of one card is one choice scored by its best payment, and its
-    // mass splits over its payment rows by their own softmax. Every other row, including
-    // each take's return, is its own choice.
+    // Payment rows share a card's mass by softmax.
     std::vector<std::size_t> group(support.size());
     std::vector<double> group_logits;
     for (std::size_t member = 0; member < support.size(); ++member) {
         const TurnChoice& row = choices[support[member]];
         const double logit = kLogitScale * scored[support[member]]->utility;
-        std::size_t leader = is_buy(row.primary) ? 0 : member;
+        std::size_t leader = is_buy(row) ? 0 : member;
         while (leader < member && !same_purchase(choices[support[leader]], row)) {
             ++leader;
         }

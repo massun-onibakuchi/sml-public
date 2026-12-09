@@ -1,6 +1,5 @@
-// Touch feedback: short synthesized sounds (no audio files) and, where supported, a tap of
-// vibration. Audio starts only after the player's first touch of the table, as browsers
-// require, and stays quiet when effects are off.
+// Synthesized touch sounds and vibration; audio starts after the first touch, as browsers
+// require.
 
 export type Cue = "pick" | "land" | "slide" | "flip" | "reject" | "noble" | "win";
 
@@ -10,7 +9,7 @@ export class Effects {
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
 
-  // Called from a user gesture: creates or resumes the audio context.
+  // Call from a user gesture.
   unlock(): void {
     if (!this.enabled) return;
     if (!this.context) {
@@ -27,7 +26,7 @@ export class Effects {
     if (this.context.state === "suspended") void this.context.resume();
   }
 
-  // A cue, `delay` seconds from now; `variety` detunes repeated cues slightly.
+  // `variety` detunes repeated cues.
   play(cue: Cue, delay = 0, variety = Math.random()): void {
     const context = this.context;
     if (!this.enabled || !context || !this.master || context.state !== "running") return;
@@ -37,7 +36,6 @@ export class Effects {
         this.click(at, 2600 + variety * 700, 0.05, 0.5);
         break;
       case "land":
-        // Glazed clay on clay: two close clacks.
         this.click(at, 3200 + variety * 900, 0.045, 0.7);
         this.click(at + 0.028, 2400 + variety * 600, 0.04, 0.45);
         break;
@@ -59,7 +57,6 @@ export class Effects {
     }
   }
 
-  // A short vibration on phones that offer it.
   buzz(ms: number): void {
     if (this.enabled && "vibrate" in navigator) navigator.vibrate(ms);
   }
@@ -69,7 +66,6 @@ export class Effects {
     this.context = null;
   }
 
-  // A resonant tick of filtered noise.
   private click(at: number, frequency: number, length: number, level: number): void {
     const context = this.context!;
     const source = context.createBufferSource();
@@ -85,7 +81,6 @@ export class Effects {
     source.start(at, Math.random() * 0.2, length + 0.02);
   }
 
-  // Noise swept through a low-pass: paper sliding or flipping.
   private swish(at: number, length: number, from: number, to: number, level: number): void {
     const context = this.context!;
     const source = context.createBufferSource();

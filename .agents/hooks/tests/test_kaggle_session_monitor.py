@@ -1,9 +1,8 @@
-"""Offline contracts for the Kaggle run monitor hook."""
-
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +21,6 @@ WARNING = "Warning: Looks like you're using an outdated `kaggle` version\n"
 
 
 def fake_kaggle(monkeypatch: pytest.MonkeyPatch, kernels: list[dict], statuses: dict[str, str]) -> list[str]:
-    """Stub the CLI; return the refs whose status was requested."""
     asked: list[str] = []
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
@@ -44,6 +42,8 @@ def kernel(ref: str, started: str) -> dict:
     "command",
     [
         "kaggle kernels push -p job",
+        "scripts/kaggle/kaggle kernels push -p job",
+        "$R/scripts/kaggle/kaggle kernels status owner/job",
         "uv run --project $R --locked --python 3.12 --group kaggle kaggle kernels push -p kernel",
         "rtk uv run --no-sync --group kaggle kaggle kernels list",
         "cd repo && uv run kaggle kernels status owner/job",
@@ -66,6 +66,12 @@ def test_kaggle_cli_invocations_arm(command: str) -> None:
 )
 def test_mentions_of_kaggle_do_not_arm(command: str) -> None:
     assert not monitor.is_kaggle_activity(command)
+
+
+def test_probe_runs_the_repo_wrapper() -> None:
+    wrapper = ROOT / "scripts/kaggle/kaggle"
+    assert monitor.CLI.argv == (str(wrapper),)
+    assert os.access(wrapper, os.X_OK)
 
 
 def test_finished_runs_stay_silent(monkeypatch: pytest.MonkeyPatch) -> None:

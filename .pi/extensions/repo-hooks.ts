@@ -6,15 +6,24 @@ export default function repoHooks(pi: ExtensionAPI): void {
   const hooks = createRepoHooks((...args) => pi.exec(...args));
   let stopHookActive = false;
 
+  pi.on("session_start", async (_event, ctx) => {
+    await hooks.startSession(ctx.cwd);
+  });
+
+  pi.on("input", async (event, ctx) => {
+    if (event.source !== "extension") await hooks.startTurn(ctx.cwd, ctx.sessionManager.getSessionId());
+  });
+
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash") return;
-    const reason = await hooks.beforeBash(ctx.cwd, event.toolCallId, event.input, ctx.sessionManager.getSessionId());
+    const reason = await hooks.beforeBash(ctx.cwd, event.input);
     if (reason) return { block: true, reason };
   });
 
-  pi.on("tool_result", async event => {
-    const prompt = await hooks.afterBash(event.toolCallId, event.isError);
-    if (prompt) pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+  pi.on("tool_result", async (event, ctx) => {
+    if (event.isError) return;
+    const advice = await hooks.afterEdit(ctx.cwd, event.toolName, event.input);
+    if (advice) return { content: [...event.content, { type: "text", text: advice }] };
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {

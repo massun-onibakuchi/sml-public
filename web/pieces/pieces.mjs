@@ -1,17 +1,16 @@
-// The 3D table's pieces as procedural Three.js, compiled by three-live
-// (scripts/build-pieces.mjs) into one GLB of named meshes. Geometry only: the table colors
-// every piece from the palette at run time. Units are card widths; each piece lies flat,
-// +y up, centred on the y axis with its base at y = 0. A card's top edge faces -z.
+// Procedural table pieces, compiled by three-live into one GLB of named meshes; geometry only.
+// Units are card widths; pieces lie flat, +y up, base at y = 0; a card's top edge faces -z.
 
-// Chips: a poker chip whose top ring frames a recessed well, where its gem sits.
 export const CHIP_RADIUS = 0.36;
 export const CHIP_HEIGHT = 0.11;
-// Cards: the unit of the table's layout is one card width.
 export const CARD_WIDTH = 1;
 export const CARD_HEIGHT = 1.4;
+const CARD_DEPTH = 0.008;
+const CARD_BEVEL = 0.003;
+export const CARD_THICKNESS = CARD_DEPTH + 2 * CARD_BEVEL;
 const WELL_DEPTH = 0.014;
 
-// Every mesh name the table reads, in the game's color order for the gems.
+// Gems in the game's color order.
 export const PIECE_NAMES = [
   "chip-body", "chip-inlay",
   "gem-white", "gem-blue", "gem-green", "gem-red", "gem-black", "gem-gold",
@@ -27,19 +26,18 @@ export function buildPieces(THREE) {
   };
   add("chip-body", chipBody(THREE));
   add("chip-inlay", chipInlay(THREE));
-  // Each gem has its own cut, so a gem reads by shape as well as hue.
+  // Each gem has its own cut, so shape distinguishes it as well as hue.
   add("gem-white", roundBrilliant(THREE));
   add("gem-blue", cutStone(THREE, pear(THREE), { lift: 0.05, size: 0.05, segments: 1 }));
   add("gem-green", cutStone(THREE, chamferedRect(THREE, 0.15, 0.1, 0.05), { lift: 0.045, size: 0.05, segments: 2 }));
   add("gem-red", cutStone(THREE, trillion(THREE, 0.15), { lift: 0.05, size: 0.05, segments: 1 }));
   add("gem-black", cutStone(THREE, polygon(THREE, 6, 0.15, Math.PI / 6), { lift: 0.06, size: 0.06, segments: 3 }));
   add("gem-gold", cutStone(THREE, star(THREE, 5, 0.165, 0.075), { lift: 0.03, size: 0.03, segments: 1 }));
-  add("card", slab(THREE, roundedRect(THREE, CARD_WIDTH, CARD_HEIGHT, 0.06), 0.008, 0.003));
+  add("card", slab(THREE, roundedRect(THREE, CARD_WIDTH, CARD_HEIGHT, 0.06), CARD_DEPTH, CARD_BEVEL));
   add("noble", slab(THREE, roundedRect(THREE, 1, 1, 0.08), 0.03, 0.012));
   return scene;
 }
 
-// A lathed chip: a rounded rim, a flat top ring and a shallow well.
 function chipBody(THREE) {
   const r = CHIP_RADIUS;
   const h = CHIP_HEIGHT;
@@ -52,7 +50,6 @@ function chipBody(THREE) {
   return new THREE.LatheGeometry(profile, 48);
 }
 
-// Six edge spots: a thin shell just proud of the rim, cut to six arcs.
 function chipInlay(THREE) {
   const r = CHIP_RADIUS;
   const h = CHIP_HEIGHT;
@@ -75,7 +72,6 @@ function chipInlay(THREE) {
   return geometry;
 }
 
-// A round brilliant's crown over a short pavilion, lathed in twelve facets.
 function roundBrilliant(THREE) {
   const profile = [[0, -0.03], [0.2, 0], [0.2, 0.012], [0.13, 0.075], [0, 0.075]]
     .map(([x, y]) => new THREE.Vector2(x, y));
@@ -84,7 +80,6 @@ function roundBrilliant(THREE) {
   return geometry;
 }
 
-// A stone cut from an outline: extruded with a bevel that forms its facets, laid flat.
 function cutStone(THREE, shape, { lift, size, segments }) {
   const geometry = new THREE.ExtrudeGeometry(shape, {
     depth: 0.01, bevelEnabled: true, bevelThickness: lift, bevelSize: size, bevelSegments: segments, curveSegments: 10,
@@ -94,7 +89,6 @@ function cutStone(THREE, shape, { lift, size, segments }) {
   return geometry;
 }
 
-// A thin rounded slab (card or tile) laid flat.
 function slab(THREE, shape, depth, bevel) {
   const geometry = new THREE.ExtrudeGeometry(shape, {
     depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 1, curveSegments: 5,
@@ -137,7 +131,6 @@ function chamferedRect(THREE, halfWidth, halfHeight, chamfer) {
   ]);
 }
 
-// A triangle with gently bowed sides, pointing away from the viewer.
 function trillion(THREE, radius) {
   const corners = [0, 1, 2].map((k) => {
     const angle = Math.PI / 2 + (k * 2 * Math.PI) / 3;
@@ -148,7 +141,6 @@ function trillion(THREE, radius) {
   for (let k = 0; k < 3; k += 1) {
     const [ax, ay] = corners[k];
     const [bx, by] = corners[(k + 1) % 3];
-    // Bow each side outward through a control point past its midpoint.
     shape.quadraticCurveTo((ax + bx) * 0.75, (ay + by) * 0.75, bx, by);
   }
   return shape;

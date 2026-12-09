@@ -5,8 +5,8 @@
 namespace sml_web {
 struct AllocationAccount;
 
-// One seat's outstanding ordinary C++ allocations. Enter only during synchronous
-// engine calls; an ORT await must never lend another job this seat's account.
+// One seat's outstanding C++ allocations. Enter only during synchronous calls: an ORT await
+// must never lend this account to another job.
 class SearchHeap {
 public:
     SearchHeap();
@@ -27,4 +27,4 @@ public:
 private:
     AllocationAccount* account_;
 };
-}  // namespace sml_web
+}

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Block agent shell calls that bypass the guarded Colab session wrapper."""
-
 from __future__ import annotations
 
 import json
@@ -39,7 +37,6 @@ def _strip_shell_prefix(tokens: list[str]) -> list[str]:
 
 
 def protected_colab_subcommand(command: str) -> str | None:
-    """Return a raw protected `colab` subcommand, including `uv run` forms."""
     for segment in _SHELL_BOUNDARY.split(command):
         try:
             tokens = _strip_shell_prefix(shlex.split(segment))
@@ -48,9 +45,7 @@ def protected_colab_subcommand(command: str) -> str | None:
         if len(tokens) >= 2 and tokens[0] == "colab" and tokens[1] in _PROTECTED_SUBCOMMANDS:
             return tokens[1]
         if len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run":
-            # `uv run --group colab colab exec ...` contains `colab` once as
-            # an option value and once as the executable, so match only a
-            # `colab` token immediately followed by a protected subcommand.
+            # In `uv run --group colab colab exec ...`, the first `colab` is an option value.
             for index in range(2, len(tokens) - 1):
                 if tokens[index] == "colab" and tokens[index + 1] in _PROTECTED_SUBCOMMANDS:
                     return tokens[index + 1]

@@ -13,32 +13,26 @@
 #include <stdexcept>
 #include <vector>
 
-// Admissible bounds of the proof game (docs/specs/sure-win-proof.md, "Soundness"). A bound
-// that rules a win out does so against one reply and draw strategy that defeats every
-// prover strategy, so it is a refutation; one that rules every catch-up out is a proof.
+// Admissible bounds (docs/specs/sure-win-proof.md, "Soundness"): a bound ruling a win out is a
+// refutation; one ruling every catch-up out is a proof.
 namespace cppsml::internal {
 namespace {
 
 constexpr std::size_t kGold = static_cast<std::size_t>(Color::Gold);
-// Own purchase turns considered by the prestige bound; the proof horizon never offers more.
 constexpr std::uint32_t kMaxOwnTurns = 32;
-// Tokens a seat may hold once its turn ends.
 constexpr int kHoldLimit = 10;
 
 std::uint32_t ceil_div(const int value, const int divisor) {
     return value <= 0 ? 0U : static_cast<std::uint32_t>((value + divisor - 1) / divisor);
 }
 
-// Whether `prestige`/`purchased` beats the seat's: greater prestige, or equal prestige
-// with fewer purchased cards.
 bool beats(const PlayerState& prover, const std::uint32_t prestige, const std::uint32_t purchased) {
     return prover.prestige > prestige
         || (prover.prestige == prestige && prover.purchased_cards < purchased);
 }
 
-// The greatest total weight of items placed one per slot among slots [first, last],
-// each at or after its release: weight-descending, each in the earliest free slot it may
-// take. Items with release times form a transversal matroid, so the greedy is optimal.
+// Max total weight placing items one per slot in [first, last], each at or after its release.
+// Greedy (weight-descending, earliest free slot) is optimal: transversal matroid.
 std::uint32_t schedule(
     const std::span<const Release> items, const std::uint32_t first, const std::uint32_t last) {
     if (last < first) return 0;
@@ -58,14 +52,12 @@ std::uint32_t schedule(
     return total;
 }
 
-// Same-color pairs a seat holding `held` tokens of a color can take in a row: each needs
-// four of the `supply` in the bank, so the seat holds at most `supply - 4` before it.
+// Same-color pairs in a row: each needs four in the bank, so at most `supply - 4` held before.
 int consecutive_pairs(const int held, const int supply) {
     const int most = supply - 4;
     return held > most ? 0 : (most - held) / 2 + 1;
 }
 
-// Larger than any deficit or payment: a term that does not apply never binds.
 constexpr int kNeverBinds = 1 << 20;
 
 }  // namespace
@@ -81,12 +73,10 @@ PurchaseResources::PurchaseResources(
     }
 }
 
-// Each term is a potential argument (docs/specs/sure-win-proof.md, "Purchase releases").
-// `h_res`: a preparation turn lowers `R - g`, `r(1) + r(2) - g` and `R + r(1) - 2g` by at
-// most 3, 2 and 4 -- a reservation or a purchase by at most 1, 1 and 2 -- and an
-// affordable card has all three at or below zero. `h_cap`: a payment fits the hold limit,
-// so `p0 = (Q - 10)+` of those turns are purchases. `h_n`: per color, `b + g + t +
-// pairs(t)` rises by at most one per own turn and reaches the cost by the purchase.
+// Potential arguments (docs/specs/sure-win-proof.md, "Purchase releases"). `h_res`: a
+// preparation turn lowers `R - g`, `r(1) + r(2) - g`, `R + r(1) - 2g` by at most 3, 2, 4
+// (reservation/purchase: 1, 1, 2); affordable means all <= 0. `h_cap`: `p0 = (Q - 10)+` turns
+// are purchases. `h_n`: per color `b + g + t + pairs(t)` rises <= 1 per own turn.
 std::uint32_t purchase_turns(const PurchaseResources& resources, const Card& card) {
     int total = 0;
     int needed_total = 0;
@@ -133,8 +123,7 @@ ProofBounds::ReleaseMemo& ProofBounds::memo_for(const PlayerState& player) {
 
 namespace {
 
-// One seat's purchase releases through the shared memo. A lookup re-checks the slot's
-// holding, since another seat's holding may take the same slot between two lookups.
+// Lookups re-check the slot's holding: another seat may take the slot between lookups.
 class SeatReleases {
 public:
     SeatReleases(ProofBounds& bounds, const PlayerState& player)
@@ -172,15 +161,13 @@ std::uint32_t ProofBounds::ending_window(const State& state, const std::uint32_t
     return first + (turns - 1 - first) / seats * seats + 1;
 }
 
-// The current turn ends the game whatever is played: the endgame is triggered and the
-// actor closes the round. The ordinary ending takes precedence over a simultaneous cap.
+// Endgame triggered and the actor closes the round; ordinary ending beats a simultaneous cap.
 bool ProofBounds::final_turn(const State& state) const {
     return state.endgame_triggered && closes_round(state);
 }
 
-// The most prestige the acting seat can hold once its current turn ends: one more card
-// it can afford now -- in the market, in its reserves, or any identity a concealed
-// reserve may hold -- and one noble its bonuses may reach.
+// Acting seat's max prestige after this turn: one more affordable card (market, reserves, any
+// concealed identity) and one reachable noble.
 std::uint32_t ProofBounds::final_turn_prestige_bound(const ProofNode& node) const {
     const State& state = node.decision.state;
     const PlayerState& player = state.players[state.current_player];
@@ -218,11 +205,9 @@ std::uint32_t ProofBounds::final_turn_prestige_bound(const ProofNode& node) cons
     return player.prestige + card_prestige + noble_prestige;
 }
 
-// The opponent purchase race (sure-win theorems): seat B, not mid-turn, buys at its first
-// turn u1 the most valuable face-up card left, a card's value being its prestige plus a
-// safe noble its bonus completes. Before u1 the other seats' r1 primaries remove at most
-// r1 face-up cards, so the (r1+1)-th largest value survives; a safe noble no other seat
-// can claim first is still there, and an already eligible one is claimed regardless.
+// Opponent purchase race: seat B (not mid-turn) buys at its first turn u1 the most valuable
+// face-up card (prestige + safe noble it completes). Others' r1 primaries remove <= r1 cards,
+// so the (r1+1)-th largest value survives.
 std::size_t ProofBounds::race_picks(
     const ProofNode& node, const std::uint32_t window,
     std::array<RacePick, kPlayerCount>& picks) const {
@@ -230,7 +215,6 @@ std::size_t ProofBounds::race_picks(
     const std::uint32_t seats = kPlayerCount;
     const std::uint32_t actor = state.current_player;
     const bool spent = node.kind != ProofNodeKind::Main;
-    // Offsets before a seat's first turn hold one turn of each of the seats before it.
     const auto offset = [&](const std::uint32_t seat) { return (seat + seats - actor) % seats; };
     std::size_t count = 0;
     for (std::uint32_t racer = 0; racer < seats; ++racer) {
@@ -268,7 +252,6 @@ std::size_t ProofBounds::race_picks(
         }
         for (auto& prestige : noble_after) prestige = std::max(prestige, noble_now);
 
-        // The `removals + 1` largest values, descending.
         std::array<std::uint32_t, kPlayerCount> top{};
         const std::size_t keep = removals + 1;
         for (const auto& id : state.market_card_ids) {
@@ -281,7 +264,6 @@ std::size_t ProofBounds::race_picks(
             }
         }
         const std::uint32_t prestige = player.prestige + std::max(noble_now, top[keep - 1]);
-        // Below the target the race demands nothing beyond the envelope's own test.
         if (prestige < kTargetPrestige) continue;
         picks[count++] = RacePick{static_cast<std::uint8_t>(racer), first, prestige};
     }
@@ -290,23 +272,16 @@ std::size_t ProofBounds::race_picks(
 
 namespace {
 
-// Plans look this many own turns ahead at most. Longer plans rarely hold against envelopes
-// that grow with every turn, and every deeper node would pay for searching them.
+// Plan lookahead in own turns; deeper plans rarely hold and cost every node.
 constexpr std::size_t kMaxPlanTurns = 3;
-// Takes a winning plan may contain.
 constexpr std::uint32_t kMaxPlanTakes = 2;
-// Plan steps one search may try; a cap on its cost per proof node.
 constexpr std::uint32_t kPlanExpansions = 24;
 constexpr std::size_t kNoTurn = std::numeric_limits<std::size_t>::max();
-// Turn offsets inside any window.
 constexpr std::size_t kMaxOffsets = kMaxSureWinHorizonTurns;
 
-// A gem pile after one turn of another seat, at worst: a pair takes two from four or more,
-// any other take one; reservations, purchases and returns never lower it.
 int depleted(const int pile) { return pile >= 4 ? pile - 2 : std::max(0, pile - 1); }
 
-// At most `N` elements in place: the plan search runs at every open proof node, so it
-// allocates nothing.
+// No allocation: runs at every open proof node.
 template <typename T, std::size_t N>
 class Fixed {
 public:
@@ -335,12 +310,9 @@ bool heavier(const Release& left, const Release& right) {
     return left.weight != right.weight ? left.weight > right.weight : left.release < right.release;
 }
 
-// The secure-plan search (domain skill, "Secure plans"): a plan of one seat's own
-// turns -- purchases of cards it knows and no other seat can remove first, takes the bank
-// cannot be emptied of -- whose guaranteed score beats every other seat's prestige
-// envelope at each closing that can end the game, up to the one its own trigger forces.
-// To `deny` the other seats a win within the window, the plan may instead hold that lead
-// at every closing of the window without forcing an ending.
+// Secure-plan search (domain skill, "Secure plans"): own turns of unremovable purchases and
+// unemptiable takes beating every envelope at each possible ending. `deny`: hold the lead
+// through the window instead.
 class PlanSearch {
 public:
     PlanSearch(ProofBounds& bounds, const ProofNode& node, const std::uint32_t window, const std::uint8_t seat,
@@ -356,7 +328,6 @@ public:
             const std::uint32_t player = (actor_ + turn) % seats;
             if (player == closer) closings_.push_back(turn);
             if (turn == 0 && !main_) {
-                // The other seat's primary is spent; a pending draw still reveals a card.
                 if (node.kind == ProofNodeKind::Chance) reveals_.push_back(0);
                 continue;
             }
@@ -382,11 +353,8 @@ public:
         hand.low = hand.high = static_cast<int>(prover.prestige);
         read_reach(false);
         const int target = static_cast<int>(kTargetPrestige);
-        // Cheap necessary tests before any other seat's envelope is read. The plan must beat
-        // every other seat's current score. Without a forced ending it must also reach the
-        // target: a winning plan to end the game, and a denying one because a game that can
-        // end only on the other seats' scores ends with them ahead -- and when no score can
-        // end it inside the window, the envelope refutes the node already.
+        // Cheap necessary tests first: beat every current score; without a forced ending also
+        // reach the target.
         const int most = hand.low + reach(static_cast<std::uint32_t>(turns_.size()));
         if (!triggered_ && most < target) return false;
         for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
@@ -404,13 +372,10 @@ public:
             }
             read_rival(rival);
         }
-        // Face-up cards a plan can buy at a later turn are only the safe ones.
         prepare_safety();
         read_reach(true);
-        // The other seats' envelopes before any plan turn reveals a card bound those with
-        // reveals from below. A plan ends at some closing where its score can reach the
-        // target and beat them, and survives every earlier closing where they can end the
-        // game; denial may instead survive every closing of the window.
+        // End at a closing reaching the target ahead, surviving earlier ones; denial survives
+        // every closing.
         bool ends = false;
         for (std::size_t index = 0; index < closings_.size() && !ends; ++index) {
             const int best = base(index);
@@ -429,17 +394,13 @@ private:
         const PlayerState* player{};
         bool mid{};
         Fixed<std::uint32_t, kMaxOffsets> primaries;
-        // Cards it may buy by own purchase slot: market, known reserves, and one optimistic
-        // copy per concealed reserve; weight-descending.
+        // Weight-descending; one optimistic copy per concealed reserve.
         Fixed<Release, kMarketSlotCount + kReserveSlotsPerPlayer> cards;
-        // One optimistic copy of any unknown card a draw can show it.
         std::optional<Release> revealed;
         Fixed<Release, kVisibleNobleCount> nobles;
         std::array<std::uint32_t, kMarketSlotCount> market{};
         std::array<std::uint32_t, kVisibleNobleCount> deficits{};
-        // Its earliest purchase of one of its own reserves, which frees a reserve slot.
         std::uint32_t reserve_release{std::numeric_limits<std::uint32_t>::max()};
-        // Purchase slots before an offset, i.e. its primaries there.
         std::uint32_t before(const std::uint32_t turn) const {
             return static_cast<std::uint32_t>(
                 std::lower_bound(primaries.begin(), primaries.end(), turn) - primaries.begin());
@@ -471,9 +432,8 @@ private:
         for (std::size_t slot = 0; slot < kMarketSlotCount; ++slot) {
             if (state_.market_card_ids[slot]) rival.market[slot] = add(*state_.market_card_ids[slot]);
         }
-        // The best weight and the earliest release among the unknown cards of a tier, or of
-        // every tier: each dominates every card it stands for. A concealed reserve also
-        // needs the earliest release of any of its identities, which frees its slot.
+        // Best weight and earliest release per tier (or all tiers): dominates every card it
+        // stands for.
         const auto optimistic = [&](const std::optional<std::uint8_t> tier, std::uint32_t* least)
             -> std::optional<Release> {
             std::optional<Release> best;
@@ -511,8 +471,6 @@ private:
         std::sort(rival.nobles.begin(), rival.nobles.end(), heavier);
     }
 
-    // Whether each market card stays put, and each noble stays unclaimed by the other
-    // seats, until each of the prover's plan turns.
     void prepare_safety() {
         for (std::size_t index = 0; index < turns_.size(); ++index) {
             const std::uint32_t turn = turns_[index];
@@ -521,8 +479,8 @@ private:
                 for (const Rival& rival : rivals_) {
                     const std::uint32_t primaries = rival.before(turn);
                     if (primaries == 0) continue;
-                    // A removal buys the card, or reserves it into a free slot -- one a
-                    // full hand frees only by buying one of its reserves a turn earlier.
+                    // Removal = buy, or reserve into a free slot (a full hand frees one only by
+                    // buying a reserve a turn earlier).
                     safe = safe && rival.market[slot] > primaries
                         && reserve_count(*rival.player) == kReserveSlotsPerPlayer
                         && (primaries < 2 || rival.reserve_release > primaries - 1);
@@ -541,9 +499,7 @@ private:
         }
     }
 
-    // The most prestige `rival` can hold once the turn at offset `turn` ends: its envelope
-    // over its purchase slots so far, each unknown card a draw shows it -- at an offset in
-    // `reveals_` or at a revealing plan turn -- usable from its next slot.
+    // Upper bound on `rival` prestige after offset `turn`.
     int envelope(const Rival& rival, const std::uint32_t turn, const std::uint32_t revealed) {
         const std::uint32_t slots = rival.before(turn + 1);
         items_.clear();
@@ -568,10 +524,8 @@ private:
                                 + schedule(rival.nobles, rival.mid ? 0 : 1, slots));
     }
 
-    // The prover's purchasable cards -- its known reserves and the face-up cards -- by
-    // purchase release, and the visible nobles by deficit: what its first plan turns can
-    // add to its score at most. With `safe`, a face-up card counts only from the first plan
-    // turn at or after its release at which it is safe.
+    // Upper bound on what the first plan turns can add. With `safe`, a face-up card counts only
+    // from its first safe plan turn.
     void read_reach(const bool safe) {
         reach_cards_.clear();
         reach_nobles_.clear();
@@ -602,11 +556,9 @@ private:
     int reach(const std::uint32_t turns) const {
         return static_cast<int>(schedule(reach_cards_, 1, turns) + schedule(reach_nobles_, 1, turns));
     }
-    // Plan turns at offsets up to `closing`.
     std::uint32_t planned_by(const std::uint32_t closing) const {
         return static_cast<std::uint32_t>(std::upper_bound(turns_.begin(), turns_.end(), closing) - turns_.begin());
     }
-    // The best other seat's envelope at closing `index` with no card a plan turn reveals.
     int base(const std::size_t index) {
         while (base_.size() <= index) {
             const std::uint32_t closing = closings_[base_.size()];
@@ -617,7 +569,6 @@ private:
         return base_[index];
     }
 
-    // An upper bound on the prestige the plan's remaining own turns can add.
     int optimism(const Hand& hand, const std::size_t index) const {
         const std::size_t left = turns_.size() - index;
         std::array<int, kReserveSlotsPerPlayer + kMarketSlotCount> values{};
@@ -644,17 +595,14 @@ private:
         return total + static_cast<int>(left) * noble;
     }
 
-    // Plan turn `index` onward from `hand`, the prover's resources and guaranteed score
-    // after the previous ones.
     bool search(const std::size_t index, Hand hand) {
-        // A plan the bounded enumeration misses only leaves the node open.
+        // A missed plan only leaves the node open.
         if (++expansions_ > kPlanExpansions) return false;
         const std::uint32_t from = index == 0 ? 0 : turns_[index - 1];
         const std::uint32_t until = index < turns_.size() ? turns_[index] : std::numeric_limits<std::uint32_t>::max();
         for (std::size_t at = 0; at < closings_.size(); ++at) {
             const std::uint32_t closing = closings_[at];
             if (closing < from || closing >= until) continue;
-            // Cards revealed by plan turns before the closing raise the envelopes.
             const std::uint32_t before = hand.revealed & ((1U << planned_by(closing)) - 1U);
             int rival_best = before == 0 ? base(at) : 0;
             for (const Rival& rival : rivals_) {
@@ -669,7 +617,6 @@ private:
             }
         }
         if (index == turns_.size()) {
-            // Denial holds the lead through the window, every own turn of it planned.
             if (!deny_ || !complete_) return false;
             length_ = index;
             return true;
@@ -677,7 +624,6 @@ private:
         if (!deny_ && !triggered_ && hand.low + optimism(hand, index) < static_cast<int>(kTargetPrestige)) {
             return false;
         }
-        // Other seats' turns since the last plan turn empty the bank at worst.
         for (const Rival& rival : rivals_) {
             const std::uint32_t passed = rival.before(turns_[index]) - (index == 0 ? 0 : rival.before(from + 1));
             for (std::uint32_t turn = 0; turn < passed; ++turn) {
@@ -687,7 +633,7 @@ private:
         const PlayerState& prover = state_.players[prover_];
         const std::uint32_t ply = state_.game_ply + turns_[index];
         PlanStep& step = path_[index];
-        // Pays colored tokens before gold: the payment the joint purchase budget assumes.
+        // Colored before gold, as the joint purchase budget assumes.
         const auto buy = [&](Hand next, const std::uint16_t id, const PrimaryFamily family,
                              const std::uint8_t slot) {
             const Card& card = catalog_.card(id);
@@ -726,15 +672,13 @@ private:
             next.revealed |= 1U << index;
             if (buy(next, *state_.market_card_ids[slot], PrimaryFamily::BuyVisible, 0)) return true;
         }
-        // A plan needs no take on its last turn unless it must merely hold a lead.
         if (hand.takes >= (deny_ ? turns_.size() : kMaxPlanTakes) || (!deny_ && index + 1 == turns_.size())) {
             return false;
         }
         int held = 0;
         for (const int count : hand.tokens) held += count;
         const std::uint32_t short_colors = shortage(hand, index);
-        // Three colors, or a pair from a pile of four; no return, so the hand stays in limit.
-        // Takes toward a card the plan may buy come first; denial falls back to one other.
+        // No return, so the hand stays in limit.
         for (const bool fallback : {false, true}) {
             if (fallback && !deny_) break;
             for (unsigned mask = 1; mask < (1U << kGemColorCount); ++mask) {
@@ -764,8 +708,6 @@ private:
         return false;
     }
 
-    // The colors some card a later plan turn may still buy lacks tokens of: an own known
-    // reserve, or a face-up card safe at some later plan turn.
     std::uint32_t shortage(const Hand& hand, const std::size_t index) const {
         std::uint32_t colors = 0;
         const auto lacks = [&](const Card& card) {
@@ -789,9 +731,8 @@ private:
         return colors;
     }
 
-    // The cleanup of plan turn `index`: a noble no other seat can claim first and the new
-    // bonuses make eligible is claimed, the one whose safety ends soonest; otherwise any
-    // eligible noble still there may be forced on the prover, so only `high` counts it.
+    // Claim a safe eligible noble (soonest-ending safety); an unsafe eligible noble may be
+    // forced, so only `high` counts it.
     bool advance(const std::size_t index, Hand hand) {
         std::size_t claim = kNoTurn;
         std::size_t claim_expiry = 0;
@@ -839,11 +780,8 @@ private:
     std::uint32_t window_;
     bool deny_;
     bool triggered_{};
-    // Whether every own primary turn of the window is a plan turn.
     bool complete_{};
     std::uint32_t expansions_{};
-    // Offsets of the prover's plan turns, of the closings inside the window, and of the
-    // turns before which a draw may show another seat an unknown card.
     Fixed<std::uint32_t, kMaxPlanTurns> turns_;
     Fixed<std::uint32_t, kMaxOffsets> closings_;
     Fixed<std::uint32_t, kMaxOffsets> reveals_;
@@ -869,21 +807,21 @@ const TurnChoice* plan_choice(
     if (step == plan.end()) return nullptr;
     for (const TurnChoice& choice : choices) {
         if (node.kind == ProofNodeKind::Cleanup) {
-            if (!step->noble || (choice.noble_slot && state.noble_ids[*choice.noble_slot] == step->noble)) {
+            const auto noble = choice.noble_slot();
+            if (!step->noble || (noble && state.noble_ids[*noble] == step->noble)) {
                 return &choice;
             }
             continue;
         }
-        const Primary& primary = choice.primary;
-        if (primary.family != step->family) continue;
+        if (choice.family() != step->family) continue;
         if (step->family == PrimaryFamily::Take) {
             bool same = true;
             for (std::size_t color = 0; color < kTokenColorCount; ++color) {
-                same = same && primary.token_delta[color] == static_cast<std::int8_t>(step->tokens[color]);
+                same = same && choice.token_delta(color) == static_cast<std::int8_t>(step->tokens[color]);
             }
             if (same) return &choice;
-        } else if (primary.target_card_id == step->card && primary.payment == step->tokens
-                   && (step->family != PrimaryFamily::BuyReserved || primary.reserve_slot == step->slot)) {
+        } else if (choice.target_card_id() == step->card && choice.payment() == step->tokens
+                   && (step->family != PrimaryFamily::BuyReserved || choice.reserve_slot() == step->slot)) {
             return &choice;
         }
     }
@@ -891,7 +829,7 @@ const TurnChoice* plan_choice(
 }
 
 bool ProofBounds::secure_plan(const ProofNode& node, const std::uint32_t window, SecurePlan* plan) {
-    // Mid-turn the prover's cleanup may still owe a return the plan does not choose.
+    // Mid-turn cleanup may owe a return the plan does not choose.
     if (node.actor() == prover_ && node.kind != ProofNodeKind::Main) return false;
     return PlanSearch(*this, node, window, prover_, *catalog_, false).run(plan);
 }
@@ -916,8 +854,6 @@ ProofVerdict ProofBounds::classify(
         const auto verdict = closing_race(node, window);
         if (verdict != ProofVerdict::Open) return verdict;
     }
-    // An open node may still be decided by a secured plan: another seat's, which holds a
-    // lead the prover cannot pass within the window, or the prover's own.
     const auto open = [&] {
         if (!terms_.secure_plan || !plans) return ProofVerdict::Open;
         if (rival_secures(node, window)) return ProofVerdict::ProverCannotWin;
@@ -932,14 +868,10 @@ ProofVerdict ProofBounds::classify(
             if (seat != actor) {
                 wins = beats(prover, other.prestige, other.purchased_cards);
             } else if (actor != prover_) {
-                // Every outcome is at most the bound and buys at most one more card, so
-                // the prover also wins every tie it would win now.
-                const std::uint32_t bound = final_turn_prestige_bound(node);
-                wins = prover.prestige > bound
-                    || (prover.prestige == bound && prover.purchased_cards < other.purchased_cards);
+                // Each outcome is <= the bound and adds <= one card, so tie wins hold.
+                wins = beats(prover, final_turn_prestige_bound(node), other.purchased_cards);
             }
         }
-        // In its own final turn the prover's prestige only grows; others' are fixed.
         if (actor == prover_) {
             for (std::uint8_t seat = 0; seat < kPlayerCount && wins; ++seat) {
                 if (seat != prover_) wins = prover.prestige > state.players[seat].prestige;
@@ -948,8 +880,6 @@ ProofVerdict ProofBounds::classify(
         if (wins) return ProofVerdict::ProverWins;
     }
 
-    // Own purchase turns (slots 1..F) and, mid-turn, the current turn's noble (slot 0); the
-    // last own purchase turn sits `last_own_turn` turns after the current one.
     const bool mid_turn = node.kind != ProofNodeKind::Main && actor == prover_;
     std::uint32_t own_turns = 0;
     std::uint32_t last_own_turn = 0;
@@ -960,15 +890,13 @@ ProofVerdict ProofBounds::classify(
         }
     }
     own_turns = std::min(own_turns, kMaxOwnTurns);
-    // Each turn before the last own purchase turn removes at most one unknown card.
+    // Each turn before the last own purchase removes <= one unknown card.
     const std::uint32_t removals = last_own_turn;
 
     std::uint32_t target = kTargetPrestige;
     for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
         if (seat != prover_) target = std::max<std::uint32_t>(target, state.players[seat].prestige);
     }
-    // Another seat's guaranteed purchase, computed once, only where the envelope alone
-    // does not decide the node.
     std::array<RacePick, kPlayerCount> picks{};
     std::size_t racers = 0;
     bool raced = false;
@@ -977,8 +905,6 @@ ProofVerdict ProofBounds::classify(
         raced = true;
     };
     if (prover.prestige >= target) {
-        // The envelope reaches the target already: only a race past the prover's current
-        // score can still refute.
         race();
         bool beyond = false;
         for (std::size_t index = 0; index < racers; ++index) {
@@ -994,7 +920,6 @@ ProofVerdict ProofBounds::classify(
     std::vector<Release>& nobles = nobles_;
     cards.clear();
     nobles.clear();
-    // A card adds prestige only if bought by the last own purchase turn.
     SeatReleases releases(*this, prover);
     const auto release = [&](const std::uint16_t id, const Card& card) -> std::uint32_t {
         return card.prestige == 0 ? own_turns + 1 : releases(id);
@@ -1004,7 +929,7 @@ ProofVerdict ProofBounds::classify(
         const std::uint32_t turns = release(id, card);
         if (turns <= own_turns) cards.push_back(Release{card.prestige, turns});
     };
-    // The face-up cards the prover could use, apart: a blocking seat can take them away.
+    // Kept apart: a blocking seat can take them.
     std::vector<Release>& market = market_;
     market.clear();
     if (own_turns > 0) {
@@ -1020,9 +945,8 @@ ProofVerdict ProofBounds::classify(
         if (!terms_.draws) {
             for (const std::uint16_t id : state.unknown_card_ids) consider(id);
         } else if (removals > 0) {
-            // Dead-first draws allow at most (removals - dead)+ live cards per tier.
-            // Once a prefix contains `removals` dead cards, the tier contributes zero
-            // regardless of its unexamined cards. See the dead-first counting proof.
+            // Dead-first: at most (removals - dead)+ live cards per tier (see dead-first
+            // counting proof).
             std::array<std::uint32_t, kTierCount> dead{};
             std::array<std::uint32_t, kTierCount> live{};
             std::array<Release, kTierCount> best{};
@@ -1070,8 +994,8 @@ ProofVerdict ProofBounds::classify(
         return ProofVerdict::ProverCannotWin;
     }
     race();
-    // At each closing up to the one the racer's guaranteed score ends the game by, the
-    // prover's envelope over its purchase turns so far must reach that score as well.
+    // Prover's envelope must reach the racer's guaranteed score at each closing up to its
+    // ending.
     const std::uint32_t seats = kPlayerCount;
     const std::uint32_t own_first = mid_turn ? seats : (prover_ + seats - actor) % seats;
     const std::uint32_t first_closing = (state.starting_player + 2 * seats - 1 - actor) % seats;
@@ -1101,8 +1025,8 @@ ProofVerdict ProofBounds::classify(
 
 namespace cppsml::internal {
 
-// The envelope against the denial-and-relevance skill's blocking strategy: the face-up
-// items become the greedy-alternation copies, all at the least face-up release.
+// Envelope vs the denial-and-relevance blocking strategy: face-up items become
+// greedy-alternation copies at the least face-up release.
 std::uint32_t ProofBounds::blocked_bound(
     const ProofNode& node, const std::uint32_t window, const std::uint32_t own_turns,
     const bool mid_turn, const std::vector<Release>& cards, std::vector<Release>& market,
@@ -1123,7 +1047,6 @@ std::uint32_t ProofBounds::blocked_bound(
               [](const Release& left, const Release& right) { return left.weight > right.weight; });
     std::uint32_t least_release = own_turns + 1;
     for (const Release& item : market) least_release = std::min(least_release, item.release);
-    // Reservations the blockers have made before each own purchase turn.
     std::array<std::uint32_t, kPlayerCount> primaries{};
     std::vector<Release>& items = blocked_;
     items.clear();
@@ -1144,7 +1067,6 @@ std::uint32_t ProofBounds::blocked_bound(
             ++primaries[seat];
         }
     }
-    // The envelope's other items: `cards` less the face-up ones, as multisets.
     std::array<bool, kMarketSlotCount> matched{};
     for (const Release& item : cards) {
         bool face_up = false;

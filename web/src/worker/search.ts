@@ -1,5 +1,4 @@
-// One seat's open-ended search. Its actor advances pending evaluation rounds; the worker
-// owns cancellation, cooperative scheduling and publication for either family.
+// One seat's open-ended search; the worker owns cancellation, scheduling and publication.
 
 import { engineError, type Engine, type HostMatch, type SearchRoot, type TurnTimer } from "./engine.js";
 import type { OpenActor, ActorSearch } from "./actors.js";
@@ -14,9 +13,8 @@ interface Slice {
   selectedIndex: number;
 }
 
-// A slice gives the worker's message queue a turn at least this often, so state polls and
-// commands are answered while the model thinks. A resolved inference promise continues on
-// the microtask queue and would otherwise starve them.
+// Yield to the message queue this often: resolved inference promises run as microtasks and
+// would starve polls.
 const YIELD_MS = 12;
 
 const channel = new MessageChannel();
@@ -38,11 +36,11 @@ export class Searcher implements Agent {
     private readonly engine: Engine,
     private readonly actor: OpenActor,
     private readonly maxGamePlies: number,
-    private readonly config: object,
+    private readonly seat: number,
     private readonly searchBytes: number,
   ) {}
 
-  // The timer runs from now, so draining the previous job spends the agent's time.
+  // Draining the previous job spends this agent's time.
   start(job: Job, match: HostMatch, nowMs: number): Thought {
     const root = match.jobRoot();
     const timer = job.kind === "move" ? new this.engine.TurnTimer(match, nowMs) : null;
@@ -60,50 +58,54 @@ export class Searcher implements Agent {
     this.search = null;
   }
 
-  // Searches in slices until the job ends, its timer ends the search or the tree is full;
-  // a move returns the last slice's selection and report.
+  // The first slice ends once the root is ready, so a selection publishes early.
   private async think(job: Job, root: SearchRoot, timer: TurnTimer | null, publish: Publish): Promise<Move | null> {
+    let sliceMs = 0;
     for (;;) {
-      const sliceEnd = performance.now() + SLICE_MS;
-      const slice = await this.slice(
-        root, job.seat, () => job.ended || performance.now() >= sliceEnd, timer, job);
-      if (!slice) return null;
+      const slice = await this.slice(root, job, timer, performance.now() + sliceMs);
+      if (!slice || halted(job)) return null;
       const move = { choice: slice.selectedIndex, report: slice.summary };
       publish(move, slice.completedSimulations);
-      if (!job.ended && !slice.finished) {
-        await nextTask(); // Also yield after a slice with no pending evaluations.
-        if (!job.ended) continue;
-      }
-      return job.kind === "move" ? move : null;
+      if (slice.finished) return job.kind === "move" ? move : null;
+      await nextTask();
+      sliceMs = SLICE_MS;
     }
   }
 
-  // One search of `root` for `seat` that ends once `stop()` holds or `timer`, if any, ends
-  // it, and the root can produce a result, or at resource pressure. It
-  // keeps its tree for the next slice.
-  private async slice(
-    root: SearchRoot, seat: number, stop: () => boolean, timer: TurnTimer | null, job: Job,
-  ): Promise<Slice | null> {
+  // Keeps its tree for the next slice. A halted job requests no further evaluation; a root
+  // still needing one is discarded.
+  private async slice(root: SearchRoot, job: Job, timer: TurnTimer | null, sliceEnd: number): Promise<Slice | null> {
     if (this.busy) throw new Error("one search runs at a time");
     this.busy = true;
     try {
-      const { driver, advance } = this.search ??= this.actor(this.maxGamePlies, this.config);
+      if (halted(job)) return null;
+      const { driver, advance, synchronous } = this.search ??= this.actor.open(this.maxGamePlies, this.seat);
       driver.beginPlay(root, this.searchBytes, timer);
       let yielded = performance.now();
+      const stopDue = () => halted(job) || performance.now() >= sliceEnd;
+      // Between evaluation and supply, so a due stop can still complete the root.
+      const settle = async () => {
+        if (performance.now() - yielded >= YIELD_MS) {
+          await nextTask();
+          yielded = performance.now();
+        }
+        if (stopDue()) driver.stop();
+      };
       while (driver.running()) {
-        if (job.expired) {
-          this.close(); // Unfinished root: do not request another evaluation to drain it.
+        if (halted(job)) {
+          this.close();
           return null;
         }
-        if (stop()) driver.stop();
-        await advance(YIELD_MS);
-        if (driver.running() && performance.now() - yielded >= YIELD_MS) {
+        if (stopDue()) driver.stop();
+        await advance(YIELD_MS, settle);
+        if (synchronous && driver.running() && performance.now() - yielded >= YIELD_MS) {
           await nextTask();
           yielded = performance.now();
         }
       }
+      if (halted(job)) return null; // Keep the tree; skip the stale report.
       const end = driver.playEnd();
-      const report = JSON.parse(driver.summary(seat));
+      const report = JSON.parse(driver.summary(job.seat));
       report.search_bytes = driver.searchBytes();
       if (end) report.search_end = end;
       return {
@@ -114,12 +116,15 @@ export class Searcher implements Agent {
       };
     } catch (error) {
       const failure = engineError(this.engine, error);
-      // Failed evaluations abandon pending leaves. A resume needs a fresh driver, after
-      // the outstanding evaluator settled; neither the tree nor memo may be reused.
+      // Failed evaluations abandon pending leaves: neither the tree nor memo may be reused.
       this.close();
       throw failure;
     } finally {
       this.busy = false;
     }
   }
+}
+
+function halted(job: Job): boolean {
+  return job.ended || (job.deadline !== null && performance.now() >= job.deadline);
 }

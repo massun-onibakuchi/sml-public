@@ -1,11 +1,10 @@
 "use strict";
 
-// The agents' evaluation on screen: live searches, the win-estimate graph and how much each
-// move changed it. Keep each report's value with the seat whose search produced it.
+// Agent evaluations: live searches, the win-estimate graph and per-move reactions.
 
 const winPercent = (value) => (value + 1) * 50;
 
-// Two-player reports are zero-sum. Normalize to the board's perspective, not the mover's.
+// Zero-sum: normalize to the board's perspective.
 function viewValue(report, value) { return report.seat === viewSeat() ? value : -value; }
 function winLabel() { return isHuman(viewSeat()) ? "Your win" : `P${viewSeat() + 1} win`; }
 
@@ -23,8 +22,7 @@ function reviewAnalysis() {
   return review && review.position === shownHistoryIndex() ? review : null;
 }
 
-// Ask for the shown position's analysis whenever a finished game's shown position or
-// match changes; the server stops the previous position's search.
+// The server stops the previous position's search.
 let analysisRequest = null;
 function syncReviewAnalysis() {
   if (!S || S.status !== "finished") { analysisRequest = null; return; }
@@ -36,8 +34,6 @@ function syncReviewAnalysis() {
     .catch((error) => toast(error.message));
 }
 
-// One point per non-forced decision with a visible evaluation, followed by the live
-// decision when its evaluation is visible.
 function evaluationPoints() {
   const points = [];
   let position = 0;
@@ -52,8 +48,7 @@ function evaluationPoints() {
   return points;
 }
 
-// Attribute a change to a move only when the same searcher evaluated both adjacent
-// decisions. A difference between two agents' opinions isn't a move reaction.
+// Only same-searcher adjacent evaluations count as a move's reaction.
 function moveReactions(points) {
   const reactions = new Map();
   for (let i = 0; i + 1 < points.length; i += 1) {
@@ -67,8 +62,7 @@ function moveReactions(points) {
   return reactions;
 }
 
-// Log annotations for one step: the evaluation change it caused, from the mover's side,
-// and for a human move what a pondering agent expected instead.
+// A step's evaluation change for the mover, and what a pondering agent expected of a human.
 function reactionNotes(step, reactions) {
   const notes = [];
   const delta = reactions.get(step.index);
@@ -96,9 +90,7 @@ function svgEl(tag, attrs = {}, ...children) {
   return node;
 }
 
-// The graph position of the decision pending at the reviewed snapshot: the number of
-// chosen decisions already played there. A chosen step's `history_index` is the
-// snapshot its select produced.
+// Chosen decisions played by the reviewed snapshot.
 function reviewPosition() {
   if (reviewIndex === null) return null;
   return S.log.filter((step) => !step.forced && step.history_index <= reviewIndex).length;
@@ -166,16 +158,13 @@ function renderGraph(points) {
     el("span", { class: "muted" }, reviewed === null ? "Latest visible" : `Position ${reviewIndex}`)), legend, svg);
 }
 
-// A move's logged text describes it as done ("took 1 blue"); a move under consideration
-// reads as an option ("take 1 blue"). Only the display changes: the logged text is the
-// versus-log contract shared with the native match.
+// Logged text is past tense; candidates read as options.
 const OPTION_VERBS = { took: "take", returned: "return", bought: "buy", reserved: "reserve", claimed: "claim", passed: "pass", ended: "end" };
 const asOption = (text) => text.replace(/\b(took|returned|bought|reserved|claimed|passed|ended)\b/g, (verb) => OPTION_VERBS[verb]);
 
 const fmtCount = (value) => value.toLocaleString("en-US");
 const fmtPercent = (value) => `${winPercent(value).toFixed(0)}%`;
 
-// Fixed-width, tabular digits keep the live panel from shifting as values change.
 const num = (text, width, testid = null) =>
   el("span", { class: "num", style: `min-width: ${width}ch`, "data-testid": testid }, text);
 
@@ -191,8 +180,7 @@ function analysisTable(report, highlight) {
       el("td", { class: "choice", title: asOption(candidate.text) }, el("div", {}, richText(asOption(candidate.text)))))));
 }
 
-// The live search: what an agent is considering, or where it expects another seat to move.
-// Its own move needs no heading: the "Thinking…" status above already says so.
+// Own moves need no heading: the status already says "Thinking…".
 function liveView(live) {
   const top = live.top_candidates.length ? live.top_candidates[0].action_key : null;
   return [

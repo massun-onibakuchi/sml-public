@@ -2,7 +2,6 @@
 
 #include "cppsml/arrow/stream.hpp"
 #include "cppsml/episode/self_play.hpp"
-#include "cppsml/search/search.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -11,9 +10,10 @@
 
 namespace cppsml::arrow {
 
-// Detached, fresh-tree targets (`search_fixed_states`) of the supplied states at
-// `coordinates`, in that order, under `actor`, whose logits must be a leaf law. No episode
-// is played. `coordinates` points at `coordinate_count` caller-owned values.
+// Fresh-tree targets of caller-owned `coordinates`, in order; `actor` must be leaf-law.
+// Optional caller-owned `belief_weights` `[coordinate_count, kPlayerCount - 1,
+// kReserveSlotsPerPlayer, kCardCount]`: finite, nonnegative, opponents in turn order; all-zero
+// keeps the uniform prior (docs/specs/search.md#belief-tracking).
 void* search_states_arrow(
     void* state_stream,
     const std::uint64_t* coordinates,
@@ -24,20 +24,15 @@ void* search_states_arrow(
     const std::string& runtime_library_path,
     const SearchConfig& search_config,
     std::uint64_t execution_root,
-    std::uint16_t concurrent_roots);
+    std::uint16_t concurrent_roots,
+    const float* belief_weights = nullptr);
 
-// Each parallel worker advances up to `concurrent_games` episodes in lockstep. Both values
-// are execution settings, not part of the source contract. See
-// `cppsml/episode/self_play.hpp` for their ordering and reproducibility guarantees. A null
-// `selected_state_stream` plays initial setups; otherwise the stream supplies the selected
-// states from a population of `state_count`.
+// `execution` controls batching only. Null
+// `selected_state_stream` plays initial setups; `fork-start` plays each start once, in order.
 //
-// Settings are validated and the evaluator opened before this returns; play then runs on
-// a background thread. The decision stream yields one batch per nonempty episode in source
-// order as soon as every earlier episode has finished, holding no finished episode's
-// records; the episode stream yields every episode once play has finished, so consumers
-// drain decisions first. A play failure surfaces as a stream error; releasing both streams
-// stops play.
+// Plays on a background thread after validation. Decisions stream per episode in source order;
+// episodes stream after play ends, so drain decisions first. Failures surface as stream errors;
+// releasing both streams stops play.
 ArrowStreamPair generate_self_play_arrow(
     const std::string& catalog_path,
     std::uint32_t max_game_plies,
@@ -45,11 +40,12 @@ ArrowStreamPair generate_self_play_arrow(
     const std::string& runtime_library_path,
     const SearchConfig& search_config,
     const std::optional<PlayoutCap>& playout_cap,
+    const std::optional<SearchBeliefConfig>& belief,
     std::uint64_t execution_root,
     std::uint64_t group_count,
     void* selected_state_stream,
     std::uint64_t state_count,
-    std::uint16_t concurrent_games,
-    std::uint16_t parallel_workers);
+    const std::string& start_domain,
+    SelfPlayExecution execution);
 
 }  // namespace cppsml::arrow

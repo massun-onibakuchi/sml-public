@@ -7,6 +7,7 @@ Public, install-free browser play.
 - Run matches, search and inference client-side.
 - Keep the board responsive within phone memory budgets.
 - Host static assets on Cloudflare Workers Free; no paid fallback.
+- Production website: https://sml-web.bakuchi.workers.dev
 
 ## Contracts by change
 

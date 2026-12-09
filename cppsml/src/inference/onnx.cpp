@@ -31,8 +31,7 @@
 namespace cppsml {
 namespace {
 
-// ORT registers TensorRT's plugin domain in process-global state while creating
-// sessions. Independent model/cache keys must not initialize that state together.
+// Serializes ORT's process-global TensorRT plugin registration across session creation.
 std::mutex trt_session_initialization_mutex;
 
 constexpr std::array<const char*, 8> kEatInputNames{
@@ -52,8 +51,6 @@ constexpr std::array<const char*, 2> kOutputNames{
 constexpr std::size_t kEatNobleKindIndex =
     kEatKindColumnBase + static_cast<std::size_t>(EntityKind::Noble);
 
-// The kind column a reference in `column` must find at row `reference`; empty when the
-// column may not name that row.
 std::optional<std::size_t> reference_kind_column(
     const std::size_t column, const std::int64_t reference) {
     for (const EatReferenceRange& range : kEatReferenceRanges) {
@@ -94,8 +91,7 @@ void require_size(
     }
 }
 
-// Host memory for ONNX inputs: pageable by default, or page-locked from a CUDA session's
-// pinned allocator, whose input copies are then DMA rather than staged driver copies.
+// Pinned memory makes input copies DMA.
 template <typename T>
 class HostAllocator {
 public:
@@ -144,7 +140,7 @@ using HostVector = std::vector<T, HostAllocator<T>>;
 
 struct EatTensorBatch {
     EatTensorBatch() = default;
-    // Buffers from `pinned`; they must be released before it.
+    // Release before `pinned`.
     EatTensorBatch(const OrtApi* api, OrtAllocator* pinned)
         : entity_tokens(HostAllocator<float>(api, pinned)),
           entity_masks(HostAllocator<std::uint8_t>(api, pinned)),
@@ -166,8 +162,6 @@ struct EatTensorBatch {
     HostVector<std::uint8_t> eligible_nobles;
     HostVector<std::uint8_t> unknown_cards;
 
-    // Every batch handed to a session is shape-checked; its rows are checked by
-    // validate_row(), which packing runs per row and validate() runs for supplied tensors.
     void validate() const {
         validate_shape();
         for (std::size_t row = 0; row < batch_size; ++row) validate_row(row);
@@ -270,8 +264,7 @@ struct EatTensorBatch {
                 }
                 continue;
             }
-            // MAIN routes the eligible set and never a selected noble; CLEANUP
-            // routes its selected noble and no eligible set.
+            // MAIN: eligible set, no noble. CLEANUP: noble, no eligible set.
             if ((main && noble != kEatNullReference) || (!main && any_eligible)) {
                 throw std::invalid_argument(
                     "an EAT action's noble routing disagrees with its phase");
@@ -324,13 +317,11 @@ struct EatTensorBatch {
     }
 };
 
-// Packs `rows` into `batch`, validating each row as it is written.
 void pack_eat_features(
     const std::span<const EatFeatureRow* const> rows,
     const RowLoop& loop,
     EatTensorBatch& batch) {
-    pack_eat_batch(
-        rows, loop, batch, [&](const std::size_t row) { batch.validate_row(row); });
+    pack_eat_batch(rows, loop, batch);
 }
 
 struct TensorSpec {
@@ -404,12 +395,8 @@ std::vector<TensorInterfaceSpec> describe(
     return described;
 }
 
-// The loaded ONNX Runtime and its environment live until the process exits. OrtEnv is a
-// process-wide instance that owns the default logger, and destroying it shuts down the shared
-// execution-provider libraries. On Linux ONNX Runtime never unloads the CUDA provider, which
-// binds at load to the runtime that loaded it first. The onnxruntime Python package embeds a
-// second runtime that loads the same provider file, so releasing this environment would leave
-// later Python CUDA sessions logging through a runtime without a default logger.
+// Never released: destroying OrtEnv shuts down shared EP libraries, and the Linux CUDA provider
+// (also loaded by Python's onnxruntime) would be left without a default logger.
 struct Runtime {
     void* library{};
     const OrtApi* api{};
@@ -456,8 +443,7 @@ Runtime load_runtime(const char* library_path) {
 }
 
 const Runtime& runtime(const std::string& library_path) {
-    // Resolve file paths before asking the loader: glibc also caches literal dlopen
-    // names, so the same relative spelling can otherwise survive a chdir.
+    // Resolve paths first: glibc caches literal dlopen names across chdir.
     std::filesystem::path resolved;
     const char* path = library_path.c_str();
     if (library_path.find('/') != std::string::npos) {
@@ -469,7 +455,6 @@ const Runtime& runtime(const std::string& library_path) {
         path = resolved.c_str();
     }
     static const Runtime loaded = load_runtime(path);
-    // Compare loaded objects without loading another ORT core; aliases are valid.
     dlerror();
     void* requested = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
     if (!requested) {
@@ -490,11 +475,13 @@ public:
     RuntimeSession(
         const std::string& graph_path,
         const std::string& runtime_library_path,
-        const EatPoolCardTokens& pool)
-        : graph_path_(graph_path), pool_(pool) {
+        const EatPoolCardTokens& pool,
+        const std::size_t cpu_threads)
+        : graph_path_(graph_path), pool_(pool), cpu_threads_(cpu_threads) {
         if (graph_path.empty() || runtime_library_path.empty()) {
             throw std::invalid_argument("ONNX graph and runtime library paths are required");
         }
+        if (cpu_threads == 0) throw std::invalid_argument("ONNX CPU threads must be positive");
         loaded_ = &runtime(runtime_library_path);
         api_ = loaded_->api;
         execution_ = internal::resolve_onnx_execution(api_);
@@ -506,15 +493,11 @@ public:
     RuntimeSession(const RuntimeSession&) = delete;
     RuntimeSession& operator=(const RuntimeSession&) = delete;
 
-    // Packs `rows` on `loop` and runs them. A GPU session has one caller and packs into
-    // its own pinned buffers; a CPU session serves concurrent callers, each reusing its
-    // thread's pageable buffers. Buffers only grow, so steady-state calls neither
-    // allocate nor fault in fresh pages.
+    // GPU: single caller, pinned buffers. CPU: per-thread pageable buffers. Buffers only grow.
     EvaluationBatch evaluate_rows(
         const std::span<const EatFeatureRow* const> rows, const RowLoop& loop) const {
         if (uses_tensorrt()) {
-            // Replacing a profile session replaces its pinned workspace, so select the
-            // session before packing into that workspace.
+            // Select the profile (and its workspace) before packing.
             std::size_t width = 0;
             for (const EatFeatureRow* row : rows) {
                 width = std::max(width, row->candidate_action_tokens.size());
@@ -532,17 +515,17 @@ public:
             pack_eat_features(rows, loop, *workspace_);
             return evaluate(*workspace_);
         } catch (...) {
-            // A new TensorRT session must not keep its first-use cache fence without a Run.
             const std::lock_guard<std::mutex> run(run_mutex_);
             if (cache_lock_) release();
             throw;
         }
     }
 
-    // `batch` rows are already validated: by packing, or by the supplied-tensor caller.
     EvaluationBatch evaluate(const EatTensorBatch& batch) const {
-        batch.validate_shape();
         const std::size_t k = batch.candidate_width;
+        if (batch.batch_size == 0 || k == 0) {
+            throw std::invalid_argument("EAT ONNX batch dimensions must be positive");
+        }
         if (batch.batch_size > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())
             || k > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
             throw std::invalid_argument("EAT ONNX dimensions exceed int64");
@@ -552,8 +535,7 @@ public:
         result.candidate_width = k;
         result.policy_logits.resize(checked_product({batch.batch_size, k}, "policy_logits"));
         result.wdl_logits.resize(batch.batch_size);
-        // GPU sessions have one Run at a time; this also protects profile selection and
-        // the first TensorRT Run under its interprocess cache fence.
+        // Serializes GPU Runs, profile selection and the first TensorRT Run.
         std::unique_lock<std::mutex> cuda_run(run_mutex_, std::defer_lock);
         if (uses_cuda_) cuda_run.lock();
         if (uses_tensorrt()) select_tensorrt_profile(k);
@@ -635,7 +617,6 @@ public:
                 release_values(outputs);
                 release_values(inputs);
                 if (cache_lock_) {
-                    // A failed first Run is not retried and must not retain the cache fence.
                     release();
                 }
                 throw;
@@ -652,6 +633,7 @@ public:
 private:
     std::string graph_path_;
     EatPoolCardTokens pool_;
+    std::size_t cpu_threads_{1};
     const Runtime* loaded_{};
     internal::OnnxExecution execution_;
     const OrtApi* api_{};
@@ -671,7 +653,7 @@ private:
         return execution_.provider == internal::OnnxProvider::TensorRt;
     }
 
-    // Requires run_mutex_. A wider K gets a separately keyed, wider-profile session.
+    // Requires run_mutex_.
     void select_tensorrt_profile(const std::size_t candidate_width) const {
         const std::size_t width = internal::tensorrt_profile_width(candidate_width);
         if (!session_ || width > profile_width_) create_session(width);
@@ -685,8 +667,8 @@ private:
     }
 
     void create_session(const std::size_t width) const {
-        // TensorRT needs its first real Run under the same lock as CreateSession:
-        // ORT builds dynamic-shape engines on either side of that boundary.
+        // First TensorRT Run must share CreateSession's lock: ORT builds dynamic-shape engines
+        // on both sides.
         release();
         try {
             std::vector<char> graph_bytes = bind_eat_pool_table(read_graph_bytes(graph_path_), pool_);
@@ -695,17 +677,14 @@ private:
                 cache_lock_ = std::make_unique<internal::TensorRtCacheLock>(
                     graph_bytes, loaded_->path, loaded_->version,
                     execution_.configuration, width);
-                // A sealed key was built and validated from these graph bytes; its
-                // EPContext model loads the engine without ORT re-parsing the graph.
                 context_session = cache_lock_->completed();
                 if (context_session) {
                     graph_bytes = read_graph_bytes(cache_lock_->context_model().string());
                 }
             }
             {
-                // Lock order: session run_mutex_ -> per-key cache fence -> process-wide
-                // initialization mutex. Release the global mutex before the first Run;
-                // the per-key fence alone remains held until its cache is sealed.
+                // Lock order: run_mutex_ -> cache fence -> global init mutex (released before
+                // first Run).
                 std::unique_lock<std::mutex> trt_init(
                     trt_session_initialization_mutex, std::defer_lock);
                 if (uses_tensorrt()) trt_init.lock();
@@ -718,8 +697,8 @@ private:
                             options, "session.disable_cpu_ep_fallback", "1"));
                     }
                     configure_execution_provider(options, width, !context_session);
-                    // Workers own GPU sessions; an ORT per-session thread pool competes with them.
-                    check(api_->SetIntraOpNumThreads(options, 1));
+                    check(api_->SetIntraOpNumThreads(
+                        options, static_cast<int>(uses_cuda_ ? 1 : cpu_threads_)));
                     check(api_->CreateSessionFromArray(
                         loaded_->environment, graph_bytes.data(), graph_bytes.size(),
                         options, &session_));
@@ -779,8 +758,8 @@ private:
                 api_->ReleaseTensorRTProviderOptions(trt_options);
                 throw;
             }
-            // A partial TensorRT partition must fail session creation, not fall through
-            // to CUDA and generate unprofiled intermediate TensorRT subgraphs.
+            // Partial TensorRT partition must fail, not fall back to CUDA with unprofiled
+            // subgraphs.
             return;
         }
         if (!uses_cuda_) return;
@@ -813,8 +792,7 @@ private:
         cache_lock_.reset();
     }
 
-    // A graph must match the ordered interface. A sealed EPContext model keeps the
-    // graph's names, types and symbols but not its output order; Runs bind by name.
+    // EPContext models lose output order; Runs bind by name.
     void validate_interface(const bool ordered) const {
         std::size_t input_count = 0;
         std::size_t output_count = 0;
@@ -880,13 +858,10 @@ private:
                     throw std::invalid_argument(
                         "EAT ONNX graph metadata is incompatible");
                 }
-                // CUDA creates its single session in the constructor. Never mutate
-                // the scheduler's answer during lazy TensorRT profile replacement.
                 if (dense && execution_.provider == internal::OnnxProvider::Cuda) dense_cuda_ = true;
                 allocator->Free(allocator, value);
             }
-            // A prepared CUDA graph still has FP32 I/O. Inspect its arithmetic
-            // declaration: neither auto-CUDA nor a strict provider may execute it.
+            // Prepared CUDA graphs keep FP32 I/O; check declared arithmetic.
             char* precision = nullptr;
             check(api_->ModelMetadataLookupCustomMetadataMap(
                 metadata, allocator, "sml.cuda_precision", &precision));
@@ -1004,10 +979,13 @@ private:
             std::size_t rank = 0;
             check(api_->GetTensorElementType(info, &type));
             check(api_->GetDimensionsCount(info, &rank));
-            std::vector<std::int64_t> shape(rank);
+            std::array<std::int64_t, 2> shape{};
+            if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || rank != expected_shape.size()
+                || rank != shape.size()) {
+                throw std::runtime_error(std::string(name) + " has an invalid shape or type");
+            }
             check(api_->GetDimensions(info, shape.data(), rank));
-            if (type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
-                || shape != expected_shape) {
+            if (shape[0] != expected_shape[0] || shape[1] != expected_shape[1]) {
                 throw std::runtime_error(std::string(name) + " has an invalid shape or type");
             }
             void* data = nullptr;
@@ -1022,7 +1000,7 @@ private:
                 throw std::runtime_error(std::string(name) + " contains non-finite values");
             }
             api_->ReleaseTensorTypeAndShapeInfo(info);
-            return floats;  // Valid until ReleaseValue(outputs[...]).
+            return floats;
         } catch (...) {
             api_->ReleaseTensorTypeAndShapeInfo(info);
             throw;
@@ -1067,8 +1045,9 @@ public:
     Impl(
         const std::string& graph_path,
         const std::string& runtime_library_path,
-        const EatPoolCardTokens& pool_card_tokens)
-        : session_(graph_path, runtime_library_path, pool_card_tokens) {}
+        const EatPoolCardTokens& pool_card_tokens,
+        const std::size_t cpu_threads)
+        : session_(graph_path, runtime_library_path, pool_card_tokens, cpu_threads) {}
 
     EvaluationBatch evaluate(
         const std::span<const EatFeatureRow* const> rows, const RowLoop& loop) const {
@@ -1085,8 +1064,10 @@ private:
 EatOnnxEvaluator::EatOnnxEvaluator(
     const std::string& graph_path,
     const std::string& runtime_library_path,
-    const EatPoolCardTokens& pool_card_tokens)
-    : impl_(std::make_unique<Impl>(graph_path, runtime_library_path, pool_card_tokens)) {}
+    const EatPoolCardTokens& pool_card_tokens,
+    const std::size_t cpu_threads)
+    : impl_(std::make_unique<Impl>(
+          graph_path, runtime_library_path, pool_card_tokens, cpu_threads)) {}
 
 EatOnnxEvaluator::~EatOnnxEvaluator() = default;
 EatOnnxEvaluator::EatOnnxEvaluator(EatOnnxEvaluator&&) noexcept = default;
@@ -1190,10 +1171,8 @@ void evaluate_eat_onnx_tensors(
         unknown_cards, checked_product({batch_size, kCardCount}, "unknown_cards"),
         "unknown_cards");
     const EatPoolCardTokens pool = pool_table(pool_card_tokens);
-    // Reject malformed tensors before paying for an ONNX Runtime session; the
-    // session revalidates the batch it is handed.
     batch.validate();
-    RuntimeSession session(graph_path, runtime_library_path, pool);
+    RuntimeSession session(graph_path, runtime_library_path, pool, 1);
     EvaluationBatch result = session.evaluate(batch);
     if (result.policy_logits.size() != batch_size * candidate_width
         || result.wdl_logits.size() != batch_size) {

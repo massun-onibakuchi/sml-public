@@ -1,19 +1,12 @@
-// Sure-win proof corpus benchmark (docs/specs/sure-win-proof.md): the solver's operating
-// queries on endgame decisions replayed from recorded games, per horizon and solver variant.
+// Sure-win proof corpus benchmark (docs/specs/sure-win-proof.md): per horizon and variant, the
+// actor's own-win query and the recorded choice's public-knowledge loss query on sampled
+// endgame decisions (a seat at 10+ prestige, several choices). Statuses are compared with the
+// first variant and optionally the exhaustive reference; proven certificates optionally checked
+// over complete worlds.
 //
-// Each sampled decision (some seat at 10 prestige or more, several choices) yields the
-// actor's own-win query from its view, as a search root asks it, and -- for a recorded game
-// -- the loss query of the recorded choice: whether the other seat forces its win after it
-// from public knowledge, as the search verifies its selection. Statuses are compared with the
-// first variant and optionally with the exhaustive reference; proven own-win certificates are
-// optionally checked over every compatible complete world.
-//
-//   cppsml_proof_corpus <games file | heuristic:GAMES> <stride> <node budget> <horizons>
-//                       <variants> [jsonl path] [reference limit] [certificate limit]
-//
-// A games file holds one game per line: `label game setup_seed episode_seed count key...`,
-// the keys of its exposed decisions in order; `TurnEpisode` replays them exactly. Horizons and
-// variants are comma-separated; `variants` names entries of `kVariants`.
+// Games file: one game per line, `label game setup_seed episode_seed count key...` (exposed
+// decision keys, replayed by `TurnEpisode`). Horizons and variants (`kVariants` names) are
+// comma-separated.
 #include "splendor/episode.hpp"
 #include "splendor/seed.hpp"
 #include "cppsml/common/categorical.hpp"
@@ -49,7 +42,7 @@ struct Variant {
     BoundTerms terms;
     bool classes{true};
 };
-// The first is the solver as shipped; mismatches are counted against it.
+// First: the shipped solver.
 constexpr Variant kVariants[] = {
     {"full", true, true, {}},
     {"noblock", true, true, {.blocking = false}},
@@ -120,7 +113,6 @@ std::vector<Sample> replay_samples(const std::string& path, const Catalog& catal
     return samples;
 }
 
-// The proof benchmark's greedy builder games, for a corpus without recorded games.
 std::vector<Sample> heuristic_samples(const Catalog& catalog, const std::uint64_t games, const std::size_t stride) {
     std::vector<Sample> samples;
     std::size_t seen = 0;
@@ -132,20 +124,19 @@ std::vector<Sample> heuristic_samples(const Catalog& catalog, const std::uint64_
             std::vector<double> weights;
             for (const TurnChoice& choice : choices) {
                 double weight = 1.0;
-                if (choice.phase == DecisionPhase::Cleanup) {
-                    weight = choice.noble_slot ? 10.0 : 1.0;
+                if (choice.is_cleanup()) {
+                    weight = choice.noble_slot() ? 10.0 : 1.0;
                 } else {
-                    const Primary& primary = choice.primary;
-                    const double prestige =
-                        primary.target_card_id ? catalog.card(*primary.target_card_id).prestige : 0.0;
-                    switch (primary.family) {
+                    const auto card = choice.target_card_id();
+                    const double prestige = card ? catalog.card(*card).prestige : 0.0;
+                    switch (choice.family()) {
                         case PrimaryFamily::BuyVisible:
                         case PrimaryFamily::BuyReserved:
-                            weight = 6.0 + 4.0 * prestige + (choice.eligible_nobles == 0 ? 0.0 : 6.0);
+                            weight = 6.0 + 4.0 * prestige + (choice.eligible_nobles() == 0 ? 0.0 : 6.0);
                             break;
                         case PrimaryFamily::ReserveVisible: weight = 0.3 + 0.3 * prestige; break;
                         case PrimaryFamily::ReserveBlind: weight = 0.3; break;
-                        case PrimaryFamily::Take: weight = is_null_take(primary) ? 0.05 : 2.0; break;
+                        case PrimaryFamily::Take: weight = choice.is_null_take() ? 0.05 : 2.0; break;
                         case PrimaryFamily::PassForced: weight = 1.0; break;
                     }
                 }
@@ -213,7 +204,6 @@ int main(int argc, char** argv) {
     if (argc > 6 && std::string(argv[6]) != "-") jsonl.open(argv[6]);
     const std::uint64_t reference_limit = argc > 7 ? std::strtoull(argv[7], nullptr, 10) : 0;
     const std::uint64_t certificate_limit = argc > 8 ? std::strtoull(argv[8], nullptr, 10) : 0;
-    // Optional: only the samples whose origin a file lists, one per line.
     std::vector<std::string> only;
     if (argc > 9) {
         std::ifstream list(argv[9]);
@@ -234,14 +224,12 @@ int main(int argc, char** argv) {
     const std::vector<Sample>& samples = kept;
     std::cout << "samples " << samples.size() << " budget " << budget << "\n";
     ProofSolver solver(kMaxGamePlies, catalog);
-    // (query kind, horizon, variant) -> tally; kind 0 own win, 1 recorded choice's loss.
+    // kind 0 own win, 1 recorded choice's loss.
     std::map<std::tuple<int, std::uint32_t, std::size_t>, Tally> tallies;
     using Clock = std::chrono::steady_clock;
     for (std::size_t index = 0; index < samples.size(); ++index) {
         const Sample& sample = samples[index];
-        // Own win from the actor's view.
         const ProofNode own = decision_node(sample.view);
-        // The recorded choice's loss query, from public knowledge.
         std::optional<ProofNode> after;
         std::uint8_t other = static_cast<std::uint8_t>(1 - sample.observer);
         if (sample.recorded) {

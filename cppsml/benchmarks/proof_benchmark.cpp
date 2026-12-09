@@ -1,8 +1,6 @@
-// Sure-win proof benchmark (docs/specs/sure-win-proof.md): endgame decisions from
-// heuristic staged games, solved per horizon by each bound variant -- the full solver,
-// ablations of its bound terms, and plain DFPN (bounds and estimates off) -- checked
-// against the exhaustive reference where it fits its node limit, with every proven
-// certificate checked over complete worlds.
+// Sure-win proof benchmark (docs/specs/sure-win-proof.md): heuristic endgame decisions solved
+// per horizon by each bound variant, checked against the exhaustive reference within its node
+// limit; proven certificates checked over complete worlds.
 //
 //   cppsml_proof_benchmark [games=40] [node_budget=200000] [seed=2026110501] [jsonl path]
 #include "splendor/seed.hpp"
@@ -39,10 +37,8 @@ struct Variant {
     bool bounds;
     cppsml::internal::BoundTerms terms;
 };
-// The first is the solver as shipped; disagreements are counted against it. `h_res` alone
-// is the purchase release without refinements, every unknown card counted as available.
-// `no-plan`, `no-block`, `no-race` and `independent-final` each drop one refinement of the
-// shipped solver; the `h_res` family is the envelope alone, without secured plans or blocking.
+// First is the shipped solver; disagreements count against it. Each `no-*`/`independent-final`
+// drops one refinement; `h_res` variants are the envelope alone.
 using cppsml::internal::BoundTerms;
 constexpr BoundTerms kRelaxed{.hold_limit = false, .gem_supply = false, .draws = false,
                               .final_score = false, .race = false, .secure_plan = false,
@@ -65,21 +61,19 @@ constexpr Variant kVariants[] = {
     {"plain", false, kRelaxed},
 };
 
-// A staged-game policy that plays like a greedy builder: purchases by prestige and
-// nobles, occasional reservations (blind ones included), otherwise takes.
+// Greedy builder policy.
 double weight(const splendor::TurnChoice& choice, const splendor::Catalog& catalog) {
     using splendor::PrimaryFamily;
-    if (choice.phase == splendor::DecisionPhase::Cleanup) return choice.noble_slot ? 10.0 : 1.0;
-    const splendor::Primary& primary = choice.primary;
-    const double prestige =
-        primary.target_card_id ? catalog.card(*primary.target_card_id).prestige : 0.0;
-    switch (primary.family) {
+    if (choice.is_cleanup()) return choice.noble_slot() ? 10.0 : 1.0;
+    const auto card = choice.target_card_id();
+    const double prestige = card ? catalog.card(*card).prestige : 0.0;
+    switch (choice.family()) {
         case PrimaryFamily::BuyVisible:
         case PrimaryFamily::BuyReserved:
-            return 6.0 + 4.0 * prestige + (choice.eligible_nobles == 0 ? 0.0 : 6.0);
+            return 6.0 + 4.0 * prestige + (choice.eligible_nobles() == 0 ? 0.0 : 6.0);
         case PrimaryFamily::ReserveVisible: return 0.3 + 0.3 * prestige;
         case PrimaryFamily::ReserveBlind: return 0.3;
-        case PrimaryFamily::Take: return splendor::is_null_take(primary) ? 0.05 : 2.0;
+        case PrimaryFamily::Take: return choice.is_null_take() ? 0.05 : 2.0;
         case PrimaryFamily::PassForced: return 1.0;
     }
     return 1.0;
@@ -172,9 +166,8 @@ int main(int argc, char** argv) {
     std::cout << "samples " << samples.size() << " from " << games << " games, budget " << budget
               << "\n";
 
-    // How often each purchase term raises the observer's release of a prestige card, and
-    // how often it moves a release of at most three own turns -- the most any horizon here
-    // offers -- past that.
+    // How often each purchase term raises a prestige-card release, and pushes one past three
+    // own turns.
     std::uint64_t releases = 0, cap_raised = 0, supply_raised = 0, raised = 0, crossed = 0;
     for (const Sample& sample : samples) {
         const splendor::PlayerState& player = sample.view.state.players[sample.observer];

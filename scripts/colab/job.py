@@ -1,9 +1,6 @@
-"""Detached VM-side unit execution and publication.
-
-Atomic execution state and a cross-process launch fence make submission
-replayable across control loss or kernel restart. Durable output existence is
-the completion authority. Workers receive only bounded bearer capabilities.
-"""
+"""Atomic state and a cross-process launch fence allow detached submissions to be replayed after
+control loss or kernel restart. Durable output determines completion; workers receive only
+bounded bearer capabilities."""
 
 from __future__ import annotations
 
@@ -19,25 +16,87 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing, contextmanager
+from email.message import Message
 from pathlib import Path, PurePosixPath
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Protocol, Sequence
 
-# A chunk bounds how much is re-sent after a dropped range, not what the
-# service accepts; it must stay a multiple of 256 KiB.
+# Chunk size bounds retransmission, not service capacity; keep it a multiple of 256 KiB.
 _CHUNK_SIZE = 64 * 1024 * 1024
 
 
 class PublishError(RuntimeError):
-    """A manifest step, upload response, or protocol invariant was violated."""
+    """Manifest, upload response, or protocol violation."""
 
 
-Opener = Callable[[urllib.request.Request], object]
+class _Response(Protocol):
+    @property
+    def status(self) -> int: ...
+    @property
+    def headers(self) -> Message | Mapping[str, str]: ...
+    def read(self) -> bytes: ...
+    def close(self) -> None: ...
+
+
+Opener = Callable[[urllib.request.Request], _Response]
 Runner = Callable[[str, str], "subprocess.CompletedProcess[str]"]
 
 
-def _default_opener(request: urllib.request.Request) -> object:
-    """A `308` mid-upload is expected, so its `HTTPError` (itself a valid
-    file-like response) is returned instead of propagating."""
+def execution_sha256(
+    campaign_id: str,
+    unit_id: str,
+    inputs: Sequence[tuple[str, str]],
+    commands: Sequence[str],
+    outputs: str,
+    output_key: str,
+) -> str:
+    """All controllers derive execution_sha256 from campaign, unit, staged (key, path) pairs,
+    commands, output directory, and completion key."""
+    payload = {
+        "campaign_id": campaign_id,
+        "unit_id": unit_id,
+        "inputs": [{"key": key, "path": path} for key, path in inputs],
+        "commands": list(commands),
+        "outputs": outputs,
+        "output_key": output_key,
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+WORK_ROOT = "/content/campaign"
+
+
+def unit_manifest(
+    campaign_id: str,
+    unit_id: str,
+    inputs: Sequence[tuple[str, str, str]],
+    commands: Sequence[str],
+    output_dir: str,
+    output_key: str,
+    publish_url: str,
+    failure_key: str,
+    failure_url: str,
+) -> dict[str, object]:
+    return {
+        "campaign_id": campaign_id,
+        "execution_sha256": execution_sha256(
+            campaign_id, unit_id, [(key, path) for key, path, _url in inputs], commands, output_dir, output_key,
+        ),
+        "work_root": WORK_ROOT,
+        "unit_id": unit_id,
+        "inputs": {path: url for _key, path, url in inputs},
+        "commands": list(commands),
+        "output_dir": output_dir,
+        "publish_url": publish_url,
+        "failure_key": failure_key,
+        "failure_url": failure_url,
+    }
+
+
+def _default_opener(request: urllib.request.Request) -> _Response:
+    """Return HTTPError as a response: 308 is normal mid-upload."""
     try:
         return urllib.request.urlopen(request)
     except urllib.error.HTTPError as error:
@@ -48,73 +107,41 @@ def _default_runner(line: str, cwd: str) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(line, shell=True, cwd=cwd, check=True)
 
 
-def _status(response: object) -> int:
-    status = getattr(response, "status", None)
-    if status is not None:
-        return int(status)
-    return int(response.getcode())  # type: ignore[attr-defined]
-
-
-def _header(response: object, name: str) -> str | None:
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    return headers.get(name)
-
-
-# The service intermittently answers a valid V4 signature with `403
-# SignatureDoesNotMatch`; a later request with the same URL is accepted.
+# A valid V4 URL can succeed unchanged after 403 SignatureDoesNotMatch.
 _SIGNATURE_ATTEMPTS = 8
 
 
-def _signed_open(open_: Opener, request: Callable[[], urllib.request.Request]) -> object:
-    """The response to a capability request, re-sent while the service rejects the
-    signature itself."""
+@contextmanager
+def _signed_open(open_: Opener, request: Callable[[], urllib.request.Request]) -> Iterator[_Response]:
     for attempt in range(_SIGNATURE_ATTEMPTS):
-        response = open_(request())
-        if _status(response) != 403 or attempt + 1 == _SIGNATURE_ATTEMPTS:
-            return response
-        read = getattr(response, "read", None)
-        if read is None or b"SignatureDoesNotMatch" not in read():
-            return response
-        close = getattr(response, "close", None)
-        if close is not None:
-            close()
+        with closing(open_(request())) as response:
+            if (response.status != 403 or attempt + 1 == _SIGNATURE_ATTEMPTS
+                    or b"SignatureDoesNotMatch" not in response.read()):
+                yield response
+                return
         time.sleep(1.0 + attempt)
-    raise AssertionError("unreachable")
 
 
 def fetch_if_absent(path: str | Path, url: str, *, opener: Opener | None = None) -> None:
-    """A re-exec after a dropped control channel resumes a unit rather than
-    refetching an already-staged input."""
     destination = Path(path)
     if destination.exists():
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     open_ = opener or _default_opener
-    response = _signed_open(open_, lambda: urllib.request.Request(url, method="GET"))
-    try:
-        status = _status(response)
+    with _signed_open(open_, lambda: urllib.request.Request(url, method="GET")) as response:
+        status = response.status
         if status not in (200, 206):
-            # Never the URL: it is a bearer secret, and a traceback here
-            # reaches the kernel's stdout, which the colab CLI persists to
-            # disk.
+            # Never expose bearer URLs in tracebacks: the CLI persists kernel stdout.
             raise PublishError(f"fetch to {destination} failed with status {status}")
-        # Written to a sibling temp path, then renamed: a process killed
-        # mid-write must never leave a truncated file under the final name
-        # for a later re-exec to accept as already cached.
+        # Atomic rename keeps partial downloads out of the cache after interruption.
         fd, tmp_name = tempfile.mkstemp(dir=str(destination.parent), prefix=f".{destination.name}.", suffix=".part")
         try:
             with os.fdopen(fd, "wb") as stream:
-                stream.write(response.read())  # type: ignore[attr-defined]
+                stream.write(response.read())
             os.replace(tmp_name, destination)
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)
             raise
-    finally:
-        close = getattr(response, "close", None)
-        if close is not None:
-            close()
 
 
 def _run_checked(command: str, cwd: str, runner: Runner | None, context: str) -> None:
@@ -125,16 +152,12 @@ def _run_checked(command: str, cwd: str, runner: Runner | None, context: str) ->
 
 
 def run_commands(commands: Sequence[str], cwd: str, *, runner: Runner | None = None) -> None:
-    """Publication is gated on unit success entirely inside the VM, so a
-    failing command aborts before an archive is ever built."""
     for line in commands:
         _run_checked(line, cwd, runner, f"command failed: {line}")
 
 
 def make_archive(work_root: str, output_dir: str, archive_path: str) -> None:
-    """One tar per unit, written in-process: the runtime is not guaranteed to
-    ship a packer, and `gzip` matches the extension `runner.py` derives for the
-    published object key."""
+    """Pack in-process because a packer may be absent; gzip matches runner.py’s object suffix."""
     try:
         with tarfile.open(archive_path, "w:gz") as archive:
             archive.add(Path(work_root) / output_dir, arcname=output_dir, recursive=True)
@@ -143,16 +166,11 @@ def make_archive(work_root: str, output_dir: str, archive_path: str) -> None:
 
 
 def open_resumable_session(publish_url: str, *, opener: Opener | None = None) -> str:
-    """The returned session URI carries its own authority, so the transfer
-    survives the capability's own, much shorter, expiry.
-
-    Both headers are part of the V4 signature; omitting either leaves the
-    request unsigned. The service accepts the session start with `201` and
-    only evaluates `x-goog-if-generation-match: 0` when the upload
-    finalizes, so a retry against a published key fails there with `412`.
-    """
+    """The session URI authorizes transfer beyond signed URL expiry. V4 requires both headers; a
+    201 starts the session, but x-goog-if-generation-match: 0 rejects existing keys only at
+    finalization (412)."""
     open_ = opener or _default_opener
-    response = _signed_open(
+    with _signed_open(
         open_,
         lambda: urllib.request.Request(
             publish_url,
@@ -164,12 +182,11 @@ def open_resumable_session(publish_url: str, *, opener: Opener | None = None) ->
                 "Content-Length": "0",
             },
         ),
-    )
-    status = _status(response)
+    ) as response:
+        status = response.status
+        location = response.headers.get("Location")
     if status not in (200, 201):
-        # Never adopt a redirect/4xx's `Location` as a session URI.
         raise PublishError(f"resumable session start failed with status {status}")
-    location = _header(response, "Location")
     if not location:
         raise PublishError(f"resumable session start returned no Location header (status {status})")
     return location
@@ -187,7 +204,6 @@ _SECRET_FIELD = re.compile(
 )
 _LOG_TAIL_BYTES = 16 * 1024
 
-# Bounded so a service that never makes progress cannot spin forever.
 _MAX_ZERO_PROGRESS_ROUNDS = 20
 
 
@@ -198,12 +214,8 @@ def resumable_upload(
     opener: Opener | None = None,
     chunk_size: int = _CHUNK_SIZE,
 ) -> str:
-    """A `308`'s `Range` header — not what was last sent — is authoritative
-    for the resume point, since a chunk can be partially committed. No
-    `Range` header at all means nothing persisted yet, the ordinary shape
-    of the first reply rather than a violation, so it retries the same
-    offset.
-    """
+    """Resume from the 308 Range, not bytes sent: commits can be partial. Missing Range means
+    nothing persisted; retry the same offset."""
     open_ = opener or _default_opener
     path = Path(archive_path)
     total = path.stat().st_size
@@ -226,16 +238,17 @@ def resumable_upload(
                     },
                 )
             )
-            status = _status(response)
+            with closing(response):
+                status = response.status
+                range_header = response.headers.get("Range")
             if status in (200, 201):
                 digest.update(chunk)
                 offset += len(chunk)
                 break
             if status != 308:
                 raise PublishError(f"resumable upload PUT failed with status {status}")
-            range_header = _header(response, "Range")
             if range_header is None:
-                committed_end = offset - 1  # nothing new persisted; retry this offset
+                committed_end = offset - 1
             else:
                 match = _RANGE_END.match(range_header)
                 if match is None:
@@ -256,8 +269,6 @@ def resumable_upload(
 
 
 def _check_relative(value: object, *, field: str) -> str:
-    """`main` accepts an arbitrary manifest, so a crafted path must not
-    escape the work root."""
     if not isinstance(value, str) or not value:
         raise PublishError(f"{field} must be a non-empty relative path: {value!r}")
     pure = PurePosixPath(value)
@@ -272,8 +283,6 @@ def _prepare(
     opener: Opener | None = None,
     runner: Runner | None = None,
 ) -> Path:
-    """Nothing is uploaded for a unit whose commands did not run to
-    completion."""
     open_ = opener or _default_opener
     run_ = runner or _default_runner
     work_root = Path(str(manifest["work_root"]))
@@ -310,9 +319,8 @@ def _publish_archive(archive: Path, url: str, opener: Opener | None) -> dict[str
 
 
 def _publish_failure_evidence(manifest: Mapping[str, object], *, opener: Opener | None = None) -> dict[str, object]:
-    """A failed unit's output directory (receipts, logs, partial files) is published to its
-    own failure object, never the completion key, before the failure is recorded: the host
-    releases the VM once it sees `failed`."""
+    """Publish failed output to the failure key, never the completion key, before reporting
+    failed: the host then releases the VM."""
     work_root = Path(str(manifest["work_root"]))
     output_dir = _check_relative(manifest["output_dir"], field="manifest output_dir")
     if not (work_root / output_dir).is_dir():
@@ -368,7 +376,6 @@ def _read_state(job_directory: Path) -> dict[str, object]:
 
 
 def _diagnostic_receipt(directory: Path, state: Mapping[str, object]) -> dict[str, object]:
-    """Return bounded, credential-redacted failure context for the host."""
     receipt: dict[str, object] = {"state": state.get("state", "unknown")}
     error = state.get("error")
     if isinstance(error, str) and error:
@@ -513,8 +520,6 @@ def _publisher(manifest_path: Path) -> int:
 
 
 class Pipeline:
-    """Idempotent launcher and status reader for detached unit workers."""
-
     def __init__(self, source_path: str) -> None:
         self._source_path = source_path
         self._jobs: set[Path] = set()
@@ -553,7 +558,6 @@ class Pipeline:
         common = {"unit_id": unit_id, "execution_sha256": execution_sha256}
         job_directory.mkdir(parents=True, exist_ok=True)
         self._jobs.add(job_directory)
-        # Commit launch state under a process lock before spawning.
         with (job_directory / "launch.lock").open("a") as launch_lock:
             fcntl.flock(launch_lock, fcntl.LOCK_EX)
             state = _read_state(job_directory)

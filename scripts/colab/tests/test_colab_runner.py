@@ -43,24 +43,22 @@ class FakeClock:
         self.value += seconds
 
 
-def _plan_payload(**overrides: object) -> dict[str, object]:
+def _plan_payload(*, timeout_seconds: object = 600, **overrides: object) -> dict[str, object]:
+    """Units without their own `timeout_seconds` take `timeout_seconds`."""
     payload: dict[str, object] = {
         "campaign_id": "camp-1",
         "session": {"gpu": "L4", "high_mem": False},
         "deadline_seconds": 3600,
-        "unit_timeout_seconds": 600,
         "inputs": [{"key": "inputs/data.bin", "path": "data/data.bin"}],
         "units": [{"unit_id": "u1", "commands": ["echo hi"], "outputs": "out"}],
     }
     payload.update(overrides)
+    payload["units"] = [{"timeout_seconds": timeout_seconds, **unit} for unit in payload["units"]]
     return payload
 
 
 def _plan(**overrides: object):
     return runner.Plan.from_json(_plan_payload(**overrides))
-
-
-# --- key derivation and plan validation -------------------------------------
 
 
 def test_output_key_derivation() -> None:
@@ -69,8 +67,7 @@ def test_output_key_derivation() -> None:
 
 @pytest.mark.parametrize("key", ["../x", "a//b", "/x", "", "-x", None, 7])
 def test_a_malformed_input_key_is_rejected_at_parse_time(key: object) -> None:
-    """Before any session is ensured: `transport` signs and stores whatever
-    the plan carries, and a rejection after allocation is a paid VM."""
+    """Validate before paid allocation: transport signs and stores plan keys."""
     with pytest.raises(runner.PlanError):
         runner.Plan.from_json(_plan_payload(inputs=[{"key": key, "path": "data/x"}]))
 
@@ -149,17 +146,18 @@ def test_an_escaping_unit_output_is_rejected(path: str) -> None:
         runner.Plan.from_json(payload)
 
 
-@pytest.mark.parametrize("field", ["deadline_seconds", "unit_timeout_seconds"])
 @pytest.mark.parametrize("value", [0, -1, "60"])
-def test_non_positive_numbers_are_rejected(field: str, value: object) -> None:
+def test_non_positive_numbers_are_rejected(value: object) -> None:
     with pytest.raises(runner.PlanError):
-        runner.Plan.from_json(_plan_payload(**{field: value}))
+        runner.Plan.from_json(_plan_payload(deadline_seconds=value))
+    with pytest.raises(runner.PlanError):
+        runner.Plan.from_json(_plan_payload(timeout_seconds=value))
 
 
 def test_a_deadline_shorter_than_one_unit_timeout_is_rejected() -> None:
-    assert _plan(deadline_seconds=600, unit_timeout_seconds=600).deadline_seconds == 600
-    with pytest.raises(runner.PlanError, match="at least unit_timeout_seconds"):
-        runner.Plan.from_json(_plan_payload(deadline_seconds=2400, unit_timeout_seconds=2700))
+    assert _plan(deadline_seconds=600, timeout_seconds=600).deadline_seconds == 600
+    with pytest.raises(runner.PlanError, match="unit 'u1' timeout_seconds"):
+        runner.Plan.from_json(_plan_payload(deadline_seconds=2400, timeout_seconds=2700))
 
 
 def test_a_plan_with_no_units_is_rejected() -> None:
@@ -181,9 +179,6 @@ def test_pending_units_reports_only_unpublished_ids() -> None:
     assert pending == ["u2"]
 
 
-# --- ledger -------------------------------------------------------------
-
-
 def test_allocate_writes_a_fresh_entry_anchored_to_the_given_clock(tmp_path: Path) -> None:
     ledger = runner.Ledger(path=tmp_path / "ledger.json")
     clock = FakeClock(100.0)
@@ -201,7 +196,7 @@ def test_allocate_resuming_the_same_session_and_campaign_keeps_the_original_dead
 
     resumed = ledger.allocate(session_name="s", campaign_id="c", deadline_seconds=999.0, now=FakeClock(500.0))
 
-    assert resumed == first  # allocated_at and deadline_seconds untouched
+    assert resumed == first
 
 
 def test_allocate_refuses_a_new_allocation_while_a_prior_entry_is_unreconciled(tmp_path: Path) -> None:
@@ -257,12 +252,11 @@ def test_operator_reconcile_releases_an_endpointless_entry_by_its_resolved_name(
     def failing_stop(*args) -> None:
         raise RuntimeError("unassign failed")
 
-    # A failed stop must leave the recovered endpoint as the release target.
     with pytest.raises(runner.LedgerError, match="unassign failed"):
         attempt(failing_stop)
     assert ledger.read().endpoint == "gpu-c" and not ledger.read().reconciled
 
-    listing.pop()  # the stop alias renames the listing; the binding still targets it
+    listing.pop()
     attempt(lambda *args: stops.append(args))
 
     assert stops == [("canary", "gpu-c")]
@@ -277,8 +271,7 @@ def test_release_supervisor_never_binds_a_replacement_allocated_mid_discovery(
     replacements: list[runner.LedgerEntry] = []
 
     def sessions_while_operator_restarts():
-        # The operator retires the old entry and restarts the plan between
-        # the watchdog's read and its binding.
+        # Operator restarts between watchdog read and binding.
         ledger.clear()
         replacements.append(
             ledger.allocate(session_name="sml-paid", campaign_id="camp", deadline_seconds=60.0, now=FakeClock(5.0))
@@ -311,7 +304,7 @@ def test_release_supervisor_releases_while_the_controller_still_owns_the_ledger(
     monkeypatch.setattr(runner.session, "sessions", lambda: [SimpleNamespace(name="sml-paid", endpoint="gpu-late")])
     stops: list[tuple[str, str]] = []
 
-    with ledger.locked():  # the controller is still waiting on `colab new`
+    with ledger.locked():
         runner._release_at_persisted_deadline(
             ledger.path,
             "sml-paid",
@@ -407,6 +400,41 @@ def test_persisted_deadline_supervisor_releases_exact_endpoint(tmp_path: Path) -
     assert stops == [("sml-paid", "gpu-paid-a100")]
     assert clock() == 150.0
     assert ledger.read() is None
+
+
+@pytest.mark.parametrize("replace_entry", [False, True])
+def test_release_supervisor_exits_before_deadline_when_allocation_is_released_or_replaced(
+    tmp_path: Path, replace_entry: bool,
+) -> None:
+    ledger = runner.Ledger(path=tmp_path / "ledger.json")
+    clock = FakeClock(100.0)
+    ledger.allocate(session_name="sml-paid", campaign_id="camp", deadline_seconds=3600.0, now=clock)
+    ledger.bind_endpoint("gpu-old")
+    stops: list[tuple[str, str]] = []
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+        ledger.clear()
+        if replace_entry:
+            ledger.allocate(session_name="sml-paid", campaign_id="camp", deadline_seconds=3600.0, now=clock)
+            ledger.bind_endpoint("gpu-new")
+
+    runner._release_at_persisted_deadline(
+        ledger.path,
+        "sml-paid",
+        "camp",
+        100.0,
+        "gpu-old",
+        clock=clock,
+        sleep=sleep,
+        stop=lambda name, endpoint: stops.append((name, endpoint)),
+    )
+
+    assert stops == []
+    assert sleeps == [runner._WATCHDOG_POLL_SECONDS]
+    assert clock() == 100.0 + runner._WATCHDOG_POLL_SECONDS
 
 
 def test_release_supervisor_retries_transient_stop_failure(tmp_path: Path) -> None:
@@ -552,8 +580,7 @@ def test_release_supervisor_releases_its_named_assignment_while_another_creation
 def test_release_supervisor_never_claims_an_unnamed_assignment_without_a_pending_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A's creation ended with nothing; B's later creation failed after its
-    assignment existed but before naming. A must not stop B's orphan."""
+    """A allocated nothing; B failed before naming. A must not stop B’s orphan."""
     ledger = runner.Ledger(path=tmp_path / "ledger.json")
     ledger.allocate(session_name="camp-a", campaign_id="camp-a", deadline_seconds=0.0, now=FakeClock())
     monkeypatch.setattr(runner.session, "sessions", lambda *, runner=None: [SimpleNamespace(name="?", endpoint="gpu-b")])
@@ -600,7 +627,6 @@ def test_reconcile_records_a_failed_stop_and_leaves_the_entry_unreconciled(tmp_p
     assert entry.reconciled is False
     assert entry.reconciliation_error == "stop failed"
 
-    # Still blocked: a failed reconciliation must not silently clear itself.
     with pytest.raises(runner.LedgerError):
         ledger.allocate(session_name="other", campaign_id="other", deadline_seconds=60.0, now=FakeClock())
 
@@ -640,19 +666,11 @@ def test_write_is_atomic_and_read_rejects_a_corrupt_file(tmp_path: Path) -> None
     ledger = runner.Ledger(path=path)
     ledger.allocate(session_name="s", campaign_id="c", deadline_seconds=60.0, now=FakeClock())
 
-    # No stray temp file left behind by the write-then-rename.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ledger.json", "ledger.json.mutation.lock"]
 
     path.write_text("{not valid json")
     with pytest.raises(runner.LedgerError, match="corrupt"):
         ledger.read()
-
-
-# --- host loop ------------------------------------------------------------
-
-
-def _fake_capability(url: str) -> SimpleNamespace:
-    return SimpleNamespace(url=url)
 
 
 def _dependencies(tmp_path: Path, **overrides):
@@ -664,8 +682,8 @@ def _dependencies(tmp_path: Path, **overrides):
             returncode=0, stdout='{"installed": true}'
         ),
         "stop": lambda name, endpoint: None,
-        "grant_get": lambda key, duration: _fake_capability(f"get://{key}"),
-        "grant_put": lambda key, duration: _fake_capability(f"put://{key}"),
+        "grant_get": lambda key, duration: runner.transport.Capability(key, "GET", f"get://{key}", 600),
+        "grant_put": lambda key, duration: runner.transport.Capability(key, "POST", f"put://{key}", 600),
         "exists": lambda key: True,
         "now": FakeClock(),
         "sleep": lambda seconds: None,
@@ -684,7 +702,7 @@ def test_control_cell_rehydrates_pipeline_after_kernel_restart(
     campaign = object.__new__(runner._Campaign)
     cell = campaign._pipeline_cell("print(json.dumps({'booted': type(_sml_pipeline).__name__}))")
 
-    for namespace in ({}, {}):  # second empty namespace models a restarted kernel
+    for namespace in ({}, {}):  # Fresh namespace models kernel restart.
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             exec(cell, namespace)
@@ -700,8 +718,7 @@ def test_limit_refusal_retires_only_a_fresh_endpointless_entry(tmp_path: Path) -
         runner.execute(_plan(), **_dependencies(tmp_path, ensure=refuse, ledger=fresh))
     assert fresh.read() is None
 
-    # An unbound entry from an earlier attempt may own an orphan its
-    # `colab new` created; refusing the resume must keep its release owner.
+    # Refusing resume must preserve ownership: the unbound entry may own an orphan.
     resumed = runner.Ledger(tmp_path / "resumed.json")
     prior = resumed.allocate(session_name="camp-1", campaign_id="camp-1", deadline_seconds=3600, now=FakeClock())
     with pytest.raises(runner.session.CreationRefused):
@@ -737,7 +754,6 @@ def test_failed_unit_keeps_worker_error_log_tail_and_failure_key_after_drain(tmp
         **_dependencies(tmp_path, poll=poll, exists=lambda _key: False),
     )
 
-    # The worker may publish failure evidence only under a key apart from the completion key.
     assert len(submissions) == 1
     assert '"failure_url": "put://runs/camp-1/u1/failures/0.tar.gz"' in submissions[0]
     assert '"publish_url": "put://runs/camp-1/u1/outputs.tar.gz"' in submissions[0]
@@ -783,7 +799,6 @@ def test_controller_exception_with_a_live_unit_job_keeps_its_allocation(tmp_path
 
 
 def test_resumed_allocation_failing_before_its_first_submission_keeps_the_allocation(tmp_path: Path) -> None:
-    """The earlier controller's job may still run on a resumed allocation."""
     stops: list[tuple[str, str]] = []
     clock = FakeClock(10)
     ledger = runner.Ledger(tmp_path / "ledger.json")
@@ -821,6 +836,99 @@ def test_resumed_allocation_whose_units_are_all_published_is_released(tmp_path: 
 
     assert stops == [("camp-1", "gpu-original")]
     assert ledger.read() is None
+
+
+def test_units_appended_while_the_campaign_runs_start_on_its_allocation(tmp_path: Path) -> None:
+    """Before each unit the runner rereads its plan; it takes appended units and keeps the plan it
+    runs when an edit rewrites an earlier unit."""
+    u1 = {"unit_id": "u1", "commands": ["a"], "outputs": "out1"}
+    u2 = {"unit_id": "u2", "commands": ["b"], "outputs": "out2", "timeout_seconds": 1200}
+    reloads = iter([
+        _plan(units=[{**u1, "commands": ["rewritten"]}]),
+        _plan(units=[u1, u2]),
+        _plan(units=[u1, u2]),
+    ])
+    published: set[str] = set()
+    ensured: list[str | None] = []
+    stops: list[str] = []
+    events = io.StringIO()
+
+    def poll(name, script, timeout, endpoint):
+        source = Path(script).read_text()
+        if ".submit(" in source:
+            published.update(key for key in ("runs/camp-1/u1/outputs.tar.gz", "runs/camp-1/u2/outputs.tar.gz")
+                             if key in source)
+            return SimpleNamespace(returncode=0, stdout='{"state": "running"}')
+        return SimpleNamespace(returncode=0, stdout='{"installed": true}')
+
+    def ensure(name, gpu, high_mem, endpoint):
+        ensured.append(endpoint)
+        return SimpleNamespace(name=name, endpoint="gpu-endpoint-1")
+
+    with contextlib.redirect_stderr(events):
+        result = runner.execute(
+            _plan(units=[u1]),
+            reload=lambda: next(reloads),
+            **_dependencies(tmp_path, ensure=ensure, poll=poll, exists=lambda key: key in published,
+                            stop=lambda name, endpoint: stops.append(endpoint)),
+        )
+
+    assert result["units"] == {"u1": {"status": "published"}, "u2": {"status": "published"}}
+    assert ensured == [None] and stops == ["gpu-endpoint-1"]
+    assert '"event": "plan_extension_rejected"' in events.getvalue()
+
+
+def test_resumed_allocation_reattaches_its_live_unit_when_less_than_a_unit_timeout_remains(tmp_path: Path) -> None:
+    """A controller that lost control mid-unit must not refuse, and release, the job it resumes."""
+    stops: list[tuple[str, str]] = []
+    clock = FakeClock(10)
+    ledger = runner.Ledger(tmp_path / "ledger.json")
+    ledger.allocate(session_name="camp-1", campaign_id="camp-1", deadline_seconds=3600, now=clock)
+    ledger.bind_endpoint("gpu-original")
+    clock.advance(3200)  # 400 s left of the allocation, below the 600 s unit timeout
+    polled = []
+
+    def poll(name, script, timeout, endpoint):
+        source = Path(script).read_text()
+        polled.append(endpoint)
+        if "installed" in source:
+            return SimpleNamespace(returncode=0, stdout='{"installed": true}')
+        return SimpleNamespace(returncode=0, stdout='{"state": "running", "unit_id": "u1"}')
+
+    published = iter([False, True])
+    result = runner.execute(
+        _plan(),
+        **_dependencies(tmp_path, poll=poll, exists=lambda key: next(published, True), now=clock, ledger=ledger,
+                        stop=lambda name, endpoint: stops.append((name, endpoint))),
+    )
+
+    assert result["units"]["u1"]["status"] == "published"
+    assert set(polled) == {"gpu-original"}
+
+
+def test_resumed_allocation_without_a_live_unit_refuses_a_start_it_cannot_finish(tmp_path: Path) -> None:
+    clock = FakeClock(10)
+    ledger = runner.Ledger(tmp_path / "ledger.json")
+    ledger.allocate(session_name="camp-1", campaign_id="camp-1", deadline_seconds=3600, now=clock)
+    ledger.bind_endpoint("gpu-original")
+    clock.advance(3200)  # 400 s left of the allocation, below the 600 s unit timeout
+    submitted = []
+
+    def poll(name, script, timeout, endpoint):
+        source = Path(script).read_text()
+        if "installed" in source:
+            return SimpleNamespace(returncode=0, stdout='{"installed": true}')
+        if "_sml_pipeline.submit" in source:
+            submitted.append(source)
+        return SimpleNamespace(returncode=0, stdout='{"state": "unknown"}')
+
+    result = runner.execute(
+        _plan(),
+        **_dependencies(tmp_path, poll=poll, exists=lambda key: False, now=clock, ledger=ledger),
+    )
+
+    assert result["units"]["u1"]["status"] == "deadline"
+    assert submitted == []
 
 
 def test_controller_exception_before_any_submission_releases_the_allocation(tmp_path: Path) -> None:
@@ -952,7 +1060,7 @@ def test_compute_deadline_reconciles_new_snapshot_before_teardown(tmp_path: Path
             published = True
 
     result = runner.execute(
-        _plan(unit_timeout_seconds=10, deadline_seconds=100),
+        _plan(timeout_seconds=10, deadline_seconds=100),
         **_dependencies(
             tmp_path,
             poll=poll,

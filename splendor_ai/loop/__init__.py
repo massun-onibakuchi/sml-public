@@ -1,4 +1,3 @@
-"""The self-play loop: resolution, generation control, durable records, monitoring and
-diagnostics."""
+"""Self-play loop: resolution, control, records, monitoring, diagnostics."""
 
 __all__: list[str] = []

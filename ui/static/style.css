@@ -19,7 +19,6 @@ button.primary { background: var(--lapis-700); border-color: var(--lapis-500); }
 .pill.running { background: var(--ok-ground); }
 .pill.paused { background: var(--caution-ground); }
 .pill.finished { background: var(--done-ground); }
-/* Whose turn: the player's turn is the loudest thing on screen; the AI's turn is calm and shows it working. */
 .turn-banner {
   display: flex; align-items: center; gap: 10px; padding: 8px 14px; font-weight: 700; font-size: 15px;
   border-bottom: 1px solid var(--line); background: var(--ink-2); color: var(--text-muted);
@@ -44,12 +43,10 @@ button.primary { background: var(--lapis-700); border-color: var(--lapis-500); }
 }
 .toast.info { background: var(--info-ground); border-color: var(--accent); }
 
-/* The page is a fixed viewport shell: each column scrolls on its own, so a growing log never stretches the page. */
 .layout { flex: 1; min-height: 0; display: grid; gap: 12px; padding: 12px; }
 .board { display: contents; }
 .side { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; }
 .log-panel { flex: 1; min-height: 160px; display: flex; flex-direction: column; }
-/* Switching renderers replaces the table, not the layout around it. */
 .table-host, body.table-view .flat-table { display: none; }
 body.table-view .table-host { display: block; position: relative; min-height: 360px; }
 @media (min-width: 901px) {
@@ -59,13 +56,11 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
   }
   .review { grid-area: review; }
   .table-host, .flat-table { grid-area: table; }
-  /* Equal seat zones keep the market centered while hands grow. */
   .flat-table { grid-template-rows: minmax(5rem, 1fr) auto minmax(5rem, 1fr); }
   .seats { max-height: 100%; overflow: auto; padding: 3px; }
   .flat-table > :first-child { align-self: end; }
   .flat-table > :last-child { align-self: start; }
   .composer { grid-area: composer; max-height: 40vh; }
-  /* Only the bottom edge of history gives way to the draft. */
   .side { display: grid; grid-area: side; grid-template-rows: clamp(7rem, calc(66vh - 21rem), 26rem) var(--plot-height, 13rem) minmax(6rem, 1fr); }
   .side > .panel { min-height: 0; }
   .side > :is(#ai, #graph) { overflow: auto; }
@@ -89,7 +84,7 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
   display: flex; flex-direction: column; justify-content: space-between; border: 2px solid transparent;
 }
 .noble .pts { font-weight: 700; font-size: 16px; line-height: 1; }
-/* A held noble: up to three requirement pips wrap to two rows, so they shrink to stay inside the tile. */
+/* Pips shrink to fit the tile. */
 .noble.small { width: 56px; height: 62px; font-size: 11px; }
 .noble.small .pts { font-size: 12px; line-height: 1.2; }
 .noble.small .reqs { gap: 1px; }
@@ -121,7 +116,6 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
   display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 1px;
 }
 .card .tierlabel { position: absolute; right: 5px; bottom: 4px; font-size: 10px; opacity: .65; }
-/* A card face: its bonus color's tint, deepening toward the gem; paper ink reads on every tint. */
 .card.bonus-white { background: linear-gradient(var(--gem-white-tint), color-mix(in oklab, var(--gem-white-tint) 70%, var(--gem-white-lo))); }
 .card.bonus-blue { background: linear-gradient(var(--gem-blue-tint), color-mix(in oklab, var(--gem-blue-tint) 70%, var(--gem-blue))); }
 .card.bonus-green { background: linear-gradient(var(--gem-green-tint), color-mix(in oklab, var(--gem-green-tint) 70%, var(--gem-green))); }
@@ -148,8 +142,7 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .c-black { background: var(--gem-black); color: var(--gem-black-ink); }
 .card.mini .cost .pip { min-width: 18px; height: 18px; font-size: 13px; }
 .c-gold { background: var(--gem-gold); color: var(--gem-gold-ink); }
-/* Colors inside move text: a coin carries its count, a card mark stands for a card of that bonus color.
-   A coin centers on the text's x-height; lines holding one need a line height that clears its 16px. */
+/* Coins center on the x-height; their lines need a line height clearing 16px. */
 .pip.coin { min-width: 16px; height: 16px; padding: 0 3px; border-radius: 8px; font-size: 10px; vertical-align: middle; margin: 0 1px; }
 .card-mark-wrap { white-space: nowrap; }
 .card-mark { display: inline-block; width: 9px; height: 12px; border-radius: 2px; border: 1px solid var(--edge); vertical-align: -2px; }
@@ -178,10 +171,8 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .composer .hint.good { color: var(--ok); }
 .composer .token-count { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-muted); white-space: nowrap; }
 .composer .token-count.over { color: var(--caution); font-weight: 700; }
-/* The draft's pips undo one token each: keep the pip's look, show they can be pressed. */
 .composer .draft-pip { min-height: 0; cursor: pointer; }
 .composer .draft-pip:hover { border-color: var(--edge); box-shadow: 0 0 0 2px var(--accent); }
-/* Returning tokens: the player's own coins, beside the move, in the warning color's frame. */
 .composer .return-picker { padding: 3px 8px; border: 1px solid var(--caution); border-radius: 8px; background: var(--caution-ground); }
 .composer .return-head { font-weight: 700; color: var(--caution); }
 .composer .return-picker .token { border-width: 2px; padding: 0; }
@@ -192,8 +183,7 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
   background: var(--ink-1); border: 1px solid var(--line); border-radius: 10px;
 }
 .supply { display: flex; gap: 12px; align-items: center; }
-/* Three portrait cards use about 60% of the table height, leaving room for
-   both hands. Scroll a short table rather than squashing its cards. */
+/* Scroll a short table rather than squashing its cards. */
 .supply .market { --card-min: 0px; --card-w: min(clamp(60px, 14.5cqb, 120px), calc((100cqi - 180px) / 5)); }
 .supply .deck { width: var(--card-w); }
 .supply .nobles, .supply .bank { flex-direction: column; }
@@ -213,8 +203,6 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .seat-summary { display: flex; min-width: 0; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px 14px; }
 .reserve-hand { flex: none; align-self: flex-start; display: flex; align-items: center; gap: 3px; }
 .reserve-hand .cards-row { flex-wrap: nowrap; }
-/* Give the hand a predictable place even when holdings and three reserves
-   won't fit side by side: keep the hand beside the name and totals below. */
 @container (min-width: 22rem) and (max-width: 37rem) {
   .player:has(.reserve-hand) { display: grid; grid-template-columns: auto auto; }
   .player:has(.reserve-hand) .seat-summary { display: contents; }
@@ -231,7 +219,7 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .player.active { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 33%, transparent); }
 .player .title { display: grid; grid-template-columns: auto auto; align-items: baseline; column-gap: 8px; }
 .player .seat-badges { grid-column: 1 / -1; display: grid; justify-items: start; gap: 2px; white-space: nowrap; }
-/* Keep the badge's space when the turn passes so the hand doesn't rewrap. */
+/* Keep the badge's space so the hand doesn't rewrap. */
 .player:not(.active) .tag.turn { visibility: hidden; }
 .player .name { font-size: 16px; font-weight: 700; }
 .player .prestige { margin-left: auto; font-size: 26px; font-weight: 800; }
@@ -246,15 +234,13 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .ai .thinking { display: flex; align-items: center; gap: 8px; }
 .spinner { width: 14px; height: 14px; border: 2px solid var(--text-muted); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-/* Fixed layout and tabular digits: the panel re-renders every search slice, and nothing may shift when numbers change.
-   The 20px line height holds a coin, so a coin on a clamped choice's second line is not cut off. */
+/* Re-rendered every slice: nothing may shift. */
 .ai table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 20px; margin-top: 6px; table-layout: fixed; }
 .ai td, .ai th { text-align: left; padding: 2px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .ai .n { text-align: right; font-variant-numeric: tabular-nums; }
 .ai col.c-visits { width: calc(7ch + 8px); }
 .ai col.c-share { width: calc(5ch + 8px); }
 .ai col.c-win { width: calc(7ch + 8px); }
-/* Every row holds two lines whatever its text, so rows reordering between slices never changes their heights. */
 .ai td.choice > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; height: 2lh; }
 .ai tr.selected td { color: var(--ok); }
 .ai .live-head { margin-top: 6px; font-weight: 600; }
@@ -294,8 +280,6 @@ body.table-view .table-host { display: block; position: relative; min-height: 36
 .log li .reaction.good { color: var(--ok); }
 .log li .reaction.even { color: var(--text-muted); }
 
-/* The card menu: a card's complete moves, played when chosen. Buying names each legal payment in coins; reserving shows
-   the gold it earns. It touches the card, so a pointer resting on the card reaches it without leaving both. */
 .menu {
   position: absolute; z-index: 30; background: var(--ink-2); border: 1px solid var(--accent); border-radius: 8px; padding: 6px;
   display: flex; flex-direction: column; gap: 4px; min-width: 150px; box-shadow: 0 6px 20px var(--shadow);
@@ -329,7 +313,6 @@ dialog .error:empty { display: none; }
 
 .result { font-weight: 700; font-size: 15px; }
 
-/* Views: the start screen (default), the board and the About page; the body names the shown one. */
 body:not([data-view="start"]) .view-start,
 body:not([data-view="about"]) .view-about,
 body:not([data-view="play"]) :is(.topbar, .turn-banner, .seedbar, .layout) { display: none; }
@@ -384,9 +367,7 @@ body.dealing :is(.topbar button, .pill, .clock, .turn-banner, .seedbar, .layout)
 .staged .flow .skip { stroke-dasharray: 6 5; }
 .staged .arrow-head { fill: var(--text-muted); }
 
-/* Narrow screens (phones, portrait tablets): one scrolling column in play order — table, composer, model and log. The
-   market sizes its cards from the column width instead of the viewport height, and the composer stays pinned to the
-   bottom of the screen so a decision can be confirmed without scrolling back. */
+/* Narrow screens: one column, composer pinned to the bottom. */
 @media (max-width: 900px) {
   html, body { height: auto; }
   .topbar { flex-wrap: nowrap; gap: 6px; padding: 6px 8px; white-space: nowrap; }
@@ -397,7 +378,6 @@ body.dealing :is(.topbar button, .pill, .clock, .turn-banner, .seedbar, .layout)
   .about-hero h1 { font-size: 36px; }
   .spec th, .spec td { display: block; width: auto; padding: 6px 0; }
   .spec th { border-bottom: 0; padding-top: 12px; }
-  /* The turn banner already shows match status. Keep only available actions in the header. */
   .topbar #status, .topbar #btn-start:disabled, .topbar #btn-pause:disabled { display: none; }
   .topbar .spacer { min-width: 0; }
   .turn-banner { position: sticky; top: 0; z-index: 25; padding: 7px 10px; font-size: 14px; }
@@ -430,12 +410,9 @@ body.dealing :is(.topbar button, .pill, .clock, .turn-banner, .seedbar, .layout)
   .log-panel { min-height: 0; }
   .log { max-height: 50vh; }
   .exports { flex-wrap: wrap; }
-  /* One column: the view sizes the table's height from its width. */
   body.table-view .table-host { flex: none; min-height: 0; }
   button, .button { min-height: 32px; }
 }
-/* On narrow faces the price gets the full left edge. Keep points and the
-   bonus together on the right, outside even a four-colour price stack. */
 @container (max-width: 65px) {
   .card .head { flex-direction: column-reverse; align-items: flex-end; gap: 2px; }
   .card .cost { top: 3px; }

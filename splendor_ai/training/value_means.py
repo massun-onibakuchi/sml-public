@@ -1,7 +1,4 @@
-"""Mean side-to-move value of a learner checkpoint over prepared training rows.
-
-A fixed row set distinguishes value-head drift from changes in replay composition.
-"""
+"""Mean side-to-move value of a checkpoint over fixed rows: drift, not replay composition."""
 
 from __future__ import annotations
 
@@ -21,7 +18,6 @@ _ValueReader = Callable[[Mapping[str, torch.Tensor], int], torch.Tensor]
 
 @torch.inference_mode()
 def checkpoint_actor_values(checkpoint: LearnerCheckpoint, device: str) -> _ValueReader:
-    """Freeze a reader for the diagnostic's entire bank and replay window."""
     model = checkpoint.model()
     if isinstance(model, NnuePolicyValueModel):
         value = model.value.to(device).eval()
@@ -46,7 +42,7 @@ def checkpoint_actor_values(checkpoint: LearnerCheckpoint, device: str) -> _Valu
 
 
 def main_decision_rows(cache: PreparedCache, source_index: int) -> np.ndarray:
-    """Training rows of one source at MAIN decisions with more than one candidate."""
+    """MAIN decisions with more than one candidate."""
     rows = cache.rows("train")
     rows = rows[cache.row_values("source_index", rows) == source_index]
     return rows[cache.main_mask(rows) & (cache.candidate_counts(rows) > 1)]
@@ -56,7 +52,7 @@ def main_decision_rows(cache: PreparedCache, source_index: int) -> np.ndarray:
 def mean_actor_value(
     values: _ValueReader, cache: PreparedCache, rows: np.ndarray, device: str | torch.device,
 ) -> float:
-    """Mean expected utility of the acting seat. Reduce on-device before transferring."""
+    """Reduced on device before transfer."""
     if not len(rows):
         raise ValueError("mean value needs at least one row")
     total = torch.zeros((), device=device)

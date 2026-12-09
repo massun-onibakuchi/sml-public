@@ -43,22 +43,21 @@ cdef extern from *:
 
 
 def _validate_time_control(str kind, allowance_ms):
-    """Raise unless `kind` and one allowance per seat or player make a native time control."""
+    """`allowance_ms`: one per seat or player."""
     _time_control(kind, allowance_ms)
 
 
 cdef TimeAllocation _time_allocation(object allocation) except *:
-    """The native time allocation of its resolved JSON form (`parse_time_allocation`)."""
     return sml_time_allocation(_json_text(allocation))
 
 
 def _resolve_time_allocation(object raw):
-    """The canonical resolved time allocation: null is the native default."""
+    """Null is the native default."""
     return _json.loads(sml_resolve_time_allocation(_json_text(raw)))
 
 
 cdef SimulatedTime _simulated_time(simulated):
-    """Native simulated time from its resolved per-work costs in microseconds."""
+    """From per-work costs in microseconds."""
     cdef SimulatedTime native
     native.simulation_ms = simulated["simulation_microseconds"] / 1000.0
     native.evaluation_ms = simulated["evaluation_microseconds"] / 1000.0
@@ -68,5 +67,4 @@ cdef SimulatedTime _simulated_time(simulated):
 
 
 def _validate_simulated_time(simulated):
-    """Raise unless resolved simulated-time costs make native simulated time."""
     _simulated_time(simulated)

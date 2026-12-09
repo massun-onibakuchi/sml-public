@@ -1,4 +1,4 @@
-"""Row-weighted evaluation totals, retained on the device until epoch completion."""
+"""Row-weighted evaluation totals, kept on device until epoch end."""
 
 from __future__ import annotations
 
@@ -9,12 +9,8 @@ from torch import Tensor
 
 
 class EvaluationTotals:
-    """Overall, source and phase means with no batch-time host reads.
-
-    Fixed-size index reductions avoid boolean indexing's dynamic output shape. PyTorch
-    supplies deterministic CUDA index_add when the evaluation trainer enables it.
-    In-place FP32 sums stay FP32 under autocast; counts remain exact int64 values.
-    """
+    """Overall, source and phase means; fixed-size index_add (deterministic on CUDA), FP32
+    sums, exact int64 counts, no batch-time host reads."""
 
     def __init__(self, source_count: int) -> None:
         self._groups = ("", *(f"source_{i}/" for i in range(source_count)), "main/", "cleanup/")
@@ -43,7 +39,7 @@ class EvaluationTotals:
         if self._sums is None:
             return {}
         means = self._sums / self._counts.clamp_min(1).unsqueeze(1)
-        # One device-to-host transfer for values and presence; absent groups emit no keys.
+        # One host transfer; absent groups emit no keys.
         packed = torch.cat((means, (self._counts > 0).unsqueeze(1)), dim=1).cpu().tolist()
         return {
             f"{split}/{group}{name}": value

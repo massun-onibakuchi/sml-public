@@ -1,13 +1,8 @@
-"""Which decision rows a training cache holds, decided before feature extraction.
-
-Composition admits paired groups, assigns them to splits, guards holdouts against
-start-address leakage, and applies `sml-cache-sampling-v1`, all from episode tables and
-identity columns. The cache materializes the plan it returns.
+"""Training-cache row selection from episode tables and identity columns, before feature extraction.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +11,9 @@ from typing import Any
 import numpy as np
 import pyarrow.compute as pc
 
+from splendor_ai.artifacts.envelope import open_manifest
 from splendor_ai.artifacts.identity import canonical_json_bytes
+from splendor_ai.bindings import PLAYER_COUNT
 from splendor_ai.sources.payload import decision_columns
 from splendor_ai.preparation.sampling import select_retained_rows
 from splendor_ai.sources.self_play import (
@@ -34,9 +31,8 @@ from splendor_ai.sources.supervised import (
 PVSource = SupervisedSource | SelfPlaySource
 
 EPISODE_ELIGIBILITY = "target_score_equal_turns"
-# A group is the seat-swapped orientations of one start (PV source data). The pairing is
-# the source contract, not the seat count.
-ORIENTATIONS_PER_GROUP = 2
+# A group: one start's seat-rotated orientations, one per seat.
+ORIENTATIONS_PER_GROUP = PLAYER_COUNT
 
 _PLANNING_DTYPES = {
     "group_id": np.dtype("int64"),
@@ -47,8 +43,7 @@ _PLANNING_DTYPES = {
 
 
 def open_pv_source(path: str | Path) -> PVSource:
-    root = Path(path).absolute()
-    manifest = json.loads((root / "manifest.json").read_bytes())
+    root, manifest = open_manifest(path, "preparation source")
     contract = (
         manifest.get("artifact_contract") if isinstance(manifest, Mapping) else None
     )
@@ -84,11 +79,7 @@ def validate_composition(sources: Sequence[PVSource]) -> None:
 def _episode_grid(
     source: PVSource, field: str, dtype: np.dtype, *, null_sentinel: int | None = None
 ) -> np.ndarray:
-    """Dense `(group_count, ORIENTATIONS_PER_GROUP)` `field` values.
-
-    Every (group_id, orientation) pair must have exactly one episode row.
-    `null_sentinel`, when given, stands for a null field value.
-    """
+    """One `field` per (group, orientation); `null_sentinel` stands for null."""
     table = source.episodes.select(["group_id", "orientation", field]).combine_chunks()
     group_id = np.asarray(table["group_id"].to_numpy(zero_copy_only=False))
     orientation = np.asarray(table["orientation"].to_numpy(zero_copy_only=False))
@@ -110,26 +101,17 @@ def _episode_grid(
 
 
 def eligible_group_mask(source: PVSource) -> np.ndarray:
-    """Admissible groups: every orientation ends by target score, none by the cap.
-
-    Group-level, so sampling and training never see a group whose seat-swapped twin
-    was capped.
-    """
+    """Every orientation ends by target score, none by the cap."""
     reasons = _episode_grid(source, "terminal_reason", np.dtype("uint8"))
     return np.all(reasons == 0, axis=1)
 
 
 def _planning_columns(source: PVSource) -> dict[str, np.ndarray]:
-    """The identity columns admission, splitting and sampling decide from."""
     return decision_columns(source.decision_parts, _PLANNING_DTYPES)
 
 
-def admitted_rows(source: PVSource, group_id: np.ndarray) -> np.ndarray:
-    """Rows a fit may train on: those of admissible groups that carry a full target.
-
-    A playout-capped self-play source records its fast searches for trajectory facts;
-    only full-search rows teach a policy or value. Every row of an uncapped source is one.
-    """
+def _admitted_rows(source: PVSource, group_id: np.ndarray) -> np.ndarray:
+    """Admissible groups' full-search rows; a capped source's fast searches teach nothing."""
     admitted = eligible_group_mask(source)[group_id]
     if isinstance(source, SelfPlaySource) and source.playout_capped:
         full = decision_columns(source.decision_parts, {"full_search": np.dtype("bool")})
@@ -137,41 +119,33 @@ def admitted_rows(source: PVSource, group_id: np.ndarray) -> np.ndarray:
     return admitted
 
 
-def _assign(source: PVSource, split: Mapping[str, Any]) -> SourceSplit:
-    """Each group's split code, from its orientation-0 start coordinate."""
+def _assign(source: PVSource, split: Mapping[str, Any]) -> _SourceSplit:
     starts = _episode_grid(source, "start_coordinate", np.dtype("uint64"))
     codes = assign_groups(
         split, source.manifest["payload_sha256"], source.manifest["start_source"], starts[:, 0]
     )
-    return SourceSplit(codes, starts)
+    return _SourceSplit(codes, starts)
 
 
 @dataclass(frozen=True)
-class SourceSplit:
-    """One source's split assignment: a code per group, and every (group,
-    orientation)'s start coordinate."""
+class _SourceSplit:
 
     group_codes: np.ndarray
     start_coordinates: np.ndarray
 
 
 def _validate_split_provenance(
-    sources: Sequence[PVSource], splits: Sequence[SourceSplit]
+    sources: Sequence[PVSource], splits: Sequence[_SourceSplit]
 ) -> None:
-    """Hard-fail when one start address reaches two splits.
-
-    An explicit payload route assigns a split without reading a coordinate, so two
-    differently routed sources over the same start states would otherwise train on
-    holdout games. A coordinate names a game only within its own start source, so
-    addresses are compared per start source.
+    """Fail when one start address reaches two splits: payload routes ignore coordinates. Compared
+    per start source.
     """
-    by_start_source: dict[bytes, list[SourceSplit]] = {}
+    by_start_source: dict[bytes, list[_SourceSplit]] = {}
     for source, assignment in zip(sources, splits, strict=True):
         address = canonical_json_bytes(source.manifest["start_source"])
         by_start_source.setdefault(address, []).append(assignment)
     for assignments in by_start_source.values():
-        # Assignment is a function of the address, so one source cannot route
-        # one coordinate to two splits by itself.
+        # Assignment is a function of the address.
         if len(assignments) < 2:
             continue
         coordinates = np.concatenate([item.start_coordinates[:, 0] for item in assignments])
@@ -185,8 +159,7 @@ def _validate_split_provenance(
 
 def split_sources(
     sources: Sequence[PVSource], split: Mapping[str, Any]
-) -> list[SourceSplit]:
-    """Assign every group to a split, refusing a start address in two splits."""
+) -> list[_SourceSplit]:
     splits = [_assign(source, split) for source in sources]
     _validate_split_provenance(sources, splits)
     return splits
@@ -196,13 +169,13 @@ def source_split_row_count(
     source: PVSource, split: Mapping[str, Any], split_code: int
 ) -> int:
     columns = _planning_columns(source)
-    eligible = admitted_rows(source, columns["group_id"])
+    eligible = _admitted_rows(source, columns["group_id"])
     codes = _assign(source, split).group_codes[columns["group_id"]]
     return int(np.count_nonzero(eligible & (codes == split_code)))
 
 
 def enabled_splits(split: Mapping[str, Any]) -> list[bool]:
-    """A split is enabled by positive weight, or by some source being routed to it."""
+    """Enabled by positive weight or a source routed to it."""
     weights = (split["train_weight"], split["validation_weight"], split["test_weight"])
     routed = {route["split"] for route in split.get("routes", [])}
     return [weight > 0 or name in routed for weight, name in zip(weights, SPLIT_NAMES)]
@@ -210,14 +183,8 @@ def enabled_splits(split: Mapping[str, Any]) -> list[bool]:
 
 @dataclass(frozen=True)
 class SourcePlan:
-    """The decision rows of one source a cache holds, with what labels them.
-
-    `admitted` and `retain` address every decision row of the source in payload
-    order, so extraction can mask each streamed batch by its own slice of them.
-    `admitted` marks the rows a fit may train on, which the source's feature segment
-    holds; `retain` marks the subset sampling keeps for one preparation, with
-    `group_id` and `orientation` per retained row. Winner seats are `-1` for a game
-    without a winner.
+    """`admitted`/`retain` span all decision rows in payload order; `group_id`/`orientation` are per
+    retained row; winner seat `-1`: no winner.
     """
 
     admitted: np.ndarray
@@ -226,7 +193,7 @@ class SourcePlan:
     group_id: np.ndarray
     orientation: np.ndarray
     row_count: int
-    split: SourceSplit
+    split: _SourceSplit
     winner_seats: np.ndarray
 
 
@@ -235,12 +202,8 @@ def _validate_sampling_postconditions(
     plans: Sequence[SourcePlan],
     sampling: Mapping[str, Any] | None,
 ) -> None:
-    """Hard-fail if a train row_budget retained more than 60% of any game's rows.
-
-    `select_retained_rows`'s construction already guarantees every other
-    sml-cache-sampling-v1 postcondition (group_quota realised exactly, row_budget
-    realised exactly, at least one row retained per admitted game); this per-game
-    cap is the one postcondition independent of that construction.
+    """Fail if a train row_budget kept over 60% of a game's rows; other postconditions hold by
+    construction.
     """
     if sampling is None:
         return
@@ -267,19 +230,15 @@ def _validate_sampling_postconditions(
 
 def plan_sources(
     sources: Sequence[PVSource],
-    splits: Sequence[SourceSplit],
+    splits: Sequence[_SourceSplit],
     sampling: Mapping[str, Any] | None,
 ) -> list[SourcePlan]:
-    """Decide admission and sml-cache-sampling-v1 retention from identity columns.
-
-    Planning reads four decision columns; the payload columns feature extraction
-    needs are streamed afterwards, so no whole decision table is ever live.
-    Sampling pools each split's admissible rows across sources in canonical
-    source order, which is the order `select_retained_rows` is defined over.
+    """Admission and retention from four identity columns; sampling pools each split across sources
+    in canonical order.
     """
     columns = [_planning_columns(source) for source in sources]
     eligible = [
-        admitted_rows(source, column["group_id"])
+        _admitted_rows(source, column["group_id"])
         for source, column in zip(sources, columns, strict=True)
     ]
     retain = [mask.copy() for mask in eligible]
@@ -355,8 +314,6 @@ __all__ = [
     "ORIENTATIONS_PER_GROUP",
     "PVSource",
     "SourcePlan",
-    "SourceSplit",
-    "admitted_rows",
     "eligible_group_mask",
     "enabled_splits",
     "open_pv_source",

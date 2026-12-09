@@ -1,5 +1,3 @@
-# Isolated research executable. There is deliberately no reduced-precision switch
-# in the installed inference library. Keep the provider's cache identity derivation.
 cmake_minimum_required(VERSION 3.20)
 project(eat_precision_probe LANGUAGES C CXX)
 if(NOT DEFINED cppsml)

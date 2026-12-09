@@ -1,3 +1,3 @@
-"""The NNUE model family: configuration, float networks, published actors and their export."""
+"""NNUE model family."""
 
 __all__: list[str] = []

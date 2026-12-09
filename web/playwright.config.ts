@@ -1,7 +1,5 @@
-// Browser E2E over the built site (web/dist), served with the production headers.
-// Prepare with `npm run e2e:prepare` (trained actors + engine and site build).
-//   npx playwright test                       every project available on this host
-//   npx playwright test --project=firefox     one browser
+// Browser E2E over web/dist with production headers; prepare with `npm run e2e:prepare`.
+//   npx playwright test --project=firefox
 
 import { defineConfig, devices } from "@playwright/test";
 
@@ -25,7 +23,7 @@ export default defineConfig({
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },
     { name: "firefox", use: { ...devices["Desktop Firefox"] } },
     { name: "webkit", use: { ...devices["Desktop Safari"] } },
-    // Edge is Chromium with its own build: run where the msedge channel is installed.
+    // Runs where the msedge channel is installed.
     { name: "msedge", use: { ...devices["Desktop Edge"], channel: "msedge" } },
     { name: "android", use: { ...devices["Pixel 7"] } },
     { name: "ios", use: { ...devices["iPhone 15"] } },

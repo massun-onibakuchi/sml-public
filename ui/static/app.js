@@ -1,10 +1,6 @@
 "use strict";
 
-// Board client for one match between seats of any kind: humans, AI actors, or both. The
-// match owner (the localhost server, or the browser build's worker) owns the game: the
-// client shows one seat's knowledge, composes that seat's decision from the legal choices
-// it receives and submits the exact key. `transport.js` supplies `api` and `exportLog`;
-// `table.js` draws the table.
+// Board client: the match owner owns the game; the client composes exact legal keys.
 
 const COLORS = ["white", "blue", "green", "red", "black", "gold"];
 const GOLD = 5;
@@ -12,18 +8,16 @@ const $ = (id) => document.getElementById(id);
 
 let config = null;
 let quickPending = false;
-let S = null;              // last match state; clock and thinking refresh every poll
-let stateAt = 0;           // performance.now() when S.clock and S.thinking were read
+let S = null;              // clock and thinking refresh every poll
+let stateAt = 0;
 let matchId = null;
-let reviewIndex = null;    // null: live position
+let reviewIndex = null;    // null: live
 let draft = emptyDraft();
 let undoStack = [];
 let draftRevision = null;
-// The selected card or deck: anchors its action menu, or just a private peek.
 let menuTarget = null;
 
-// A draft composes the moves picked piece by piece: a take (with its returns) or a cleanup.
-// A card's moves are complete when chosen, so they are played from its menu, never drafted.
+// A take (with returns) or a cleanup; card moves play from their menu.
 function emptyDraft() {
   return { take: [0, 0, 0, 0, 0, 0], ret: [0, 0, 0, 0, 0, 0], noble: null };
 }
@@ -60,7 +54,6 @@ function toast(message, kind = "error") {
   toast.timer = setTimeout(() => { node.hidden = true; }, 3200);
 }
 
-// Shake a refused node; a table view hears `board-reject` to shake the piece it stands for.
 function shake(node) {
   if (!node) return;
   node.classList.remove("shake");
@@ -94,16 +87,13 @@ function view() {
   return { ...snapshot, live: reviewIndex === null };
 }
 
-// The seat whose knowledge the board shows and whose decisions it composes.
 function viewSeat() { return S.perspective; }
 function isHuman(seat) { return S.seats[seat].kind === "human"; }
 function humanCount() { return S.seats.filter((seat) => seat.kind === "human").length; }
 function seatName(seat) { return isHuman(seat) && humanCount() === 1 ? "You" : S.seats[seat].name; }
-// A seat inside a sentence: "your"/"you" for the only human, otherwise its name.
 function seatPossessive(seat) { return seatName(seat) === "You" ? "your" : `${seatName(seat)}'s`; }
 function seatObject(seat) { return seatName(seat) === "You" ? "you" : seatName(seat); }
-// The seat to show next: the acting human, so players sharing a screen each act from
-// their own knowledge; otherwise the seat shown so far.
+// So players sharing a screen each act from their own view.
 function wantedSeat() {
   if (!S) return null;
   const actor = S.board.current_player;
@@ -116,7 +106,6 @@ function interactive() {
 
 function phase() { return S.board.phase; }
 
-// Why the shown seat cannot act now, or null when it can.
 function blocked() {
   if (!S) return "Create a match first.";
   if (reviewIndex !== null) return "Return to the live position to act.";
@@ -178,8 +167,6 @@ function cleanupNobleSlots() {
   return [...new Set(S.choices.map((choice) => choice.noble_slot).filter((slot) => slot !== null))];
 }
 
-// The noble the cleanup claims: the human's pick, or the only one when every choice
-// claims it (a claimable noble always visits).
 function cleanupNoble() {
   if (draft.noble !== null) return draft.noble;
   const slots = cleanupNobleSlots();
@@ -193,14 +180,11 @@ function cleanupKey() {
   return match ? match.key : null;
 }
 
-// Tokens the draft must give back to finish: the cleanup's required return, or what a take
-// (complete or not) would hold over the 10-token limit.
 function returnNeed() {
   if (phase() === "cleanup") return cleanupNeed();
   return takeExcess(draft.take);
 }
 
-// Tokens the player could still give back, per color: held ones plus a pending take.
 function returnable() {
   const held = heldTokens();
   const taking = phase() === "cleanup" ? COLORS.map(() => 0) : draft.take;
@@ -216,12 +200,10 @@ function resolveDraft() {
     return key ? { key, hint: "Ready: confirm to end your turn." } : { key: null, hint: "That return is not legal.", bad: true };
   }
   if (sum(draft.take) === 0) {
-    // At ten held tokens taking nothing is a legal take (the null move): a pass.
     const pass = sum(draft.ret) === 0 ? takeKey() : null;
     return { key: pass, pass: pass !== null, hint: "Click bank tokens to take them, or click a card to buy or reserve it." };
   }
-  // A take is its net change: whatever was picked and given back, it is ready when that change
-  // is one of the decision's legal takes (one token at 9 is three taken and two given back).
+  // Ready when its net change is legal (one token at 9: three taken, two returned).
   const key = takeKey();
   if (key) return { key, hint: "Ready: confirm to take these tokens." };
   const excess = takeExcess(draft.take);
@@ -240,8 +222,6 @@ function drafting() {
   return sum(draft.take) + sum(draft.ret) > 0 || draft.noble !== null;
 }
 
-// The draft's confirmation: its resolution, the tokens still to give back, and the confirm
-// button's words, which say what is missing until the draft is ready.
 function confirmation() {
   const resolved = resolveDraft();
   const missing = Math.max(0, returnNeed() - sum(draft.ret));
@@ -265,8 +245,7 @@ function pickBankToken(color, node) {
   render();
 }
 
-// Puts one token of the take back in the bank, keeping the returns already chosen: swapping a
-// color of a take over the limit needs no new returns.
+// Keeps returns, so swapping a color needs none new.
 function putBackToken(color, node) {
   if (refuse(node)) return;
   if (phase() !== "main" || draft.take[color] === 0) return reject(node, `No ${COLORS[color]} token is in your take.`);
@@ -277,8 +256,6 @@ function putBackToken(color, node) {
   render();
 }
 
-// Fits the chosen returns to a changed take: a return stays while its token is still held or
-// taken, so a swap keeps them; an emptied take drops them all.
 function fitReturns() {
   const held = heldTokens();
   draft.ret = draft.ret.map((count, color) => (sum(draft.take) ? Math.min(count, held[color] + draft.take[color]) : 0));
@@ -296,7 +273,6 @@ function pickReturnToken(color, node) {
   render();
 }
 
-// Keeps one token the draft was giving back.
 function keepToken(color, node) {
   if (refuse(node)) return;
   if (draft.ret[color] === 0) return reject(node, `No ${COLORS[color]} token is being given back.`);
@@ -317,11 +293,8 @@ function pickNoble(slot, node) {
 
 // The card menu -------------------------------------------------------------------
 //
-// A card's moves, each complete: buying it with each of its legal payments, or reserving
-// it. Clicking a card opens its menu; choosing a move plays it at once. The menu stays until
-// a choice, another click on the card, an outside click or Escape.
+// Each row is a complete move, played at once.
 
-// The words of a token vector: "2 blue, 1 gold".
 const tokenWords = (counts) => counts.map((count, color) => (count ? `${count} ${COLORS[color]}` : "")).filter(Boolean).join(", ");
 
 function openCardMenu(source, slot, node, privatePeek = false) {
@@ -350,7 +323,6 @@ function openCardMenu(source, slot, node, privatePeek = false) {
     : reserved >= 3 ? "You already hold three reserved cards."
     : source === "deck" ? "That deck is empty." : "Not a legal reservation.";
   const gold = reserve && reserve.delta[GOLD] > 0;
-  // Hovering or focusing a payment shows what it spends: a table view lifts those chips.
   const preview = (payment) => () => node.dispatchEvent(new CustomEvent("board-preview", { bubbles: true, detail: payment }));
   const buyButton = (choice, index) => {
     const paid = tokenWords(choice.payment);
@@ -378,8 +350,6 @@ function openCardMenu(source, slot, node, privatePeek = false) {
     reserve ? "" : el("div", { class: "why" }, reserveWhy),
   );
   menu.hidden = false;
-  // Beside the card: to its right, or its left where the right has no room, kept inside the
-  // viewport (a narrow screen puts it over the card).
   const box = node.getBoundingClientRect();
   const width = menu.offsetWidth;
   const height = menu.offsetHeight;
@@ -412,7 +382,6 @@ function cancelDraft() {
   render();
 }
 
-// Plays a complete move; whatever was drafted is dropped.
 async function play(key) {
   const revision = S.revision;
   resetDraft();
@@ -430,10 +399,7 @@ function pips(cost, colors = COLORS) {
   return cost.map((count, color) => count ? el("span", { class: `pip c-${colors[color]}` }, count) : null);
 }
 
-// A move's log text with its colors drawn: "2 blue" becomes a blue coin showing 2 and
-// "green card" a green card mark. The text itself is the logged contract; only its display
-// changes, and each mark keeps the words as its tooltip and accessible name.
-// "tier-2 black card" is a card: a count never follows a hyphen.
+// Marks keep the words as tooltip and accessible name.
 const COLOR_WORDS = /(?<![-\d])(\d+) (white|blue|green|red|black|gold)\b|\b(white|blue|green|red|black) card\b/g;
 function richText(text) {
   const parts = [];
@@ -441,7 +407,6 @@ function richText(text) {
   for (const match of text.matchAll(COLOR_WORDS)) {
     const between = text.slice(last, match.index);
     const [words, count, coin, card] = match;
-    // Coins in one list read as a row: drop the comma between two of them.
     parts.push(count && between === ", " && parts.length && parts[parts.length - 1].classList?.contains("coin") ? " " : between);
     parts.push(count
       ? el("span", { class: `pip coin c-${coin}`, title: words, "aria-label": words }, count)
@@ -486,16 +451,14 @@ function renderHeader() {
   $("seedbar").replaceChildren(
     "seed ", el("code", { "data-testid": "seed" }, s.seed),
     " · setup ", el("code", {}, s.setup_seed), " · episode ", el("code", {}, s.episode_seed),
-    ` · ${players.join(" vs ")} · search ${searchSummary(S.conditions.search)}`,
+    ` · ${players.join(" vs ")} · search ${searchSummary(S.conditions.operators)}`,
     ` · ${timeControlText(s.time_control)}`,
     s.show_analysis ? " · analysis shown" : "",
     ` · pauses ${S.pauses}`,
   );
 }
 
-// Whose turn it is, as a banner that stays in view: the player's turn stands out, the
-// AI's shows it working, so a glance tells whether the board is waiting for you. An
-// unchanged banner is left alone so its spinner keeps turning across polls.
+// Unchanged banners keep their spinner turning.
 function renderTurn(kind, text, ply = "") {
   const node = $("turn");
   const key = `${kind}\n${text}\n${ply}`;
@@ -525,19 +488,15 @@ function resultText({ winners, reason, final_prestige, timed_out_seat }) {
   return `Game over — ${outcome} (${scores})`;
 }
 
-// How a match keeps time, in the player's words.
 function timeControlText(control) {
   return control.kind === "bank"
     ? `tournament clock: ${fmtClock(control.seconds * 1000)} each, nothing added per move`
     : `humans ${control.human_seconds} s, AI ${control.agent_seconds} s per turn, timeout ${control.timeout}`;
 }
 
-// The running clock: the mover's time left in this turn, or every player's bank under a
-// tournament clock. Only the actor's time runs between polls.
 function renderClock() {
   const node = $("clock");
   const bank = S && S.clock.kind === "bank";
-  // A per-turn clock shows a turn only once the match has one.
   if (!S || S.result || (!bank && (S.status === "ready" || S.clock.actor === null))) {
     node.textContent = "--:--"; node.className = "clock"; node.title = ""; return;
   }
@@ -558,7 +517,7 @@ function renderClock() {
   const remaining = left(clock.actor);
   const text = remaining >= 0 ? fmtClock(remaining) : `+${fmtClock(-remaining)}`;
   if (clock.actor !== viewSeat() || !isHuman(clock.actor)) {
-    node.textContent = text; // The turn banner already names the mover.
+    node.textContent = text;
     node.className = "clock";
     node.title = `Time left in ${seatName(clock.actor)}'s turn`;
     return;
@@ -608,8 +567,6 @@ function renderComposer() {
   const resolved = confirmation();
   const parts = [el("strong", {}, phase() === "cleanup" ? "Clean up your turn" : "Your action")];
   const summary = [];
-  // Each pip of the draft undoes one of its tokens: a taken one goes back to the bank, one
-  // being given back is kept.
   const undoPips = (counts, undoOne, label, testid) => counts.map((count, color) => count ? el("button", {
     type: "button", class: `pip draft-pip c-${COLORS[color]}`, title: `${label} ${COLORS[color]}`,
     "aria-label": `${label} ${COLORS[color]}`, "data-testid": `${testid}-${COLORS[color]}`,
@@ -618,8 +575,6 @@ function renderComposer() {
   if (sum(draft.take)) summary.push(el("span", {}, "Take "), ...undoPips(draft.take, putBackToken, "Put back a taken", "draft-take"));
   if (sum(draft.ret)) summary.push(el("span", {}, " Return "), ...undoPips(draft.ret, keepToken, "Keep a returned", "draft-return"));
   if (draft.noble !== null) summary.push(el("span", {}, ` Noble #${S.board.noble_ids[draft.noble]}`));
-  // The token count the move would leave, shown as soon as tokens are picked so the
-  // 10-token limit is visible before it bites.
   const held = sum(heldTokens());
   const after = held + (phase() === "cleanup" ? 0 : sum(draft.take)) - sum(draft.ret);
   const counting = phase() === "cleanup" ? cleanupNeed() > 0 : sum(draft.take) > 0;
@@ -627,7 +582,6 @@ function renderComposer() {
     ? el("span", { class: `token-count ${after > 10 ? "over" : ""}`, "data-testid": "token-count" },
       "Your tokens ", after === held ? `${held}` : `${held} → ${after}`, " / 10")
     : null;
-  // Giving tokens back happens here, beside the move, rather than only on the player panel.
   const need = returnNeed();
   const { missing } = resolved;
   const returns = need > 0
@@ -646,8 +600,7 @@ function renderComposer() {
     ...parts,
     el("div", { class: "row", "data-testid": "draft" }, ...summary, counter ?? ""),
     returns ?? "",
-    // The picker and the Confirm label say what to do; the hint would only repeat them,
-    // except to flag an illegal return.
+    // The hint only flags an illegal return.
     returns && !resolved.bad ? "" : el("div", { class: `hint ${resolved.bad ? "bad" : resolved.key ? "good" : ""}`, "data-testid": "hint" }, resolved.hint),
     el("div", { class: "row" },
       el("button", { class: "primary", disabled: !resolved.key, onclick: confirmDraft, "data-testid": "btn-confirm" }, resolved.label),
@@ -656,11 +609,14 @@ function renderComposer() {
   );
 }
 
-// The model's search: the monitor's PUCT settings, budgeted by its clock instead of a
-// simulation count, keeping its tree from decision to decision. A developer detail, shown
-// in the seed bar and the dialog's Advanced section, never in the AI panel.
-function searchSummary(search) {
-  return `${search.contract}, c_puct ${search.c_puct}, tree reused`;
+// Developer detail, kept out of the AI panel: each model family's search and belief.
+function searchSummary(operators) {
+  const family = (name, { search, belief }) => [
+    `${name} ${search.contract}, c_puct ${search.c_puct}`,
+    belief && "concealed-card belief",
+    search.world_leaves && `${search.world_leaves}-card world leaves`,
+  ].filter(Boolean).join(", ");
+  return `${family("EAT", operators.eat)}; ${family("NNUE", operators.nnue)}; tree reused`;
 }
 
 function renderAi() {
@@ -709,20 +665,22 @@ function renderAi() {
   node.replaceChildren(...parts);
 }
 
-// Each chosen move is numbered by the position it leads to, the same number review
-// shows; forced steps belong to their move's position and carry none. Position 0, the
-// setup, closes the list.
+// Numbered by the position each move leads to.
 function renderLog(reactions) {
   const list = $("log");
   const reviewing = reviewIndex !== null;
   const entries = S ? S.log.filter((step) => !(step.forced && step.phase === "cleanup"
     && !step.choice.returned.some(Boolean) && step.choice.noble === null)) : [];
   const position = (index, text) => el("span", { class: "position" }, text ?? `${index}.`);
+  // A visible agent step with a null report had no search (deadline fallback or hidden-analysis
+  // export).
+  const reportsVisible = S && (S.settings.show_analysis || S.status === "finished");
   const items = entries.toReversed().map((step) => {
     const meta = [];
     if (step.forced) meta.push("forced");
     if (step.elapsed_ms !== null) meta.push(`${(step.elapsed_ms / 1000).toFixed(1)} s`);
     if (step.overtime) meta.push("over time");
+    if (reportsVisible && !step.forced && !isHuman(step.actor) && step.search === null) meta.push("no search report");
     const current = reviewing && !step.forced && step.history_index === reviewIndex;
     return el("li", {
       class: `${step.overtime ? "over" : ""} ${reviewing && step.history_index > reviewIndex ? "future" : ""} ${current ? "current" : ""}`,
@@ -779,8 +737,7 @@ function step(delta) {
 
 // Server sync ------------------------------------------------------------------
 
-// One state request at a time, so responses apply in order; a poll asked for meanwhile
-// runs right after the one in flight, and its callers wait for it.
+// One state request at a time; queued callers wait.
 let polling = null;
 let pollQueued = false;
 
@@ -800,7 +757,6 @@ async function pollOnce() {
   let value;
   const seat = wantedSeat();
   try {
-    // A changed perspective needs the whole state, not only the moving parts.
     const since = S && seat === S.perspective ? S.version : "";
     const query = matchId === null ? "" : `?match=${matchId}&since=${since}${seat === null ? "" : `&seat=${seat}`}`;
     value = await api(`/api/state${query}`);
@@ -825,10 +781,8 @@ async function pollOnce() {
     if (S.revision !== draftRevision) { resetDraft(); draftRevision = S.revision; }
     if (!reviewAllowed()) reviewIndex = null;
     render();
-    // The turn passed to another human sharing the board: show that seat next.
     if (wantedSeat() !== S.perspective) pollQueued = true;
   } else {
-    // Unchanged since the last full state: only the clock and the agents' thinking moved.
     S = { ...S, clock: value.clock, thinking: value.thinking };
     renderClock();
     renderAi();
@@ -843,7 +797,6 @@ function randomSeed() {
   return ((BigInt(words[0]) << 32n) | BigInt(words[1])).toString();
 }
 
-// A seat's choice in the dialog: `human`, or `agent:<actor label>`.
 function seatValue(seat) { return seat.kind === "human" ? "human" : `agent:${seat.actor.label}`; }
 
 function openSettings() {
@@ -856,7 +809,6 @@ function openSettings() {
           actor.label));
       }
     }
-    // A human against the last offered actor by default.
     selects[0].value = "human";
     selects[1].value = `agent:${config.actors[config.actors.length - 1].label}`;
   }
@@ -878,12 +830,20 @@ function openSettings() {
   showClockFields();
   $("set-seed").value = randomSeed();
   loadArchive();
-  $("set-search").textContent = `Search: ${searchSummary(config.conditions.search)} · max ${config.max_game_plies} plies`;
+  $("set-search").textContent = `Search: ${searchSummary(config.conditions.operators)} · max ${config.max_game_plies} plies`;
   $("set-error").textContent = "";
   $("settings").showModal();
 }
 
-// The dialog's seats as match settings; every AI ponders or none does.
+// A surface may change the default AI seat (browser play's processor choice): reload the
+// config and move a still-default second seat along.
+window.addEventListener("board-config", async () => {
+  const previous = `agent:${config.actors[config.actors.length - 1].label}`;
+  config = await api("/api/config");
+  const second = document.querySelectorAll(".seat-choice")[1];
+  if (second?.value === previous) second.value = `agent:${config.actors[config.actors.length - 1].label}`;
+});
+
 function chosenSeats() {
   const ponder = $("set-ponder").checked;
   return [...document.querySelectorAll(".seat-choice")].map((select) => select.value === "human"
@@ -891,7 +851,7 @@ function chosenSeats() {
     : { kind: "agent", actor: select.value.slice("agent:".length), ponder });
 }
 
-// The chosen time control's fields; the other's are hidden and left out of validation.
+// Disabled so validation skips them.
 function showClockFields() {
   const bank = document.querySelector("input[name=clock]:checked").value === "bank";
   for (const [id, shown] of [["set-turn-fields", !bank], ["set-bank-fields", bank]]) {
@@ -912,7 +872,6 @@ function chosenTimeControl() {
   };
 }
 
-// A new match replaces the owner's current one; the board follows it from its first state.
 async function newMatch(settings) {
   await api("/api/match", settings);
   matchId = null;
@@ -967,7 +926,7 @@ async function quickGame(configReady) {
   try {
     await configReady;
     await newMatch(quickSettings());
-    // Leaving the table during setup must not start a turn clock off-screen.
+    // Leaving during setup must not start an off-screen turn clock.
     if (currentView() === "play") await command("/api/start");
   } catch (error) {
     $("start-error").textContent = error.message;
@@ -982,8 +941,6 @@ async function quickGame(configReady) {
   }
 }
 
-// Views: the start screen (default), the board and the About page, addressed by the URL
-// hash so each has a link and the browser's Back returns to the previous one.
 const VIEWS = ["start", "play", "about"];
 
 function currentView() {
@@ -999,7 +956,6 @@ function showView() {
     closeMenu();
     if ($("settings").open) $("settings").close();
   } else if (!S && !quickPending) {
-    // An empty board has nothing to show until a match is created.
     openSettings();
   } else {
     render();
@@ -1014,28 +970,22 @@ function go(view) {
   showView();
 }
 
-// Leaving the dialog without a match leaves nothing to show on the board.
 function settingsDismissed() {
   if (!S) go("start");
 }
 
 async function copyExport(kind) {
   try {
-    const { text } = await exportLog(kind, viewSeat());
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // The async export can outlive the click's clipboard permission; copy via selection.
-      const area = el("textarea", { style: "position:fixed;opacity:0" }, text);
-      document.body.append(area);
-      area.select();
-      const copied = document.execCommand("copy");
-      area.remove();
-      if (!copied) throw new Error("the browser refused clipboard access");
+    if (!navigator.clipboard?.write || typeof ClipboardItem !== "function") {
+      throw new Error("clipboard access is unavailable");
     }
+    const content = exportLog(kind, viewSeat()).then(({ text }) => new Blob([text], { type: "text/plain" }));
+    // Write within the click gesture.
+    const write = async () => navigator.clipboard.write([new ClipboardItem({ "text/plain": content })]);
+    await Promise.all([content, write()]);
     toast(`Copied the ${kind === "json" ? "JSON" : "text"} log.`, "info");
   } catch (error) {
-    toast(`Copy failed: ${error.message}`);
+    toast(`Copy failed: ${error.message}. Use the ${kind === "json" ? ".json" : ".txt"} download instead.`);
   }
 }
 

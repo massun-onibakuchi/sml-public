@@ -1,10 +1,7 @@
 "use strict";
 
-// The table: nobles, market, decks and bank, and every seat's holdings, as the shown position
-// and the decision being composed present them. The board draws it in 2D unless a build
-// installs a table view (the browser build's 3D table, `table3d.js`). Every view draws the
-// same model and acts only through its `act` callbacks, which run the board's own draft
-// composition in app.js; no view decides legality.
+// The table model. The board draws it in 2D unless a build installs a view (`table3d.js`);
+// views act only through `act` callbacks and never decide legality.
 
 function tableModel(snapshot) {
   const board = snapshot.board;
@@ -12,18 +9,17 @@ function tableModel(snapshot) {
   const acting = live && interactive();
   const main = acting && phase() === "main";
   const nobleSlots = acting && phase() === "cleanup" ? cleanupNobleSlots() : [];
-  // The card whose menu is open.
-  const marked = (source, slot) => menuTarget !== null && menuTarget.source === source && menuTarget.slot === slot;
+  const menuIsOpenFor = (source, slot) => menuTarget !== null && menuTarget.source === source && menuTarget.slot === slot;
   const over = Boolean(board.terminal) || (live && Boolean(S.result));
   const giving = live ? draft.ret : COLORS.map(() => 0);
-  // What buying a card would pay, from its first legal purchase (null when unaffordable).
+  // From the first legal purchase; null when unaffordable.
   const payment = (family, field, slot) => {
     const choice = main ? mainChoices(family).find((item) => item[field] === slot) : undefined;
     return choice ? choice.payment : null;
   };
   const confirming = acting && drafting() ? confirmation() : null;
   return {
-    // The history index shown: views animate one step and jump across several.
+    // Views animate one step and jump across several.
     position: shownHistoryIndex(),
     live,
     acting,
@@ -31,11 +27,9 @@ function tableModel(snapshot) {
     shownSeat: viewSeat(),
     current: over ? null : board.current_player,
     winners: live && S.result ? S.result.winners : [],
-    // Whether an agent is searching now. Read on demand: thinking changes between full states.
-    thinking: () => S !== null && S.thinking.active,
-    // The draft's confirmation once something is drafted, for a view to offer beside the
-    // pieces: whether it is ready, the confirm button's words, the reason it is not ready, and
-    // whether tokens must still go back. Null while nothing is drafted.
+    // Read on demand: thinking changes between full states.
+    thinking: () => S !== null && S.thinking.kind !== null,
+    // Null while nothing is drafted.
     confirm: confirming && {
       ready: confirming.key !== null, label: confirming.label, hint: confirming.hint, returning: confirming.missing > 0,
       act: () => confirmDraft(), cancel: () => cancelDraft(),
@@ -46,12 +40,12 @@ function tableModel(snapshot) {
       act: (node) => pickNoble(slot, node),
     })),
     decks: [1, 2, 3].map((tier) => ({
-      tier, count: board.deck_counts[tier - 1], selected: marked("deck", tier), enabled: main,
+      tier, count: board.deck_counts[tier - 1], selected: menuIsOpenFor("deck", tier), enabled: main,
       act: (node) => openCardMenu("deck", tier, node),
     })),
     market: board.market_card_ids.map((id, slot) => ({
       slot, tier: Math.floor(slot / 4) + 1, card: id === null ? null : config.catalog.cards[id],
-      selected: marked("market", slot),
+      selected: menuIsOpenFor("market", slot),
       payment: payment("buy_visible", "market_slot", slot),
       act: live && id !== null ? (node) => openCardMenu("market", slot, node) : null,
     })),
@@ -63,30 +57,25 @@ function tableModel(snapshot) {
       return {
         color, held: board.bank_tokens[index], count: board.bank_tokens[index] - take, taking: take,
         pickable, blocked: main && !pickable, act: (node) => pickBankToken(index, node),
-        // Puts one of the draft's taken tokens of this color back.
         putBack: (node) => putBackToken(index, node),
       };
     }),
     seats: board.players.map((player, seat) => {
-      // The shown human seat's own hand is the one the board composes with.
       const own = seat === viewSeat() && isHuman(seat);
       return {
         seat, name: seatName(seat), human: isHuman(seat), own,
         active: !over && board.current_player === seat, first: board.starting_player === seat,
         prestige: player.prestige, tokens: player.tokens,
-        // Tokens the draft gives back from this hand, and whether it is choosing them now.
         giving: own ? giving : COLORS.map(() => 0),
         returning: own && acting && returnNeed() > 0,
         giveBack: own ? (color, node) => pickReturnToken(color, node) : null,
-        // Keeps one token of this color the draft was giving back.
         keep: own ? (color, node) => keepToken(color, node) : null,
         bonuses: player.bonuses,
         purchases: snapshot.purchases[seat].map((id) => config.catalog.cards[id]),
         reserves: player.reserves.map((reserve) => {
-          // Only the human owner gets a two-sided blind card; all other viewers
-          // receive a back with no identifying face, even in the near seat.
+          // Only the owner gets a blind card's face.
           const face = reserve.card_id !== null && (own || !reserve.concealed) ? config.catalog.cards[reserve.card_id] : null;
-          const selected = own && marked("reserve", reserve.slot);
+          const selected = own && menuIsOpenFor("reserve", reserve.slot);
           return {
             slot: reserve.slot, tier: reserve.tier, card: face, blind: reserve.concealed, selected,
             payment: own && !reserve.concealed ? payment("buy_reserved", "reserve_slot", reserve.slot) : null,
@@ -102,15 +91,12 @@ function tableModel(snapshot) {
 
 // Table views ------------------------------------------------------------------------
 
-// The installed table view, or null for the 2D table. A view is `{render(model), dispose()}`:
-// `render` follows every board render (null: no match) and `dispose` releases it.
+// `{render(model), dispose()}`, or null for the 2D table.
 let tableView = null;
 const TABLE_2D = ["nobles", "market", "bank", "far-seats", "near-seat"];
 
-// The seam a build's table view uses. The board owns an installed view until it is removed,
-// by the build or by its own failure, and then draws the 2D table again.
+// The board owns an installed view until removed (by the build or its own failure).
 const boardTable = Object.freeze({
-  // Where a view mounts: the board column's table slot.
   host: () => $("table-host"),
   install(view) {
     if (tableView) boardTable.remove(tableView);
@@ -154,7 +140,6 @@ function renderTable(snapshot) {
 
 // The 2D table --------------------------------------------------------------------------
 
-// A blind reserve rests face down, including in its owner's hand.
 function cardNode(card, { mini = false, onclick = null, selected = false, testid = null, tier = null, peek = false } = {}) {
   if (card === null) {
     if (tier !== null) {

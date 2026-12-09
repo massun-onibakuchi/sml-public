@@ -17,8 +17,8 @@ struct ProofNumbers {
     std::uint32_t pn{}, dn{};
 };
 
-// One horizon of one proof query. The directory pays for empty slots; the
-// exact keys and progress records occupy only the populated half. No eviction.
+// One horizon of one proof query; no eviction. Keys and progress occupy only the populated
+// half.
 class ProofTable {
 public:
     struct Entry {
@@ -102,8 +102,8 @@ private:
         if (capacity <= capacity_ || capacity / 2 > std::numeric_limits<std::uint32_t>::max()) {
             throw std::length_error("proof table exceeds its row address space");
         }
-        // Only the first, short page ever moves. Larger tables grow a page at
-        // a time on insertion, rather than copying and briefly owning two arenas.
+        // Only the first short page moves; larger tables grow a page at a time, never copying
+        // arenas.
         if (capacity / 2 <= kPage) {
             auto page = std::make_unique_for_overwrite<Entry[]>(capacity / 2);
             if (pages_.empty()) pages_.push_back(std::move(page));

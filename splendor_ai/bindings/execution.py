@@ -1,4 +1,4 @@
-"""Native execution resources: worker counts and the inference device of native drivers."""
+"""Native worker counts and inference device."""
 
 from __future__ import annotations
 
@@ -7,11 +7,7 @@ from pathlib import Path
 
 
 def _usable_cores() -> int:
-    """Cores this process may run on, counting simultaneous-multithreading siblings once.
-
-    Falls back to the allowed logical CPUs when topology is unreadable, and to the host
-    CPU count only where the affinity mask itself is unavailable.
-    """
+    """SMT siblings counted once; falls back to allowed CPUs, then cpu_count."""
     try:
         allowed = os.sched_getaffinity(0)
     except (AttributeError, OSError):
@@ -26,28 +22,18 @@ def _usable_cores() -> int:
     return len(siblings)
 
 
-# Native self-play and arena run one single-threaded ONNX Run() per worker. On an
-# 8-core/16-thread EPYC 9B14, 16 callers gave 5,400 rows/s against 7,600 for 8, whether
-# or not they shared a session. Prefer physical cores when topology is available; otherwise
-# use the available CPU count. The clamp bounds workers on many-core hosts.
+# One single-threaded ONNX Run() per worker; 8 callers beat 16 on an 8-core EPYC.
 DEFAULT_PARALLEL_WORKERS = min(_usable_cores(), 32)
 
 
 def native_inference_uses_gpu() -> bool:
-    """Whether the native provider resolver selected CUDA or TensorRT."""
     from splendor_ai.bindings.onnx_runtime import execution_info
 
     return execution_info()["resolved_provider"] != "CPUExecutionProvider"
 
 
 def default_parallel_workers(gpu: bool) -> int:
-    """Native self-play and arena workers: `gpu` when some actor they play runs on a GPU
-    provider.
-
-    Prefer physical cores on CPU when topology is available. On a GPU provider each worker
-    owns its sessions, and four workers won the A100 CUDA self-play collection benchmark
-    (more ran smaller batches and regressed).
-    """
+    """On GPU, four workers won the A100 benchmark."""
     if gpu:
         return min(DEFAULT_PARALLEL_WORKERS, 4)
     return DEFAULT_PARALLEL_WORKERS

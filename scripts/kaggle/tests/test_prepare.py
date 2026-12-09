@@ -1,5 +1,3 @@
-"""Staged bundles carry exactly the selected trees' tracked sources and the entry."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -91,10 +89,12 @@ def test_staging_bundles_revision_and_worktree_trees_with_inputs_and_the_entry(
             "entry.py",
             "run.json",
         }
-        read = lambda name: archive.extractfile(name).read()  # noqa: E731
+
+        def read(name):
+            return archive.extractfile(name).read()
+
         assert read("trees/base/splendor_ai/source.py") == b"committed source\n"
         assert read("trees/edit/splendor_ai/source.py") == b"edited source\n"
-        # A revision carries the game at its pinned commit; WORKTREE as it is on disk.
         assert read("trees/base/extern/splendor-game/src/engine.cpp") == b"committed engine\n"
         assert read("trees/edit/extern/splendor-game/src/engine.cpp") == b"edited engine\n"
         assert read("inputs/model/weights/model.onnx") == b"graph"
@@ -134,7 +134,6 @@ def test_native_run_uses_named_kaggle_mounts_without_python_setup(checkout, monk
         mount.mkdir(parents=True)
     shutil.copyfile(stage / "dataset/source.bundle", source / "source.bundle")
     (corpus / "rows.txt").write_text("kaggle dataset\n")
-    # Another file named source.bundle in the same run must not shadow our source tree.
     (generation / "source.bundle").write_text("saved output\n")
     output = tmp_path / "results"
     subprocess.run(
@@ -177,3 +176,26 @@ def test_staging_rejects_symlinked_input_before_publishing(checkout, monkeypatch
         _run(monkeypatch, "--tree", "edit=WORKTREE", "--input", f"model={model}",
              "--entry", str(entry), "--output", str(output))
     assert not output.exists()
+
+
+def test_staging_rejects_entry_arg_under_excluded_tree_path(checkout, monkeypatch, capsys):
+    root, entry, output = checkout
+    with pytest.raises(SystemExit, match="2"):
+        _run(
+            monkeypatch,
+            "--tree", "edit=WORKTREE",
+            "--entry", str(entry),
+            "--entry-arg={tree}/artifacts/experiments/study/run.py",
+            "--output", str(output),
+        )
+    assert "--input NAME=PATH" in capsys.readouterr().err
+    assert not output.exists()
+
+    _run(
+        monkeypatch,
+        "--tree", "edit=WORKTREE",
+        "--entry", str(entry),
+        "--entry-arg={tree}/splendor_ai/source.py",
+        "--output", str(output),
+    )
+    assert output.is_dir()

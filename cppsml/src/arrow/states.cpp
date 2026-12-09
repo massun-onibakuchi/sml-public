@@ -6,7 +6,7 @@
 #include "stream_internal.hpp"
 #include "splendor/detail/episode.hpp"
 #include "splendor/seed.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/common/game.hpp"
 #include "nanoarrow/nanoarrow.h"
 
@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -37,7 +38,7 @@ void require_schema(ArrowArrayStream* stream, SchemaGuard& schema) {
     arrow_internal::configure_start_state_schema(&expected.value);
     if (!arrow_internal::schema_equal(schema.value, expected.value)) {
         throw std::invalid_argument(
-            "start-state Arrow schema does not match sml-start-states-v2");
+            "start-state Arrow schema does not match sml-start-states-v3");
     }
 }
 
@@ -57,12 +58,17 @@ std::vector<EpisodeStart> read_all(ArrowArrayStream* stream) {
               "set start-state batch");
         for (std::int64_t row = 0; row < array.value.length; ++row) {
             const std::int64_t state_row = view.value.children[1]->offset + row;
+            std::optional<std::string> first_choice;
+            if (!ArrowArrayViewIsNull(view.value.children[2], row)) {
+                const ArrowStringView key = ArrowArrayViewGetStringUnsafe(view.value.children[2], row);
+                first_choice.emplace(key.data, static_cast<std::size_t>(key.size_bytes));
+            }
             output.push_back(EpisodeStart{
                 ArrowArrayViewGetUIntUnsafe(view.value.children[0], row),
                 arrow_internal::decode_state(view.value.children[1], state_row),
+                std::move(first_choice),
             });
-            // A start is a complete world the environment draws from; a seat's view
-            // (any null identity) cannot be played.
+            // Starts must be omniscient; a seat's view cannot be played.
             if (!omniscient(output.back().state)) {
                 throw std::invalid_argument(
                     "start state " + std::to_string(output.back().coordinate)
@@ -78,18 +84,25 @@ void append_start(ArrowArray* array, const EpisodeStart& start) {
     check(ArrowArrayAppendUInt(array->children[0], start.coordinate),
           "append start coordinate");
     arrow_internal::append_state(array->children[1], start.state);
+    if (start.first_choice) {
+        const std::string& key = *start.first_choice;
+        check(ArrowArrayAppendString(
+                  array->children[2], {key.data(), static_cast<std::int64_t>(key.size())}),
+              "append fork first choice");
+    } else {
+        check(ArrowArrayAppendNull(array->children[2], 1), "append absent first choice");
+    }
     check(ArrowArrayFinishElement(array), "finish start state");
 }
 
-// One finished array as a single-batch stream; the stream takes the schema and array.
+// Takes the schema and array.
 void* single_batch_stream(SchemaGuard& schema, ArrayGuard& array, const char* name) {
     ArrowError error{};
-    check(ArrowArrayFinishBuilding(&array.value, NANOARROW_VALIDATION_LEVEL_FULL, &error),
+    check(ArrowArrayFinishBuildingDefault(&array.value, &error),
           std::string("finish ") + name + " array");
     return arrow_internal::make_stream(schema.value, std::span(&array.value, 1), name);
 }
 
-// An empty array of `schema`, ready to append `rows` rows.
 void start_array(SchemaGuard& schema, ArrayGuard& array, const std::size_t rows) {
     ArrowError error{};
     check(ArrowArrayInitFromSchema(&array.value, &schema.value, &error), "initialize array");
@@ -120,8 +133,6 @@ void* encode_sampled_provenance(const std::vector<SampledState>& states) {
     return single_batch_stream(schema, array, "sampled provenance");
 }
 
-}  // namespace
-
 void* encode_start_states(const std::vector<EpisodeStart>& starts) {
     SchemaGuard schema;
     arrow_internal::configure_start_state_schema(&schema.value);
@@ -130,6 +141,8 @@ void* encode_start_states(const std::vector<EpisodeStart>& starts) {
     for (const EpisodeStart& start : starts) append_start(&array.value, start);
     return single_batch_stream(schema, array, "start-state");
 }
+
+}  // namespace
 
 void* import_start_states_arrow(
     void* state_stream,
@@ -151,18 +164,94 @@ void* import_start_states_arrow(
             throw std::invalid_argument(
                 "invalid supplied state " + std::to_string(index) + ": " + result.message);
         }
+        if (starts[index].first_choice) {
+            const Decision decision{starts[index].state, DecisionPhase::Main};
+            (void)find_choice(
+                decision_choices(decision, max_game_plies, catalog), *starts[index].first_choice);
+        }
     }
     return encode_start_states(starts);
 }
 
-std::vector<EpisodeStart> decode_start_states(void* state_stream) {
-    if (!state_stream) throw std::invalid_argument("start-state Arrow stream is null");
-    return read_all(static_cast<ArrowArrayStream*>(state_stream));
+void* fork_starts_arrow(
+    void* source_stream,
+    const std::string& catalog_path,
+    const std::uint32_t max_game_plies) {
+    if (!source_stream) throw std::invalid_argument("fork-source Arrow stream is null");
+    if (max_game_plies == 0) throw std::invalid_argument("max_game_plies must be positive");
+    const Catalog catalog = Catalog::load(catalog_path);
+    auto* stream = static_cast<ArrowArrayStream*>(source_stream);
+    ArrowError error{};
+    SchemaGuard schema;
+    check(ArrowArrayStreamGetSchema(stream, &schema.value, &error), "read fork-source schema");
+    SchemaGuard expected;
+    arrow_internal::configure_fork_source_schema(&expected.value);
+    if (!arrow_internal::schema_equal(schema.value, expected.value)) {
+        throw std::invalid_argument("fork-source Arrow schema does not match sml-fork-source-v1");
+    }
+    ViewGuard view;
+    check(ArrowArrayViewInitFromSchema(&view.value, &schema.value, &error),
+          "initialize fork-source view");
+    const auto text = [](const ArrowArrayView* column, const std::int64_t row) {
+        const ArrowStringView value = ArrowArrayViewGetStringUnsafe(column, row);
+        return std::string(value.data, static_cast<std::size_t>(value.size_bytes));
+    };
+    std::vector<EpisodeStart> starts;
+    std::optional<std::uint64_t> episode;
+    bool ended = false;
+    Decision decision;
+    detail::EpisodeSeeds seeds;
+    std::vector<TurnChoice> choices;
+    while (true) {
+        ArrayGuard array;
+        check(ArrowArrayStreamGetNext(stream, &array.value, &error), "read fork-source batch");
+        if (!array.value.release) break;
+        check(ArrowArrayViewSetArray(&view.value, &array.value, &error), "set fork-source batch");
+        ArrowArrayView* const* columns = view.value.children;
+        for (std::int64_t row = 0; row < array.value.length; ++row) {
+            const std::uint64_t id = ArrowArrayViewGetUIntUnsafe(columns[0], row);
+            if (!episode || *episode != id) {
+                episode = id;
+                ended = false;
+                seeds = detail::EpisodeSeeds(ArrowArrayViewGetUIntUnsafe(columns[2], row));
+                decision = Decision{
+                    initial_state(catalog, kPlayerCount, max_game_plies,
+                                  ArrowArrayViewGetUIntUnsafe(columns[1], row)),
+                    DecisionPhase::Main};
+            }
+            const std::string where = "episode " + std::to_string(id);
+            if (ended || detail::play_forced(decision, choices, seeds, max_game_plies, catalog)) {
+                throw std::invalid_argument(where + " ended before a recorded decision");
+            }
+            if (observe_actor(decision).state()
+                != arrow_internal::decode_state(columns[3], columns[3]->offset + row)) {
+                throw std::invalid_argument(where + " departs from its recorded observation");
+            }
+            if (ArrowArrayViewGetIntUnsafe(columns[5], row) != 0) {
+                if (decision.phase != DecisionPhase::Main) {
+                    throw std::invalid_argument(where + ": a fork starts at a MAIN decision");
+                }
+                std::optional<std::string> first_choice;
+                if (!ArrowArrayViewIsNull(columns[6], row)) {
+                    first_choice = text(columns[6], row);
+                    (void)find_choice(choices, *first_choice);
+                }
+                starts.push_back(EpisodeStart{starts.size(), decision.state, std::move(first_choice)});
+            }
+            ended = detail::play_choice(
+                        decision, find_choice(choices, text(columns[4], row)), seeds,
+                        max_game_plies, catalog)
+                        .has_value();
+        }
+    }
+    if (starts.empty()) throw std::invalid_argument("fork source marks no fork");
+    return encode_start_states(starts);
 }
 
 std::vector<EpisodeStart> decode_selected_start_states(
     void* state_stream,
-    const std::span<const std::uint64_t> group_coordinates) {
+    const std::span<const std::uint64_t> group_coordinates,
+    const ForkStarts forks) {
     if (!state_stream) throw std::invalid_argument("selected start-state stream is null");
     if (group_coordinates.empty()) {
         throw std::invalid_argument("selected start coordinates are empty");
@@ -170,12 +259,16 @@ std::vector<EpisodeStart> decode_selected_start_states(
     std::vector<EpisodeStart> rows = read_all(static_cast<ArrowArrayStream*>(state_stream));
     const std::unordered_set<std::uint64_t> expected(
         group_coordinates.begin(), group_coordinates.end());
-    std::unordered_map<std::uint64_t, State> by_coordinate;
+    std::unordered_map<std::uint64_t, EpisodeStart> by_coordinate;
     for (EpisodeStart& row : rows) {
         if (!expected.contains(row.coordinate)) {
             throw std::invalid_argument("selected start-state stream contains an unrequested row");
         }
-        if (!by_coordinate.emplace(row.coordinate, std::move(row.state)).second) {
+        if (row.first_choice && forks == ForkStarts::Reject) {
+            throw std::invalid_argument("only self-play plays a start with a first choice");
+        }
+        const std::uint64_t coordinate = row.coordinate;
+        if (!by_coordinate.emplace(coordinate, std::move(row)).second) {
             throw std::invalid_argument("selected start-state stream contains a duplicate row");
         }
     }
@@ -185,7 +278,7 @@ std::vector<EpisodeStart> decode_selected_start_states(
     std::vector<EpisodeStart> output;
     output.reserve(group_coordinates.size());
     for (const std::uint64_t coordinate : group_coordinates) {
-        output.push_back(EpisodeStart{coordinate, by_coordinate.at(coordinate)});
+        output.push_back(by_coordinate.at(coordinate));
     }
     return output;
 }
@@ -276,7 +369,6 @@ SampledStatesArrow sample_states_arrow(
     for (SampledState& row : sampled.states) {
         emitted.push_back(EpisodeStart{emitted.size(), std::move(row.state)});
     }
-    // Provenance reads only the moved-from rows' ancestry fields.
     output.provenance = encode_sampled_provenance(sampled.states);
     try {
         output.states = encode_start_states(emitted);

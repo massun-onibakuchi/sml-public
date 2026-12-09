@@ -1,5 +1,3 @@
-"""Executable invocations in an agent's shell command, for activity-armed hooks."""
-
 from __future__ import annotations
 
 import re
@@ -8,8 +6,7 @@ from collections.abc import Iterator
 
 _SHELL_BOUNDARY = re.compile(r"[;&|()\n]")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*\Z")
-# `uv run` options that consume the next token (`uv run --help`). The value of
-# `--group colab` must not be mistaken for the `colab` executable.
+# Value-taking options from `uv run --help`: `--group colab` does not invoke colab.
 _UV_RUN_VALUE_OPTIONS = frozenset(
     {
         "--extra", "--no-extra", "--group", "--no-group", "--only-group",
@@ -26,7 +23,6 @@ _UV_RUN_VALUE_OPTIONS = frozenset(
         "--allow-insecure-host", "--directory", "--project", "--config-file",
     }
 )
-# `uvx` / `uv tool run` options that consume the next token (`uvx --help`).
 _UV_TOOL_RUN_VALUE_OPTIONS = _UV_RUN_VALUE_OPTIONS | frozenset(
     {"--from", "-c", "--constraints", "-b", "--build-constraints", "--overrides", "--torch-backend"}
 )
@@ -64,14 +60,12 @@ def _strip_uv_run(tokens: list[str]) -> list[str]:
         return _skip_options(tokens, 2, _UV_RUN_VALUE_OPTIONS)
     if tokens[:1] == ["uvx"] or tokens[:3] == ["uv", "tool", "run"]:
         tokens = _skip_options(tokens, 1 if tokens[0] == "uvx" else 3, _UV_TOOL_RUN_VALUE_OPTIONS)
-        # The tool may carry its version: `uvx NAME@VERSION`.
         return [tokens[0].split("@", 1)[0], *tokens[1:]] if tokens else tokens
     return tokens
 
 
 def invocations(command: str) -> Iterator[list[str]]:
-    """Yield each simple command's argv after launcher prefixes (env, nohup, rtk, uv run, uvx)."""
-    # A backslash-newline continues one shell command; it is not a boundary.
+    # Backslash-newline continues the command.
     for segment in _SHELL_BOUNDARY.split(command.replace("\\\n", " ")):
         try:
             tokens = _strip_uv_run(_strip_shell_prefix(shlex.split(segment)))

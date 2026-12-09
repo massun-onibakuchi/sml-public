@@ -1,5 +1,6 @@
 #pragma once
 
+#include "memo_internal.hpp"
 #include "splendor/turn.hpp"
 #include "cppsml/search/search.hpp"
 #include "cppsml/common/game.hpp"
@@ -10,22 +11,18 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <variant>
 #include <vector>
 
-// The search tree: one public tree whose decisions keep their statistics per acting
-// seat's information (docs/specs/search.md, "Public tree and information entries").
+// One public tree; decisions keep statistics per actor information (docs/specs/search.md,
+// "Public tree and information entries").
 namespace cppsml::internal {
 
-// Seat-indexed utilities of the seats search plays (`require_player_count`), stored at that
-// width: entries, memo records and backups hold no unseated seats.
+// Seat-indexed over seated players only (`require_player_count`).
 using Utility = std::array<double, kPlayerCount>;
 
-// The seated entries of the engine's seat-array utilities.
 Utility to_utility(const std::array<double, kMaxPlayers>& utility);
 
-// A seat's concealed identities, aligned with its reserve slots; `kNoCard` where a slot
-// holds no concealed card. Its other reserves are public and need no key.
+// Concealed identities per reserve slot; `kNoCard` where not concealed.
 inline constexpr std::uint16_t kNoCard = UINT16_MAX;
 using SeatType = std::array<std::uint16_t, kReserveSlotsPerPlayer>;
 inline constexpr SeatType kNoConcealedCard{kNoCard, kNoCard, kNoCard};
@@ -33,29 +30,24 @@ inline constexpr SeatType kNoConcealedCard{kNoCard, kNoCard, kNoCard};
 struct Successor;
 struct PublicNode;
 
-// One choice's statistics: selection reads every edge of an entry, so an edge holds only
-// what a descent touches.
+// Holds only what a descent touches; selection reads every edge.
 struct Edge {
     std::uint64_t visits{};
-    // Total utility of the entry's actor over its visits; every backup adds that seat's
-    // component of the simulation's utility vector, never a negated value.
+    // Actor's utility component summed over visits, never negated.
     double value_total{};
-    // Simulations that selected the choice and have not backed up yet. A leaf batch's
-    // later simulations read each as one visit at the choice's current estimate (a
-    // virtual visit), so they spread over the tree instead of repeating the first one's
-    // path; backup releases it, and no result or retained statistic ever holds one.
+    // Unbacked-up selections; later batch simulations read each as a virtual visit at the
+    // current estimate. Released on backup; never in results or retained statistics.
     std::uint32_t in_flight{};
-    // The choice's public consequence, shared by every type that holds the choice; set
-    // on the entry's first traversal of the edge.
+    // Shared across types; set on first traversal.
     Successor* successor{};
 
-    // The visits selection reads: the real ones plus the in-flight ones, each a virtual
-    // visit. Only exploration terms and CLEANUP forcing read them; estimates read `visits`.
+    // Real plus virtual visits; only exploration terms and CLEANUP forcing read them, estimates
+    // read `visits`.
     std::uint64_t selection_visits() const { return visits + in_flight; }
 };
 
-// Most choices of a wide MAIN entry have no descents. They all read the same zero
-// statistic. Slot numbers are local to one type and layer, never public action IDs.
+// Unvisited choices share one zero statistic. Slot numbers are local to a type and layer, not
+// action IDs.
 class ChoiceEdges {
 public:
     void reset(std::size_t count);
@@ -65,8 +57,8 @@ public:
         const auto slot = slots_[action];
         return slot ? traversed_[slot - 1] : unseen_;
     }
-    // Materialize before registering the path; take the virtual visit only after
-    // both potentially allocating operations succeed. Paths store action indices.
+    // Take the virtual visit only after both allocating operations succeed. Paths store action
+    // indices.
     Edge& materialize(std::size_t action);
     void start(Edge& edge) noexcept {
         ++edge.in_flight;
@@ -91,44 +83,35 @@ private:
     std::uint64_t selection_total_{};
 };
 
-// Whether a choice's turn decides the game regardless of the draw, checked once from the
-// entry's own view, and its exact utilities when it does.
+// Whether the choice's turn decides the game regardless of draw, checked once from the entry's
+// view.
 struct ExactOutcome {
     bool checked{};
     std::optional<Utility> utility;
 };
 
-// The statistics of one decision as one type of its actor knows it: the actor's view,
-// its authoritative choices, the evaluator's output for that view, and the edges'
-// visits and values. A resolved entry below the root carries no evaluator output:
-// selection, sampling and backup read only its resolution.
+// One decision as one actor type knows it. A resolved non-root entry carries no evaluator
+// output; only its resolution is read.
 struct InfoEntry {
-    // Public nodes outlive their entries, including across a re-root. Only an actor
-    // with a concealed identity needs a private copy of the public decision.
+    // Public nodes outlive entries, across re-roots too; only concealed-identity actors need a
+    // private copy.
     const Decision* view{};
     std::unique_ptr<Decision> private_view;
     std::vector<TurnChoice> choices;
-    // Empty until the evaluator supplies the logits, which a deferring evaluator does
-    // only when a descent first selects among the entry's choices.
-    std::shared_ptr<const std::vector<float>> logits;
+    // Empty until a deferring evaluator supplies logits on first selection.
+    SharedLogits logits;
     std::vector<double> priors;
     // Empty at T=1 (and for Gumbel); model-policy sampling always reads raw `priors`.
     std::vector<double> tempered_priors;
-    // The evaluator's seat-indexed utilities, and the actor's own component.
     Utility evaluator_utility{};
     float evaluator_value{};
-    // Whether the evaluator values hold an evaluation.
     bool evaluated{};
     ChoiceEdges edges;
-    // Choice-aligned from the first exact-outcome check, which only a seat that can end
-    // the game (the round's closing seat, or any seat at the cap) reaches; else empty.
+    // Choice-aligned once checked (only seats that can end the game); else empty.
     std::vector<ExactOutcome> exact;
-    // Set when the entry's value is exact on expansion: some choice wins for the actor
-    // (decisive), or every choice ends the game (final), or a sure-win proof certifies a
-    // choice (`proven`). `utility` is the best outcome to the actor and `action` the
-    // lowest-index choice attaining it, or the certified choice; every selection takes it,
-    // so every backup through the entry carries that utility. A proven choice's turn need
-    // not end the game, so traversal stops at the entry.
+    // Exact on expansion: decisive win, all choices final, or `proven`. `action` is the
+    // lowest-index best choice or the certified one; every selection takes it. A proven turn
+    // need not end the game, so traversal stops here.
     struct Resolution {
         Utility utility{};
         std::size_t action{};
@@ -144,16 +127,120 @@ struct InfoEntry {
     bool has_priors() const { return !priors.empty(); }
 };
 
-// Which population writes an entry. Root simulations hold the root seat's own concealed
-// cards at their true identities; model simulations draw every concealed card from the
-// public belief. Neither population reads the other's entries for its own statistics.
+// Root simulations hold the root seat's true concealed cards; model ones draw all from the
+// public belief. Neither reads the other's entries for its own statistics.
 enum class Layer : std::uint8_t { Root, Model };
 
-// An unresolved leaf that deferred policy has no visited edges. Its actor view
-// is already encoded by the public node and type; only its seated utilities are new.
+// Unresolved deferred-policy leaf: only seated utilities are new.
 using Frontier = std::array<float, kPlayerCount>;
-using Expanded = std::unique_ptr<InfoEntry>;
-using EntrySlot = std::variant<Expanded, Frontier>;
+
+// Compact inline slot: empty/expanded InfoEntry, value-only Frontier, or eager PolicyFrontier
+// with no separate heap allocation.
+class EntrySlot {
+public:
+    enum class Kind : std::uint8_t { Expanded, Frontier, PolicyFrontier };
+
+    EntrySlot() noexcept : expanded_(nullptr), kind_(Kind::Expanded) {}
+    ~EntrySlot() { reset(); }
+
+    EntrySlot(EntrySlot&& other) noexcept
+        : logits_(std::move(other.logits_)),
+          logits_size_(other.logits_size_),
+          kind_(other.kind_) {
+        if (kind_ == Kind::Expanded) {
+            expanded_ = other.expanded_;
+        } else {
+            utility_ = other.utility_;
+        }
+        other.expanded_ = nullptr;
+        other.logits_size_ = 0;
+        other.kind_ = Kind::Expanded;
+    }
+
+    EntrySlot& operator=(EntrySlot&& other) noexcept {
+        if (this == &other) return *this;
+        reset();
+        logits_ = std::move(other.logits_);
+        logits_size_ = other.logits_size_;
+        kind_ = other.kind_;
+        if (kind_ == Kind::Expanded) {
+            expanded_ = other.expanded_;
+        } else {
+            utility_ = other.utility_;
+        }
+        other.expanded_ = nullptr;
+        other.logits_size_ = 0;
+        other.kind_ = Kind::Expanded;
+        return *this;
+    }
+
+    EntrySlot(const EntrySlot&) = delete;
+    EntrySlot& operator=(const EntrySlot&) = delete;
+
+    void reset() noexcept {
+        if (kind_ == Kind::Expanded && expanded_ != nullptr) {
+            delete expanded_;
+        }
+        expanded_ = nullptr;
+        logits_.reset();
+        logits_size_ = 0;
+        kind_ = Kind::Expanded;
+    }
+
+    bool is_expanded() const noexcept { return kind_ == Kind::Expanded; }
+    bool is_frontier() const noexcept { return kind_ == Kind::Frontier; }
+    bool is_policy_frontier() const noexcept { return kind_ == Kind::PolicyFrontier; }
+
+    InfoEntry* expanded() const noexcept {
+        return kind_ == Kind::Expanded ? expanded_ : nullptr;
+    }
+
+    std::unique_ptr<InfoEntry> take_expanded() noexcept {
+        if (kind_ != Kind::Expanded) return nullptr;
+        std::unique_ptr<InfoEntry> out(expanded_);
+        expanded_ = nullptr;
+        return out;
+    }
+
+    const Frontier& frontier() const noexcept { return utility_; }
+
+    SharedLogits take_logits() noexcept {
+        SharedLogits out{std::move(logits_), logits_size_};
+        logits_size_ = 0;
+        return out;
+    }
+
+    void set_expanded(std::unique_ptr<InfoEntry> entry) noexcept {
+        reset();
+        expanded_ = entry.release();
+        kind_ = Kind::Expanded;
+    }
+
+    void set_frontier(const Frontier& value) noexcept {
+        reset();
+        utility_ = value;
+        kind_ = Kind::Frontier;
+    }
+
+    void set_policy_frontier(const Frontier& value, SharedLogits logits) noexcept {
+        reset();
+        utility_ = value;
+        logits_ = std::move(logits.data);
+        logits_size_ = logits.size;
+        kind_ = Kind::PolicyFrontier;
+    }
+
+private:
+    std::shared_ptr<const float[]> logits_;
+    union {
+        InfoEntry* expanded_;
+        Frontier utility_;
+    };
+    std::uint32_t logits_size_{};
+    Kind kind_{Kind::Expanded};
+};
+
+static_assert(sizeof(EntrySlot) == 32);
 
 struct TypedEntries {
     SeatType type{};
@@ -170,80 +257,85 @@ struct OutcomeBranch {
     std::unique_ptr<PublicNode> node;
 };
 
-// What a choice does to the public decision: the terminal facts of an ending turn, the
-// public refill whose placed card selects the next public decision, or the next public
-// decision itself. A private blind draw keeps `next`: no other seat can tell its
-// outcomes apart, so they extend the owner's type instead of branching the tree.
+// Terminal facts, a public refill, or the next decision. A private blind draw keeps `next`:
+// indistinguishable to others, so it extends the owner's type instead of branching.
 struct Successor {
     TurnChoice choice;
     std::optional<TerminalFacts> terminal;
-    // The MAIN outcome awaiting its draw, as the public knows it: the owed draw and the
-    // tier's public unknown cards, of which each world's deck is a subset.
+    // Pending MAIN draw: owed draw and the tier's public unknowns (each world's deck is a
+    // subset).
     std::unique_ptr<MainOutcome> draw;
     std::vector<OutcomeBranch> refills;
     std::unique_ptr<PublicNode> next;
 };
 
-// A decision as every seat knows it: each concealed reserve without its identity, which
-// stays in the unknown set. Its entries hold statistics per acting type and layer.
+// Concealed reserves without identity. Stores the first actor type's root slot inline; model
+// entries and additional actor types spill to `overflow` only when needed.
 struct PublicNode {
+    struct Overflow {
+        EntrySlot primary_model;
+        std::vector<TypedEntries> others;
+    };
+
     Decision decision;
-    std::vector<TypedEntries> entries;
+    EntrySlot primary_root;
+    SeatType primary_type{};
+    bool has_primary{};
+    std::unique_ptr<Overflow> overflow;
     std::vector<std::unique_ptr<Successor>> successors;
 
-    // The entries of `type`, added empty on first use.
-    TypedEntries& entries_of(const SeatType& type);
-    // The entries of `type`, or null.
-    TypedEntries* find_entries(const SeatType& type);
+    // Added empty on first use.
+    EntrySlot& entry_at(const SeatType& type, Layer layer);
+    EntrySlot* find_entry_at(const SeatType& type, Layer layer) noexcept;
     std::uint8_t actor() const { return decision.state.current_player; }
 };
 
-// Decisions only advance along a game: by ply, and within one turn from MAIN to CLEANUP.
+// Monotone along a game: by ply, then MAIN to CLEANUP.
 std::uint64_t progress(const Decision& decision);
 
-// `choice`'s successor at `node` when some simulation already created it, else null.
 Successor* find_successor(PublicNode& node, const TurnChoice& choice);
+
+class EntryPool;
 
 class SuccessorBuilder {
 public:
     SuccessorBuilder(std::uint32_t max_game_plies, const Catalog& catalog)
         : max_game_plies_(max_game_plies), catalog_(&catalog) {}
 
-    // `choice`'s successor at `node`, created on first use. `choice` is a legal choice
-    // of some type of the node's actor; a purchase of a concealed reserve names its card.
-    Successor& successor(PublicNode& node, const TurnChoice& choice) const;
-    // The public decision after `card` refills the market slot `successor` owes.
-    PublicNode& refill(Successor& successor, std::uint16_t card) const;
+    // Created on first use. `choice` is legal for some actor type; a concealed-reserve purchase
+    // names its card. `pool` supplies nodes and successors: the caller's own (a worker advances
+    // on any thread, and a pool belongs to one).
+    Successor& successor(PublicNode& node, const TurnChoice& choice, EntryPool& pool) const;
+    PublicNode& refill(Successor& successor, std::uint16_t card, EntryPool& pool) const;
 
 private:
     std::uint32_t max_game_plies_;
     const Catalog* catalog_;
 };
 
-// The descendant of `node` (or `node` itself) whose public decision is `observed`, moved
-// out of the tree; null when the tree holds none. Progress bounds the descent.
+// Moved out of the tree; null if absent. Progress bounds the descent.
 std::unique_ptr<PublicNode> extract_public(
     std::unique_ptr<PublicNode>& node, const Decision& observed);
 std::unique_ptr<PublicNode> extract_below(Successor& successor, const Decision& observed);
 
-// Released entries, kept per thread with their capacity for that thread's later
-// expansions. Slots move between pool threads, so an entry may be released on one thread
-// and reused on another. MAIN and CLEANUP choice sets differ widely in size, so each phase
-// reuses its own entries. The limit, about two default-budget MAIN trees, bounds what an
-// idle thread holds: a retained MAIN entry keeps roughly 20 KB of choice and edge capacity.
+// Released entries, nodes and successors, per thread with capacity; may cross threads. Per
+// phase since MAIN/CLEANUP sizes differ. Limits bound idle-thread memory.
 class EntryPool {
 public:
     static EntryPool& local();
 
-    // A released entry of `phase` when one is spare, else a new one. Every field but its
-    // capacity is stale until the caller overwrites it.
+    // Fields other than capacity are stale until overwritten.
     std::unique_ptr<InfoEntry> take(DecisionPhase phase);
+    std::unique_ptr<PublicNode> take_node();
+    std::unique_ptr<Successor> take_successor();
     void release(std::unique_ptr<InfoEntry> entry);
-    // Destroys a public tree, keeping its entries up to the limit.
+    // Keeps entries, nodes and successors up to their limits.
     void release(std::unique_ptr<PublicNode> root);
 
 private:
     std::array<std::vector<std::unique_ptr<InfoEntry>>, 2> spare_;
+    std::vector<std::unique_ptr<PublicNode>> spare_nodes_;
+    std::vector<std::unique_ptr<Successor>> spare_successors_;
     std::vector<std::unique_ptr<PublicNode>> stack_;
 };
 

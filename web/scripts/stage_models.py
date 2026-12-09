@@ -1,8 +1,6 @@
 """Stage the browser board's actors: `uv run python web/scripts/stage_models.py`.
 
-Reads the shared board setup exactly as the localhost board does
-(`ui.models.open_board_setup`). Each offered actor keeps its payload identity. The
-browser verifies the exact graph or pair of integer weights before loading it.
+Reads the board setup as the localhost board does; each actor keeps its payload identity.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ sys.path.insert(0, str(REPO))
 from splendor_ai.nnue.actor import NnueActorArtifact  # noqa: E402
 from ui.models import DEFAULT_SETUP, open_board_setup  # noqa: E402
 
-SETUP_CONTRACT = "sml-web-setup-v5"
+SETUP_CONTRACT = json.loads((REPO / "web/setup-contract.json").read_text(encoding="utf-8"))["setup_contract"]
 
 
 def stage(
@@ -28,7 +26,7 @@ def stage(
     *,
     out: Path,
 ) -> dict:
-    setup = open_board_setup(setup_path)
+    setup = open_board_setup(setup_path, "browser")
     if out.exists():
         shutil.rmtree(out)
     models = []
@@ -55,7 +53,8 @@ def stage(
     staged = {
         "setup_contract": SETUP_CONTRACT,
         "max_game_plies": setup.max_game_plies,
-        "search": dict(setup.search),
+        "operators": {family: dict(operator) for family, operator in setup.operators.items()},
+        "defaults": {"wasm": setup.defaults["browser-cpu"], "webgpu": setup.defaults["browser-gpu"]},
         "models": models,
     }
     (out / "setup.json").write_text(json.dumps(staged, indent=1), encoding="utf-8")

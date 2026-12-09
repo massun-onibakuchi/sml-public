@@ -1,18 +1,16 @@
-"""One matchup's native game columns and the paired evidence published from them.
-
-Native arenas play each start in every seat rotation, player `p` at seat `(p + rotation)
-% N`; with two players a start's rotations are the seat-swapped pair this evidence reads,
-scored from player A's perspective."""
+"""Native arena game columns and paired evidence; player `p` sits at seat
+`(p + rotation) % N`, scored for player A."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from splendor_ai.artifacts.identity import canonical_json_bytes, sha256_bytes
+from splendor_ai.artifacts.identity import canonical_json_sha256
 from splendor_ai.bindings import (
     ARENA_RESULTS,
     ARENA_TERMINAL_REASONS,
@@ -45,12 +43,8 @@ def _result_counts(result: np.ndarray) -> dict[str, int]:
 
 @dataclass(frozen=True)
 class ArenaGames:
-    """One matchup's games as the native columns, start-major with rotation (player A's
-    seat) inner: `[start, rotation]` per game, per-player results `[start, rotation,
-    player]`, physical-seat facts `[start, rotation, seat]` and work `[start, rotation,
-    player, ARENA_WORK_FIELDS]`, player A first. `choices` and `choice_log_probabilities`
-    are Arrow lists over the games in the same order: each game's exposed choice keys in
-    play order and their behavior log-probabilities (null for a rule or search choice)."""
+    """Columns `[start, rotation, ...]`, rotation being player A's seat; `choices` and
+    their log-probabilities (null for rule/search) are per-game Arrow lists."""
 
     start_coordinate: np.ndarray
     episode_seed: np.ndarray
@@ -59,26 +53,42 @@ class ArenaGames:
     final_prestige: np.ndarray
     purchased_cards: np.ndarray
     work: np.ndarray
-    choices: pa.LargeListArray
-    choice_log_probabilities: pa.LargeListArray
+    choices: pa.LargeListArray | None = None
+    choice_log_probabilities: pa.LargeListArray | None = None
 
     @property
     def player_a_result(self) -> np.ndarray:
-        """Player A's result code of every game, `[start, rotation]`."""
+        """`[start, rotation]`."""
         return self.result[..., 0]
 
     def pair_scores(self) -> np.ndarray:
-        """Player A's score of every start (win 1, draw .5, loss 0; mean of its games)."""
+        """Player A's mean score per start (win 1, draw .5, loss 0)."""
         return _RESULT_SCORES[self.player_a_result].mean(axis=1)
 
+    def write_archive(
+        self, path: str | Path, *, pair_scores: np.ndarray | None = None
+    ) -> np.ndarray:
+        scores = self.pair_scores() if pair_scores is None else pair_scores
+        np.savez_compressed(
+            path,
+            pair_scores=scores,
+            start_coordinate=self.start_coordinate,
+            episode_seed=self.episode_seed,
+            result=self.result,
+            terminal_reason=self.terminal_reason,
+            final_prestige=self.final_prestige,
+            purchased_cards=self.purchased_cards,
+            work=self.work,
+        )
+        return scores
+
     def aggregate(self) -> dict[str, str]:
-        """Player A's win/draw/loss counts over every game, as durable decimals."""
+        """As durable decimals."""
         return _durable(_result_counts(self.player_a_result))
 
     def work_summary(self) -> dict[str, int]:
-        """Games, exposed decisions, capped games, blind reservations and null moves of both
-        players."""
-        work = self.work.sum(axis=2)  # both players, per game
+        """Both players' totals."""
+        work = self.work.sum(axis=2)
         field = ARENA_WORK_FIELDS.index
         blind = work[..., field("blind_reservations")]
         return {
@@ -97,8 +107,7 @@ class ArenaGames:
 def _paired_record(
     scalars: Mapping[str, Any], games: ArenaGames, seat_field: str, *, timed: bool = False
 ) -> dict[str, Any]:
-    """Pair outcomes and schedule identity, without per-decision replay evidence. Only a
-    `timed` arena's games can end on time, so only its termination counts name it."""
+    """Pair outcomes and schedule identity; only `timed` counts name timeouts."""
     starts = games.start_coordinate.tolist()
     seeds = games.episode_seed.tolist()
     results = games.player_a_result.tolist()
@@ -141,7 +150,7 @@ def _paired_record(
     return {
         "start_source": dict(scalars["start_source"]),
         "pair_count": str(scalars["pair_count"]),
-        "schedule_sha256": sha256_bytes(canonical_json_bytes(schedule)),
+        "schedule_sha256": canonical_json_sha256(schedule),
         "pairs": pairs,
         f"by_{seat_field}": [
             {"seat": seat, **_durable(_result_counts(games.player_a_result[:, seat]))}
@@ -153,7 +162,6 @@ def _paired_record(
 
 
 def record_arena(games: ArenaGames, request: Mapping[str, Any]) -> dict[str, Any]:
-    """The paired evidence retained by a loop gate or monitor."""
     return {
         **_paired_record(request, games, "challenger_seat"),
         "search": request["search"],
@@ -168,12 +176,13 @@ def matchup_evidence(
     *,
     timed: bool,
 ) -> dict[str, Any]:
-    """A matchup's full replay evidence, its players named by `roles`, player A first; loop
-    records use only pair outcomes (`record_arena`)."""
+    """Full replay evidence, players named by `roles`; loops keep only `record_arena`."""
     evidence = _paired_record(scalars, games, f"{roles[0]}_seat", timed=timed)
     prestige = games.final_prestige.tolist()
     purchased = games.purchased_cards.tolist()
     work = games.work.tolist()
+    if games.choices is None or games.choice_log_probabilities is None:
+        raise ValueError("matchup evidence requires recorded choices")
     choices = games.choices.to_pylist()
     log_probabilities = games.choice_log_probabilities.to_pylist()
     rotations = games.terminal_reason.shape[1]

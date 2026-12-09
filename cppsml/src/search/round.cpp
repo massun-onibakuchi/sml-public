@@ -1,6 +1,7 @@
 #include "worker_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -8,33 +9,67 @@
 #include <utility>
 #include <variant>
 
-// Rounds of simulations: how much root work an invocation still owes, how many
-// simulations a round starts and when model simulations run, and how a round suspends on
-// its leaves and deferred priors, settles and closes; a simulation that waited on an entry
-// another one was expanding carries over into the next round
+// Rounds of simulations: owed root work, round sizing, model scheduling, suspend/settle/close
 // (docs/specs/search.md#leaf-batches).
 namespace cppsml::internal {
 
-// Installs the evaluations, then advances. The root, once evaluated, may still await its
-// deferred priors. Below it, simulations that awaited deferred priors descend on within
-// the round, and once no leaf awaits evaluation the round settles, every simulation
-// backing up in simulation order, and the next round starts, with the simulations that
-// waited on an entry one of them expanded resumed below it.
+namespace {
+
+void calibrate_world_outcome(
+    Utility& utility, const State& state, std::uint8_t actor, const PuctSearchConfig& config) {
+    const auto& calibration = config.world_leaf_calibration;
+    if (!calibration || *calibration == WorldLeafCalibration{}) return;
+    const double share = std::clamp((1.0 + utility[actor]) * 0.5, 1e-6, 1.0 - 1e-6);
+    const double logit = std::log(share / (1.0 - share));
+    double shift = calibration->bias;
+    if (calibration->two_plus_bias != 0.0) {
+        std::size_t concealed_others = 0;
+        for (std::uint8_t seat = 0; seat < state.player_count; ++seat) {
+            if (seat == actor) continue;
+            for (const auto& reserve : state.players[seat].reserves) {
+                if (reserve && reserve->concealed) ++concealed_others;
+            }
+        }
+        if (concealed_others >= 2) shift += calibration->two_plus_bias;
+    }
+    if (calibration->progress_bias != 0.0) {
+        std::uint16_t leader = 0;
+        for (std::uint8_t seat = 0; seat < state.player_count; ++seat) {
+            leader = std::max(leader, state.players[seat].prestige);
+        }
+        const double progress = std::min(
+            1.0, static_cast<double>(leader) / static_cast<double>(kTargetPrestige));
+        shift += calibration->progress_bias * progress;
+    }
+    // 2 sigmoid(x) - 1 = tanh(x/2); keep the two-seat evaluation zero-sum.
+    static_assert(kPlayerCount == 2);
+    utility[actor] = std::tanh(0.5 * std::fma(calibration->scale, logit, shift));
+    utility[1 - actor] = -utility[actor];
+}
+
+}  // namespace
+
+// Installs evaluations, then advances; settled simulations back up in simulation order.
 void SearchWorkerImpl::supply(const std::span<SearchEvaluation> evaluations) {
     if (pending_simulations_.empty()) {
         throw std::logic_error("search worker has no pending evaluation");
     }
-    if (evaluations.size() != pending_simulations_.size()) {
+    if (evaluations.size() != pending_inputs_.size()) {
         throw std::logic_error("evaluations do not match the pending leaves");
     }
-    for (std::size_t index = 0; index < evaluations.size(); ++index) {
-        Simulation& simulation = simulations_[pending_simulations_[index]];
-        if (simulation.leaf->need == EvaluationNeed::Policy) {
-            install_priors(simulation, std::move(evaluations[index]));
-            continue;
+    std::size_t row = 0;
+    for (const auto index : pending_simulations_) {
+        Simulation& simulation = simulations_[index];
+        if (simulation.leaf->actor_row) {
+            install_actor_row(*simulation.leaf, std::move(evaluations[row++]));
         }
-        const Utility& utility = install(simulation, std::move(evaluations[index]));
-        if (stage_ != Stage::Root) simulation.outcome = utility;
+        if (!simulation.leaf->view) continue;  // world utility already in the memo
+        if (simulation.leaf->need == EvaluationNeed::Policy) {
+            install_priors(simulation, std::move(evaluations[row++]));
+        } else {
+            const Utility& utility = install(simulation, std::move(evaluations[row++]));
+            if (stage_ != Stage::Root) simulation.outcome = utility;
+        }
     }
     pending_inputs_.clear();
     pending_simulations_.clear();
@@ -44,7 +79,7 @@ void SearchWorkerImpl::supply(const std::span<SearchEvaluation> evaluations) {
             collect_pending();
             return;
         }
-        root_ = std::get<Expanded>(tree_->entries_of(seat_type(secrets_, root_seat_)).root).get();
+        root_ = tree_->entry_at(seat_type(secrets_, root_seat_), Layer::Root).expanded();
         start_algorithm();
         return;
     }
@@ -52,8 +87,7 @@ void SearchWorkerImpl::supply(const std::span<SearchEvaluation> evaluations) {
     advance();
 }
 
-// The in-flight simulations of one population: carried over from earlier rounds, so
-// started but not completed. Their work is spent and their ordinals taken.
+// Carried-over simulations: started, not completed; work spent and ordinals taken.
 std::size_t SearchWorkerImpl::in_flight(const bool model) const {
     std::size_t count = 0;
     for (std::size_t index = 0; index < simulation_count_; ++index) {
@@ -62,22 +96,16 @@ std::size_t SearchWorkerImpl::in_flight(const bool model) const {
     return count;
 }
 
-// The simulations a PUCT round may still start: the leaf batch bounds the simulations in
-// flight, carried ones included, so a batch never holds more leaves than the setting.
-// At least one is free: the carried simulations waited on a leaf that has settled since.
+// Leaf batch bounds in-flight simulations, carried included; always >= 1 free since carried
+// ones waited on a now-settled leaf.
 std::size_t SearchWorkerImpl::round_room() const { return leaf_batch_ - simulation_count_; }
 
-// The root simulations the invocation may still start, zero once it starts no more. A
-// fixed-budget invocation owes its uncredited remainder, or, past it, the coverage a
-// CLEANUP-allocation root still lacks: an uneven inherited allocation can leave a choice
-// short of its minimum however many visits it credits; a decided selection owes nothing.
-// An open-ended invocation owes its distance to the visit limit, or whatever its root still
-// needs to produce a result, which is all a requested stop or a due limit lets it start.
-// Simulations in flight are spent: they count as their edges' selection visits and never
-// start again.
+// Root simulations still startable; zero once done. Fixed budget: uncredited remainder, then
+// CLEANUP coverage still lacking (uneven inherited allocation can leave a choice short);
+// decided selection owes nothing. Open-ended: distance to visit limit, or only readiness once
+// stopped/due. In-flight simulations are spent.
 std::uint64_t SearchWorkerImpl::root_work() {
     if (!stop_) {
-        if (selection_decided()) return 0;
         const std::uint64_t spent = std::uint64_t{completed_} + inherited_visits_ + in_flight(false);
         const std::uint64_t remaining = spent < budget() ? budget() - spent : 0;
         return std::max(remaining, cleanup_coverage_deficit());
@@ -88,14 +116,13 @@ std::uint64_t SearchWorkerImpl::root_work() {
         limit_due_ = true;
         return readiness_deficit();
     }
-    // Readiness can never owe more than one visit per root choice.
+    // Readiness owes at most one visit per root choice.
     return remaining >= root_->edges.size() ? remaining : std::max(remaining, readiness_deficit());
 }
 
-// The root visits an open-ended invocation may still add before its visit limit.
 std::uint64_t SearchWorkerImpl::visit_headroom() const {
-    // Includes inherited visits and outstanding descents that actually selected
-    // a root edge. Neither a pending unselected path nor a model visit spends it.
+    // Includes inherited visits and in-flight descents that selected a root edge; model visits
+    // excluded.
     const std::uint64_t visits = root_->edges.selection_total();
     return visits < root_visit_limit_ ? root_visit_limit_ - visits : 0;
 }
@@ -143,10 +170,8 @@ RootStanding SearchWorkerImpl::Progress::standing(const double support) const {
     return standing;
 }
 
-// The root simulations the root still needs before it can produce a result: none when
-// resolved; one visit per choice in play of a CLEANUP-allocation root, which selects by
-// visited Q; one visit anywhere for any other PUCT root, which selects by its visits. A
-// simulation in flight counts: it lands before the invocation ends.
+// None when resolved; one visit per in-play choice for a CLEANUP-allocation root (selects by
+// Q); else one visit anywhere. In-flight simulations count.
 std::uint64_t SearchWorkerImpl::readiness_deficit() const {
     if (root_->resolved) return 0;
     if (cleanup_root_) {
@@ -159,17 +184,10 @@ std::uint64_t SearchWorkerImpl::readiness_deficit() const {
     return root_->edges.selection_total() == 0 ? 1 : 0;
 }
 
-// How many of the `owed` root simulations run together. PUCT descends a leaf batch: up to
-// `leaf_batch_` simulations in flight, the ones carried over from the last round included,
-// each selecting under the virtual visits of the ones before it and all evaluated in one
-// batch. A Gumbel round is the rest of a phase's current round,
-// which gives each active root choice one forced simulation in canonical order, ending
-// before any root simulation a further model simulation must precede: those simulations
-// descend disjoint subtrees below distinct root edges, address their draws by their own
-// ordinals, read model statistics no simulation of the round writes, and change nothing
-// another one reads before the phase closes, so their result is the sequential one; only
-// evaluator batching and per-worker memo hits can differ. Any other Gumbel simulation
-// reads the statistics its predecessor backed up, so it runs alone.
+// PUCT: up to `leaf_batch_` in flight, carried included, under virtual visits. Gumbel: the rest
+// of a phase's forced round, stopping before a due model simulation; those descend disjoint
+// subtrees and read nothing the round writes, so results equal sequential (only batching and
+// memo hits differ). Other Gumbel simulations run alone.
 std::size_t SearchWorkerImpl::round_size(const std::uint64_t owed) const {
     if (is_puct()) return static_cast<std::size_t>(std::min<std::uint64_t>(round_room(), owed));
     if (schedule_.exhaustive || schedule_.remainder) return 1;
@@ -178,22 +196,12 @@ std::size_t SearchWorkerImpl::round_size(const std::uint64_t owed) const {
     return count;
 }
 
-// The model simulations to run together before root simulation `root_simulation`
-// (counting from one) may start. Model simulations run only while the root seat conceals a
-// card, interleaved with the root simulations: before the `k`-th root simulation starts,
-// `min(model_simulations, ceil(model_simulations * k / B))` have started, `B` being the
-// invocation's root budget, and a fixed-budget invocation whose credited root simulations
-// end early runs the rest afterwards, so only a selected-action early stop runs fewer than
-// `model_simulations`. An open-ended invocation paces them by `simulation_budget`,
-// uncapped. A PUCT worker paces by leaf batch windows of `leaf_batch_` consecutive root
-// ordinals, the last window ending at the invocation's own bound on root simulations (a
-// fixed budget, or an open-ended invocation's visit limit, which also keeps the count
-// within its counter): before a window's first root simulation, the model simulations due
-// before its last have started, at most a leaf batch of them per round. A Gumbel worker
-// runs one model simulation at a time, before each root simulation it must precede. The
-// schedule reads only ordinals, the batch size and that invocation parameter, never the
-// concealed identities or the credit, coverage or readiness they shaped, so neither does
-// any model statistic a root simulation reads.
+// Model simulations due before root simulation `root_simulation` (1-based); only while the root
+// conceals a card. Before the k-th root simulation `min(M, ceil(M * k / B))` have started (B:
+// root budget); fixed budgets ending early run the rest afterwards. Open-ended paces by
+// `simulation_budget`, uncapped. PUCT paces per `leaf_batch_` window up to the invocation's
+// root bound, at most a leaf batch per round; Gumbel one at a time. Reads only ordinals, batch
+// size and that parameter, never concealed identities or credit/coverage/readiness.
 std::size_t SearchWorkerImpl::models_due(const std::uint64_t root_simulation) const {
     if (secrets_.empty()) return 0;
     std::uint64_t through = root_simulation;
@@ -213,9 +221,7 @@ std::size_t SearchWorkerImpl::models_due(const std::uint64_t root_simulation) co
     return static_cast<std::size_t>(std::min<std::uint64_t>(remaining, is_puct() ? round_room() : 1));
 }
 
-// Starts `count` simulations of a round after the ones in flight, keeping the vector's
-// capacity. A simulation's ordinal is its population's count of started simulations, so
-// the ordinals of one invocation are consecutive in start order.
+// Keeps vector capacity. Ordinals are per-population start counts, consecutive in start order.
 Simulation& SearchWorkerImpl::start_simulations(const std::size_t count, const bool model) {
     const std::size_t first = simulation_count_;
     const std::uint64_t started = std::uint64_t{model ? model_completed_ : completed_} + in_flight(model);
@@ -238,13 +244,11 @@ Simulation& SearchWorkerImpl::start_simulations(const std::size_t count, const b
     return simulations_[first];
 }
 
-// Discards the root simulation once the root entry is installed: it expanded the root
-// itself, so it holds no path and backs up nothing.
+// The root simulation expanded the root itself: no path, no backup.
 void SearchWorkerImpl::drop_root_simulation() { simulation_count_ = 0; }
 
-// Abandons the in-flight simulations, e.g. after a failed evaluation: their pending
-// entries return to the pool and their paths release the virtual visits they hold, so a
-// retained tree keeps only backed-up statistics.
+// E.g. after a failed evaluation: pending entries return to the pool and virtual visits are
+// released, so a retained tree keeps only backed-up statistics.
 void SearchWorkerImpl::discard_simulations() {
     for (std::size_t index = 0; index < simulation_count_; ++index) {
         Simulation& simulation = simulations_[index];
@@ -262,43 +266,48 @@ void SearchWorkerImpl::discard_simulations() {
     pending_priors_ = 0;
 }
 
-// Exposes the in-flight simulations' unevaluated leaves and deferred priors, in
-// simulation order; a leaf the memo completed waits for the settlement that installs it.
+// In simulation order; memo-completed leaves wait for settlement.
 bool SearchWorkerImpl::collect_pending() {
     pending_inputs_.clear();
     pending_simulations_.clear();
     for (std::size_t index = 0; index < simulation_count_; ++index) {
         const std::optional<PendingLeaf>& leaf = simulations_[index].leaf;
-        if (!leaf || !leaf->view) continue;
-        pending_inputs_.push_back(SearchEvaluationInput{*leaf->view, leaf->target().choices, leaf->need});
+        if (!leaf || (!leaf->view && !leaf->actor_row)) continue;
+        if (leaf->actor_row) {
+            pending_inputs_.push_back({*leaf->actor_row, leaf->entry->choices, EvaluationNeed::Utility});
+        }
+        if (leaf->view) pending_inputs_.push_back({*leaf->view, leaf->target().choices, leaf->need});
         pending_simulations_.push_back(index);
     }
     if (pending_simulations_.empty()) return false;
-    evaluations_ += pending_simulations_.size();
+    evaluations_ += pending_inputs_.size();
     ++calls_;
     return true;
 }
 
-// Settles the round, with no leaf awaiting evaluation: the entries the memo completed are
-// installed and every simulation holding an outcome backs up, in simulation order, then
-// the simulations waiting on an entry just installed resume below it. A resumed
-// simulation carries over into the next round: it suspends on a leaf of its own, holds an
-// outcome or waits again, and settles with that round, seen by its new simulations only
-// as a virtual visit.
+// Installs memo-completed entries, backs up outcomes in simulation order, then resumes waiters
+// below new entries; resumed ones carry into the next round.
 void SearchWorkerImpl::settle() {
     for (std::size_t index = 0; index < simulation_count_; ++index) {
         Simulation& simulation = simulations_[index];
         if (simulation.leaf) {
             PendingLeaf& held = *simulation.leaf;
-            EntrySlot& slot = held.node->entries_of(held.type).at(held.layer);
-            if (held.entry->has_priors()) {
-                slot = std::move(held.entry);
-            } else {
-                Frontier value;
-                std::copy_n(held.entry->evaluator_utility.begin(), value.size(), value.begin());
-                slot = value;
-                entry_pool().release(std::move(held.entry));
+            EntrySlot& slot = held.node->entry_at(held.type, held.layer);
+            // Calibrate only the backup, after either a world evaluation or a world memo hit;
+            // the memo, frontier and any separately evaluated actor row keep raw utilities.
+            if (held.world) {
+                calibrate_world_outcome(
+                    *simulation.outcome, held.entry->view->state, held.entry->actor(),
+                    std::get<PuctSearchConfig>(config()));
             }
+            Frontier value;
+            std::copy_n(held.entry->evaluator_utility.begin(), value.size(), value.begin());
+            if (held.entry->logits) {
+                slot.set_policy_frontier(value, std::move(held.entry->logits));
+            } else {
+                slot.set_frontier(value);
+            }
+            entry_pool().release(std::move(held.entry));
             simulation.leaf.reset();
         }
         if (!simulation.outcome) continue;
@@ -311,10 +320,7 @@ void SearchWorkerImpl::settle() {
     }
 }
 
-// Resumes, in simulation order, every simulation whose awaited priors the last call
-// installed. Each descends on below that entry within the round, seen by the later ones
-// as virtual visits, as if the priors had been there; it may suspend again, on a leaf or
-// on deeper priors, which the round's next call supplies.
+// In simulation order; each descends as if the priors had been there and may suspend again.
 void SearchWorkerImpl::resume_primed() {
     for (std::size_t index = 0; index < simulation_count_; ++index) {
         Simulation& simulation = simulations_[index];
@@ -325,24 +331,41 @@ void SearchWorkerImpl::resume_primed() {
     }
 }
 
-// Runs rounds until one suspends on unevaluated leaves or the invocation ends. Each turn
-// of the loop settles the simulations whose evaluations arrived, closes them, and starts
-// the next round beside the carried ones: the model simulations due before a round's
-// root simulations run first, in rounds of their own. Once a fixed-budget invocation's
-// root simulations are spent, its remaining model simulations run. A decided selection
-// ends the invocation at once, abandoning the simulations still in flight (their
-// evaluations could change nothing); an open-ended stop lets them settle first.
+// A first revisit still suspends at its public node even with a prefetched actor row; resume
+// the whole policy wave in simulation order as supply() would. Exposing priors during the
+// original descent could reorder virtual visits between carried and new simulations.
+bool SearchWorkerImpl::resume_cached_priors() {
+    for (std::size_t i = 0; i < simulation_count_; ++i) {
+        const auto& leaf = simulations_[i].leaf;
+        if (!leaf || leaf->need != EvaluationNeed::Policy) continue;
+        const auto* scored = memo_.find(leaf->key);
+        if (!scored || !scored->logits) return false;
+        leaf->target().logits = scored->logits;
+    }
+    for (std::size_t i = 0; i < simulation_count_; ++i) {
+        auto& sim = simulations_[i];
+        if (sim.leaf && sim.leaf->need == EvaluationNeed::Policy) finish_priors(sim);
+    }
+    pending_priors_ = 0;
+    resume_primed();
+    return true;
+}
+
+// Runs rounds until a suspend or the end. Due model simulations run first in their own rounds;
+// leftover ones after a fixed budget. A decided selection abandons in-flight simulations; an
+// open-ended stop lets them settle.
 void SearchWorkerImpl::advance() {
     while (true) {
-        if (collect_pending()) {
-            stage_ = Stage::Leaf;
-            return;
-        }
+        if (pending_priors_ && !state_only_value_ && resume_cached_priors()) continue;
+        if (collect_pending()) return;
         settle();
         close_settled();
+        if (selection_decided()) {
+            discard_simulations();
+            break;
+        }
         const std::uint64_t owed = root_work();
-        if (owed == 0 && (stop_ || selection_decided())) {
-            if (!stop_) discard_simulations();
+        if (owed == 0 && stop_) {
             if (simulation_count_ == 0) break;
             continue;
         }
@@ -370,10 +393,8 @@ void SearchWorkerImpl::advance() {
     finalize();
 }
 
-// Counts the settled simulations in order and keeps the ones still in flight, in order,
-// for the next round: the simulations that waited and resumed. A complete Gumbel phase
-// then closes, halving ranks on statistics every simulation of the phase has backed up;
-// its rounds never wait, so nothing is in flight by then.
+// Keeps in-flight (resumed) simulations in order. A complete Gumbel phase then halves ranks;
+// its rounds never wait, so nothing is in flight.
 void SearchWorkerImpl::close_settled() {
     bool root_closed = false;
     std::size_t kept = 0;

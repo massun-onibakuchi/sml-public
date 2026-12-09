@@ -254,7 +254,7 @@ def test_layout_discovers_generations_past_five_digits(tmp_path: Path) -> None:
 
     for generation in (99_999, 100_000, 4_294_967_294):
         transfer(generation_directory(tmp_path, generation))
-    # A noncanonical alias of generation 1 is not a generation directory.
+    # Noncanonical generation alias is not a generation directory.
     transfer(tmp_path / "generation-000001")
 
     assert transferred_actor_generations(tmp_path, files) == [99_999, 100_000, 4_294_967_294]

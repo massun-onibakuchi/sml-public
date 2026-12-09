@@ -1,12 +1,9 @@
-"""Bounded, lossless storage shared by prepared features and search evidence.
-
-Arrow dictionary encoding and the Cython/C++ gather do the bulk work; Python
-owns files and page directories, never per-token decoding.
-"""
+"""Bounded, lossless storage; per-token work is native."""
 from __future__ import annotations
 
 import copy
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -18,9 +15,31 @@ from splendor_ai.bindings._cppsml import _gather_token_rows
 PAGE_ROWS = 1 << 16
 
 
+def _description(path: Path, dtype: np.dtype, shape: tuple[int, ...]) -> dict[str, Any]:
+    return {"path": path.name, "dtype": np.dtype(dtype).name, "shape": list(shape)}
+
+
+def mapped_arrays(
+    directory: Path, layout: Mapping[str, tuple[np.dtype, tuple[int, ...]]]
+) -> dict[str, np.memmap]:
+    """Writable `<name>.npy` maps of known shape."""
+    return {
+        name: np.lib.format.open_memmap(directory / f"{name}.npy", mode="w+", dtype=dtype, shape=shape)
+        for name, (dtype, shape) in layout.items()
+    }
+
+
+def close_mapped(arrays: Mapping[str, np.memmap]) -> dict[str, dict[str, Any]]:
+    """Flushes `mapped_arrays` and returns their manifest descriptions."""
+    descriptions = {}
+    for name, array in arrays.items():
+        array.flush()
+        descriptions[name] = _description(Path(array.filename), array.dtype, array.shape)
+    return descriptions
+
+
 class StreamedArray:
-    """A row-major `.npy` file of `dtype` appended chunk by chunk, its final length
-    unknown until it closes: the header is reserved, then rewritten in place."""
+    """Row-major `.npy` appended by chunk; the reserved header is rewritten on close."""
 
     _HEADER_BYTES = 128
 
@@ -35,8 +54,12 @@ class StreamedArray:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
-        self._stream.close()
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is None:
+                self.close()
+        finally:
+            self._stream.close()
 
     def append(self, values: np.ndarray) -> None:
         values = np.ascontiguousarray(values, dtype=self.dtype)
@@ -61,11 +84,11 @@ class StreamedArray:
             self._stream.flush()
             os.fsync(self._stream.fileno())
         self._stream.close()
-        return {"path": self.path.name, "dtype": self.dtype.name, "shape": [self.length, *self.trailing]}
+        return _description(self.path, self.dtype, (self.length, *self.trailing))
 
 
 def dictionary_pages(values: np.ndarray):
-    """Page-local uint16 codes, exact row bytes and [rows, distinct] sizes."""
+    """Page-local uint16 codes, row bytes and [rows, distinct] sizes."""
     values = np.ascontiguousarray(values)
     for start in range(0, len(values), PAGE_ROWS):
         page = values[start:start + PAGE_ROWS]
@@ -79,15 +102,11 @@ def dictionary_pages(values: np.ndarray):
 
 
 class TokenRows:
-    """Lazy row gathers over page dictionaries, with optional grouped row axes.
-
-    Each part owns codes, values, page sizes and a logical flat-row limit.
-    Prefix views trim only the directory, never copy or decode the mapped data.
-    """
+    """Lazy gathers over page dictionaries; prefix views trim the directory, never copy."""
 
     def __init__(self, parts, trailing):
         self._flat = None
-        self.parts = list(parts)  # retain mappings while native addresses are borrowed
+        self.parts = list(parts)  # keep mappings while native addresses are borrowed
         self.trailing = tuple(trailing)
         self.width = self.trailing[-1]
         self.dtype = self.parts[0][1].dtype

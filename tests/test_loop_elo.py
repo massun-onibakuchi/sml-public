@@ -5,8 +5,8 @@ import pytest
 
 from splendor_ai.loop.records import GenerationRecord, MonitorRecord
 from splendor_ai.loop.elo import (
-    PairedResult,
-    chain_elo,
+    _PairedResult,
+    _chain_elo,
     generation_elo_scalars,
     monitor_elo_scalars,
 )
@@ -50,7 +50,7 @@ def test_gate_ladder_follows_lineage_and_accumulates_error() -> None:
     )
 
     assert scalars[0]["elo/incumbent"] == pytest.approx(_elo(0.6))
-    # A rejected challenger is rated but leaves the incumbent where it was.
+    # A rejected challenger is rated; the incumbent stays.
     assert scalars[1]["elo/challenger"] == pytest.approx(_elo(0.6) + _elo(0.45))
     assert scalars[1]["elo/incumbent"] == pytest.approx(_elo(0.6))
     assert scalars[2]["elo/incumbent"] == pytest.approx(2 * _elo(0.6))
@@ -110,14 +110,14 @@ def test_degenerate_arena_censors_its_descendants_without_se() -> None:
 @pytest.mark.parametrize(
     "results",
     [
-        [PairedResult("1" * 64, "2" * 64, 800, 0.6, 0.01)],
+        [_PairedResult("1" * 64, "2" * 64, 800, 0.6, 0.01)],
         [
-            PairedResult("1" * 64, ROOT, 800, 0.6, 0.01),
-            PairedResult("1" * 64, ROOT, 800, 0.6, 0.01),
+            _PairedResult("1" * 64, ROOT, 800, 0.6, 0.01),
+            _PairedResult("1" * 64, ROOT, 800, 0.6, 0.01),
         ],
     ],
     ids=["unrated-opponent", "rated-twice"],
 )
-def test_non_tree_evidence_is_rejected(results: list[PairedResult]) -> None:
+def test_non_tree_evidence_is_rejected(results: list[_PairedResult]) -> None:
     with pytest.raises(ValueError, match="Elo"):
-        chain_elo(ROOT, results)
+        _chain_elo(ROOT, results)

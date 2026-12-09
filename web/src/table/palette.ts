@@ -1,5 +1,4 @@
-// The table's colors, read from the board's palette (ui/static/palette.css) so the 2D board,
-// the 3D table and the color catalog share one source.
+// Colors read from ui/static/palette.css, the single source.
 
 import { Color as ThreeColor } from "three";
 import { COLORS, type Color } from "./model.ts";
@@ -10,7 +9,6 @@ export interface GemPalette {
   lo: ThreeColor;
   ink: ThreeColor;
   tint: ThreeColor;
-  // CSS forms, for canvas drawing.
   css: { base: string; hi: string; lo: string; ink: string; tint: string };
 }
 

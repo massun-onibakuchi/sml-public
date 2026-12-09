@@ -1,14 +1,5 @@
-"""Stage source trees, input artifacts and an experiment entry for a private Kaggle saved run.
-
-Each `--tree NAME=REV` bundles the project's tracked files at a git revision, or with
-`REV` = `WORKTREE` as they are on disk now. WORKTREE refuses untracked source files;
-ignored local builds and credentials never leave the checkout. Each `--input NAME=PATH`
-bundles a local file or directory (for example a published ONNX model) that the entry reads.
-Reuse existing mounts with `--kaggle-dataset` or `--kernel-output`. The workload builds
-Python extensions before `--entry`; `--native-entry` skips Python setup so the entry
-can build its own native targets. Staging uploads and allocates nothing: push the staged
-dataset, then the kernel, with the Kaggle CLI.
-"""
+"""Stage, but do not upload or launch, a private Kaggle run. WORKTREE includes tracked edits. Use
+named inputs or attached mounts; --native-entry skips Python setup."""
 
 from __future__ import annotations
 
@@ -41,6 +32,18 @@ WORKTREE = "WORKTREE"
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _LFS_HEADER = b"version https://git-lfs.github.com/spec/v1\n"
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_TREE_PATH_ARG = re.compile(r"\{tree\}/([^\s\"']+)")
+
+
+def _check_tree_entry_args(entry_args: list[str]) -> None:
+    for arg in entry_args:
+        for match in _TREE_PATH_ARG.finditer(arg):
+            relative = match.group(1).lstrip("/")
+            if not any(relative == prefix or relative.startswith(f"{prefix}/") for prefix in TREE_PATHS):
+                raise ValueError(
+                    f"--entry-arg references path excluded from staged {{tree}}: {relative!r} "
+                    f"(staged paths: {', '.join(TREE_PATHS)}; pass study files with --input NAME=PATH)"
+                )
 
 
 def _git(*args: str) -> bytes:
@@ -48,7 +51,6 @@ def _git(*args: str) -> bytes:
 
 
 def _tree_files(revision: str) -> dict[str, bytes]:
-    """Tracked files of the tree paths at `revision`, or on disk for `WORKTREE`."""
     if revision == WORKTREE:
         untracked = [
             name
@@ -59,7 +61,7 @@ def _tree_files(revision: str) -> dict[str, bytes]:
         ]
         if not (ROOT / GAME / ".git").exists():
             raise ValueError(f"{GAME} is not checked out: run `git submodule update --init`")
-        # The superproject does not look inside the submodule's own checkout.
+        # Superproject checks miss untracked files inside the submodule.
         untracked += [
             f"{GAME}/{name}"
             for name in subprocess.check_output(
@@ -92,7 +94,6 @@ def _tree_files(revision: str) -> dict[str, bytes]:
 
 
 def _input_files(path: Path) -> dict[str, Path]:
-    """A regular file under its own name, or every file below a directory by relative path."""
     if path.is_symlink():
         raise ValueError(f"input must not be a symlink: {path}")
     if path.is_file():
@@ -117,7 +118,6 @@ def _add(archive: tarfile.TarFile, name: str, data: bytes) -> None:
 
 
 def _add_file(archive: tarfile.TarFile, name: str, path: Path) -> None:
-    """Stream `path` in, with no host ownership or timestamps, as `_add` does."""
     info = tarfile.TarInfo(name)
     info.size = path.stat().st_size
     with path.open("rb") as data:
@@ -125,7 +125,7 @@ def _add_file(archive: tarfile.TarFile, name: str, path: Path) -> None:
 
 
 def _attachment(value: str) -> tuple[str, str]:
-    """Parse OWNER/SLUG[:PATH] into a source ID and an optional path inside its mount."""
+    """OWNER/SLUG[:PATH]; PATH is mount-relative."""
     source, colon, path = value.partition(":")
     owner, slash, slug = source.partition("/")
     if (
@@ -145,7 +145,10 @@ def main() -> None:
         action="append",
         required=True,
         metavar="NAME=REV",
-        help=f"a source tree: a git revision, or {WORKTREE} for tracked checkout files",
+        help=(
+            f"a source tree: a git revision, or {WORKTREE} for tracked checkout files "
+            f"(stages only {', '.join(TREE_PATHS)}; pass study scripts via --input NAME=PATH)"
+        ),
     )
     parser.add_argument(
         "--input",
@@ -185,7 +188,7 @@ def main() -> None:
         name, separator, path = spec.partition("=")
         if not separator or not _NAME.fullmatch(name) or not path or name in inputs:
             parser.error(f"--input must be a unique NAME=PATH: {spec}")
-        inputs[name] = ROOT / path  # Relative to the checkout, like --entry.
+        inputs[name] = ROOT / path
     dataset_id = f"{args.owner}/{args.slug}-source"
     dataset_sources, kernel_sources = [dataset_id], []
     attached_inputs: dict[str, str] = {}
@@ -205,6 +208,7 @@ def main() -> None:
                 sources.append(source)
             attached_inputs[name] = f"{category}/{source}" + (f"/{path}" if path else "")
     try:
+        _check_tree_entry_args(args.entry_arg)
         staged = {name: _tree_files(revision) for name, revision in trees.items()}
         staged_inputs = {name: _input_files(path) for name, path in inputs.items()}
         for files in staged_inputs.values():
@@ -223,7 +227,6 @@ def main() -> None:
     run = {
         "trees": list(trees),
         "revisions": trees,
-        # Bundle path of each input: its file, or its directory.
         "inputs": {
             name: f"inputs/{name}/{inputs[name].name}" if inputs[name].is_file() else f"inputs/{name}"
             for name in inputs
@@ -233,7 +236,7 @@ def main() -> None:
         "build_python": args.native_entry is None,
         "device": args.device,
     }
-    # A non-archive suffix prevents Kaggle's upload-time archive expansion, of the inputs too.
+    # The .bundle suffix prevents Kaggle from expanding the archive and its inputs on upload.
     with tarfile.open(dataset / "source.bundle", "w:gz") as archive:
         for name, files in staged.items():
             for path, data in sorted(files.items()):
@@ -274,7 +277,9 @@ def main() -> None:
         metadata["machine_shape"] = "NvidiaTeslaT4"
     (kernel / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(f"Staged private dataset {dataset_id} and kernel {args.owner}/{args.slug} in {args.output}")
-    print("No upload or GPU allocation performed.")
+    print("No upload or GPU allocation performed. Push the dataset, wait until its status is `ready`,")
+    print(f"then push the kernel: scripts/kaggle/kaggle datasets create -p {dataset}; "
+          f"scripts/kaggle/kaggle kernels push -p {kernel}")
 
 
 if __name__ == "__main__":

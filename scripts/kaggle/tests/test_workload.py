@@ -1,5 +1,3 @@
-"""Security and runtime-rejection boundaries of the Kaggle saved-run workload."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -122,3 +120,27 @@ def test_probe_fails_before_the_entry_when_tensorrt_is_unavailable(monkeypatch, 
     with pytest.raises(RuntimeError, match="TensorRT requested but unavailable"):
         _run_probe(monkeypatch, tmp_path, "tensorrt", ["CPUExecutionProvider"])
     assert not (tmp_path / "runtime-probe.json").exists()
+
+
+def test_dataset_mount_falls_back_to_slug_layout_and_lists_mounts_when_missing(tmp_path, monkeypatch):
+    fallback = tmp_path / "mounts/sml-run-source/source.bundle"
+    fallback.parent.mkdir(parents=True)
+    fallback.write_bytes(b"bundle")
+    assert workload._resolve_dataset_path(
+        tmp_path / "mounts", "owner/sml-run-source/source.bundle"
+    ) == tmp_path / "mounts/owner/sml-run-source/source.bundle"
+    assert workload._resolve_dataset_path(
+        tmp_path / "mounts", "datasets/owner/sml-run-source/source.bundle"
+    ) == fallback
+
+    empty_mounts = tmp_path / "other"
+    (empty_mounts / "unrelated/file.txt").parent.mkdir(parents=True)
+    (empty_mounts / "unrelated/file.txt").write_text("hi")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["workload.py", "--input-root", str(empty_mounts),
+         "--work-root", str(tmp_path / "work"), "--output-root", str(tmp_path / "out")],
+    )
+    with pytest.raises(FileNotFoundError, match=r"unrelated/file\.txt"):
+        workload.main("owner/sml-run-source")

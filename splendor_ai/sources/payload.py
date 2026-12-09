@@ -1,8 +1,4 @@
-"""Reading the decision payload of a published PV source.
-
-One training source's decision table is gigabytes of Arrow, so preparation reads
-it in batches and reads only the columns a phase needs.
-"""
+"""Batched, column-selective reads of a PV source's decision payload."""
 
 from __future__ import annotations
 
@@ -13,12 +9,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-# Raw rows per streamed batch. Parquet decodes column chunks eagerly, so this
-# bounds live decoded bytes rather than the retained rows a caller keeps.
+# Bounds live decoded bytes: Parquet decodes column chunks eagerly.
 _STREAM_BATCH_ROWS = 16384
 
 
-def decision_row_count(parts: Sequence[Path]) -> int:
+def _decision_row_count(parts: Sequence[Path]) -> int:
     return sum(pq.ParquetFile(part).metadata.num_rows for part in parts)
 
 
@@ -28,7 +23,6 @@ def iter_decision_batches(
     columns: Sequence[str] | None = None,
     batch_rows: int = _STREAM_BATCH_ROWS,
 ) -> Iterator[pa.RecordBatch]:
-    """Decision rows in payload order, in bounded batches."""
     for part in parts:
         yield from pq.ParquetFile(part).iter_batches(
             batch_size=batch_rows, columns=None if columns is None else list(columns)
@@ -42,11 +36,7 @@ def iter_selected_batches(
     columns: Sequence[str],
     batch_rows: int = _STREAM_BATCH_ROWS,
 ) -> Iterator[pa.RecordBatch]:
-    """Rows `retain` selects, in payload order, decoding nothing else.
-
-    `retain` addresses every decision row of the payload. A row group it selects
-    nothing from is never decoded, so sparse retention costs only its metadata.
-    """
+    """Rows `retain` selects, in order; unselected row groups are never decoded."""
     position = 0
     for part in parts:
         handle = pq.ParquetFile(part)
@@ -74,8 +64,8 @@ def iter_selected_batches(
 def decision_columns(
     parts: Sequence[Path], columns: Mapping[str, np.dtype]
 ) -> dict[str, np.ndarray]:
-    """Whole-source columns as NumPy arrays, one streamed pass, no Arrow table."""
-    row_count = decision_row_count(parts)
+    """One streamed pass."""
+    row_count = _decision_row_count(parts)
     output = {
         name: np.empty(row_count, dtype=dtype) for name, dtype in columns.items()
     }
@@ -92,7 +82,6 @@ def decision_columns(
 
 __all__ = [
     "decision_columns",
-    "decision_row_count",
     "iter_decision_batches",
     "iter_selected_batches",
 ]

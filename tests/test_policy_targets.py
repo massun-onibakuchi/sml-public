@@ -25,11 +25,11 @@ from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 def test_noisy_rows_train_on_effective_counts_at_the_clean_support_boundary() -> None:
     rows = [
         # (stored target, raw visits, noise visits, expected target)
-        ([0.5, 0.5], [8, 8], [0, 0], [0.5, 0.5]),  # no noise: stored, even if visits differ
-        ([0.75, 0.25], [12, 4], [10, 0], [2 / 6, 4 / 6]),  # clean 6 >= ceil(16/8) = 2
-        ([0.9375, 0.0625], [15, 1], [14, 0], [0.5, 0.5]),  # clean 2 == 2: still clean
-        ([1.0, 0.0], [17, 0], [16, 0], [1.0, 0.0]),  # clean 1 < ceil(17/8) = 3: raw
-        ([0.25, 0.75], [0, 0], [0, 0], [0.25, 0.75]),  # resolved root without visits
+        ([0.5, 0.5], [8, 8], [0, 0], [0.5, 0.5]),  # no noise: stored
+        ([0.75, 0.25], [12, 4], [10, 0], [2 / 6, 4 / 6]),  # 6 >= ceil(16/8)
+        ([0.9375, 0.0625], [15, 1], [14, 0], [0.5, 0.5]),  # 2 == 2: clean
+        ([1.0, 0.0], [17, 0], [16, 0], [1.0, 0.0]),  # 1 < ceil(17/8): raw
+        ([0.25, 0.75], [0, 0], [0, 0], [0.25, 0.75]),  # resolved, no visits
     ]
     offsets = np.cumsum([0] + [len(row[0]) for row in rows])
     flat = [np.concatenate([row[index] for row in rows]) for index in range(4)]
@@ -43,11 +43,7 @@ def _entropy(p: np.ndarray) -> float:
 
 
 def test_softening_lifts_only_narrow_rows_to_the_reference_share_without_reordering() -> None:
-    """Visits [6, 3, 1, 0] with 2 noise visits on the first: a broad reference lifts the row
-    to its share by mixing toward uniform, keeps the strict order and reaches the zero-count
-    candidate; a row already broader than its floor keeps its cleaned counts; an ineligible
-    row keeps its stored target; a row whose noise leaves no clean support softens its raw
-    visits."""
+    """Visits [6, 3, 1, 0], 2 noise visits on the first."""
     visits = np.array([6, 3, 1, 0, 5, 5, 1, 0, 8, 0], dtype=np.uint64)
     noise = np.array([2, 0, 0, 0, 0, 0, 0, 0, 8, 0], dtype=np.uint64)
     stored = np.array([0.6, 0.3, 0.1, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0, 0.0], dtype=np.float32)
@@ -71,9 +67,7 @@ def test_softening_lifts_only_narrow_rows_to_the_reference_share_without_reorder
 def test_softened_preparation_matches_the_reference_on_each_eligible_row(
     checkpoint, tmp_path: Path
 ) -> None:
-    """Each unresolved full-search MAIN row reaches max(H(C), ratio · H_ref) for the frozen
-    reference's policy on that row's own features, without reordering its effective counts;
-    every other row keeps its stored target."""
+    """Eligible rows reach max(H(C), ratio · H_ref) without reordering counts."""
     import torch
 
     from splendor_ai.training.network import EatTrainingNetwork
@@ -214,7 +208,7 @@ def test_noise_cleaned_preparation_changes_only_noisy_rows(
             minimum = max(1, -(-int(visits.sum()) // 8))
             effective = clean if clean.sum() >= minimum else visits
             expected = effective / effective.sum()
-            # Zero-temperature search selects a greatest effective count: native parity.
+            # Native parity: zero temperature picks a greatest effective count.
             assert expected[cache_column(stored, "selected_action_index")[index]] == expected.max()
         np.testing.assert_allclose(cache_column(cleaned, "policy_targets")[span], expected, atol=1e-6)
     assert noisy > 0

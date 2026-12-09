@@ -28,8 +28,6 @@ job = _module()
 
 
 class FakeResponse:
-    """Minimal urllib-response duck type: status, headers, and a body."""
-
     def __init__(self, status: int, headers: dict[str, str] | None = None, body: bytes = b"") -> None:
         self.status = status
         self.headers = headers or {}
@@ -44,8 +42,6 @@ class FakeResponse:
 
 
 class FakeOpener:
-    """Records every request and answers from a queue of canned responses."""
-
     def __init__(self, responses: Sequence[FakeResponse]) -> None:
         self._responses = list(responses)
         self.requests: list[object] = []
@@ -56,8 +52,6 @@ class FakeOpener:
 
 
 class RecordingRunner:
-    """Runs nothing; records `(line, cwd)` and returns/raises canned outcomes."""
-
     def __init__(self, outcomes: Sequence[object] | None = None) -> None:
         self._outcomes = list(outcomes or [])
         self.calls: list[tuple[str, str]] = []
@@ -73,7 +67,7 @@ class RecordingRunner:
 def test_fetch_if_absent_skips_an_existing_file(tmp_path: Path) -> None:
     destination = tmp_path / "input.bin"
     destination.write_bytes(b"already-here")
-    opener = FakeOpener([])  # must never be called
+    opener = FakeOpener([])
 
     job.fetch_if_absent(destination, "https://example/input.bin", opener=opener)
 
@@ -97,8 +91,6 @@ def test_fetch_if_absent_raises_on_a_non_success_status(tmp_path: Path) -> None:
 def test_fetch_if_absent_resends_a_request_whose_valid_signature_the_service_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The service intermittently answers a valid capability with `SignatureDoesNotMatch`;
-    the same URL is accepted later. Other refusals are not retried."""
     monkeypatch.setattr(job.time, "sleep", lambda seconds: None)
     rejected = b"<Error><Code>SignatureDoesNotMatch</Code></Error>"
     destination = tmp_path / "input.bin"
@@ -130,7 +122,6 @@ def test_fetch_if_absent_leaves_no_partial_file_on_a_write_failure(tmp_path: Pat
         job.fetch_if_absent(destination, "https://example/input.bin", opener=opener)
 
     assert not destination.exists()
-    # No stray `.input.bin.*.part` left in the directory either.
     assert list(tmp_path.iterdir()) == []
 
 
@@ -176,7 +167,7 @@ def test_open_resumable_session_rejects_a_non_success_status_even_with_a_locatio
 
 def test_resumable_upload_resumes_after_a_308_with_a_range_header(tmp_path: Path) -> None:
     archive = tmp_path / "archive.tar.gz"
-    payload = b"0123456789abcdef"  # 16 bytes
+    payload = b"0123456789abcdef"
     archive.write_bytes(payload)
     opener = FakeOpener(
         [
@@ -406,7 +397,6 @@ def test_worker_publishes_failure_evidence_apart_from_the_completion_key(
     def upload(archive: Path, url: str, *, opener=None) -> dict[str, object]:
         with tarfile.open(archive) as bundle:
             names = sorted(bundle.getnames())
-        # Evidence is durable before the host can see the failure and release the VM.
         uploads.append((url, names, str(job._read_state(job_directory)["state"])))
         return {"sha256": "f" * 64, "byte_count": 7}
 

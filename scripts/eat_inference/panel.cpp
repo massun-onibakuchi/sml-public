@@ -1,4 +1,3 @@
-// Study-only entry point, run in a fresh process for each provider configuration.
 #include "decision_internal.hpp"
 #include "cppsml/common/task_pool.hpp"
 #include "cppsml/inference/onnx.hpp"
@@ -54,7 +53,7 @@ void run(void* stream, const std::string& graph, const std::string& runtime, con
     {
         output(out / "stage.txt") << "warmup\n";
         const cppsml::EatOnnxEvaluator evaluator(graph, runtime, cppsml::eat_pool_card_tokens(catalog));
-        // Build the whole-graph engine and prime the largest shape outside the timer.
+        // Timing excludes whole-graph construction and largest-shape warmup.
         evaluator.evaluate(rows);
         output(out / "stage.txt") << "timing\n";
         auto timed = output(out / "batches.tsv");
@@ -71,8 +70,8 @@ void run(void* stream, const std::string& graph, const std::string& runtime, con
         }
     }
     output(out / "stage.txt") << "search\n";
-    // Fresh noise-free PUCT-128 per real MAIN observation, leaf batch 1. Batch
-    // across independent roots only. Keep addresses, groups and order across modes.
+    // Fresh noise-free PUCT-128 per MAIN observation; batch independent roots, never leaves (leaf
+    // batch 1). Preserve addresses, groups and order across modes.
     const cppsml::PuctSearchConfig cfg{128, 0.75, 0, {}, {0, {}}, true,
         cppsml::PuctCleanupAllocation{128, 0}, 128, cppsml::SearchProofConfig{4, 100000, 0}};
     cppsml::EatOnnxSearchEvaluator evaluator(graph, runtime, "panel", cppsml::PolicyLaw::Leaf, catalog, 4);

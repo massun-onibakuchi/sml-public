@@ -12,11 +12,6 @@
           },
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/spec_review_on_commit.py\" codex",
-            "timeout": 10
-          },
-          {
-            "type": "command",
             "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/colab-session-monitor.py\" --record-activity",
             "timeout": 10
           },
@@ -38,13 +33,12 @@
         ]
       }
     ],
-    "PostToolUse": [
+    "UserPromptSubmit": [
       {
-        "matcher": "^Bash$",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/spec_review_on_commit.py\" codex",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/doc_review.py\" codex",
             "timeout": 10
           }
         ]
@@ -53,6 +47,11 @@
     "Stop": [
       {
         "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/doc_review.py\" codex",
+            "timeout": 10
+          },
           {
             "type": "command",
             "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/colab-session-monitor.py\"",
@@ -81,6 +80,11 @@
           {
             "type": "command",
             "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/report_frontmatter_lint.py\" hook",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.agents/hooks/finding_catalog.py\" hook",
             "timeout": 10
           },
           {

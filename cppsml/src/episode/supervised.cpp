@@ -2,7 +2,7 @@
 
 #include "splendor/seed.hpp"
 #include "splendor/detail/episode.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 #include "cppsml/rule/rule_policy.hpp"
 #include "cppsml/common/game.hpp"
 
@@ -15,7 +15,6 @@
 namespace cppsml {
 namespace {
 
-// Each seat's teacher in one orientation: seat `s` holds teacher `(s - orientation) mod N`.
 struct OrientationPolicies {
     std::array<RulePolicy, kPlayerCount> teachers;
     std::array<std::uint16_t, kPlayerCount> indices{};
@@ -73,9 +72,7 @@ void play_orientation(
     const detail::EpisodeSeeds seeds = internal::addressed_episode_seeds(
         execution_root, "episode", start.coordinate, group_id, orientation);
 
-    // The teacher decides every exposed decision, MAIN and CLEANUP alike, from the view its
-    // actor holds then: a CLEANUP after a draw knows the revealed card. Each is recorded with
-    // the teacher's distribution as its target; forced decisions leave no record.
+    // A CLEANUP after a draw sees the revealed card; forced decisions leave no record.
     Decision decision{start.state, DecisionPhase::Main};
     const std::size_t first_decision = output.decisions.size();
     std::optional<TerminalFacts> terminal;
@@ -89,7 +86,7 @@ void play_orientation(
                 throw std::logic_error("decision choice count is outside uint16 range");
             }
             const PlayerView view = observe_actor(decision);
-            std::vector<float> target = rule_policy_law(
+            std::vector<float> target = produced_rule_policy_law(
                 policies.teachers[decision.state.current_player], view, max_game_plies,
                 catalog, choices);
             selected = sample_rule_choice(target, seeds.decision(decision));
@@ -102,7 +99,6 @@ void play_orientation(
             detail::play_choice(decision, choices[selected], seeds, max_game_plies, catalog);
     }
 
-    // Zero when every decision of the episode was forced.
     const std::size_t decision_count = output.decisions.size() - first_decision;
     if (decision_count > std::numeric_limits<std::uint32_t>::max()) {
         throw std::logic_error("episode decision count is outside uint32 range");

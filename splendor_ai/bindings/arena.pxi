@@ -15,7 +15,9 @@ cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
     ArenaEntrant make_model_raw_arena_entrant(
         const ActorSource&, const string&, double, bint, double, const optional[SearchProofConfig]&,
     ) except +
-    ArenaEntrant make_model_search_arena_entrant(const ActorSource&, const SearchConfig&) except +
+    ArenaEntrant make_model_search_arena_entrant(
+        const ActorSource&, const SearchConfig&, const optional[SearchBeliefConfig]&,
+    ) except +
     ValidationResult validate_entrant(const ArenaEntrant&) except +
     ValidationResult validate_clocked_entrant(const ArenaEntrant&) except +
     cppclass ArenaMatchupRequest:
@@ -25,8 +27,8 @@ cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
         uint64_t start_count
         void* selected_state_stream
         uint64_t state_count
-        bint privileged
         optional[ArenaClock] clock
+        bint record_choices
     vector[vector[ArenaStartResult]] run_arenas(
         const string&, uint32_t, const string&, const vector[ArenaMatchupRequest]&,
         uint16_t, uint16_t,
@@ -67,9 +69,6 @@ cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
         uint8_t* entity_masks
         uint8_t* unknown_cards
         float* decision_context
-        float* privileged_entity_tokens
-        uint8_t* privileged_entity_masks
-        uint8_t* privileged_unknown_cards
         int64_t* candidate_offsets
         float* candidate_action_tokens
         int64_t* entity_reference_indices
@@ -86,18 +85,14 @@ cdef extern from "cppsml/bindings/arena.hpp" namespace "cppsml::bindings":
 
 
 ARENA_WORK_FIELDS = _names(native_arena_work_fields())
-# Names of the native `ArenaResult` and `MatchTermination` codes, indexed by code: the
-# game's terminal reasons, then a bank run out in a time-controlled arena.
+# `timeout`: a timed arena's bank ran out.
 ARENA_RESULTS = ("loss", "draw", "win")
 ARENA_TERMINAL_REASONS = ("target_score_equal_turns", "max_game_plies", "timeout")
 
 
 cdef ArenaEntrant _arena_entrant(dict raw, dict actor):
-    """The native entrant of a resolved policy, every other field at its default. A model
-    policy plays `actor`, a published actor's `native` description; validation, which
-    reads only the configuration, passes none."""
+    """`actor`: a model's `native` description; `None` when validating."""
     cdef ActorSource source
-    # Every contract but the model policies' is a rule policy.
     if raw["contract"] not in {SEARCH_POLICY_CONTRACT, RAW_POLICY_CONTRACT}:
         return make_rule_arena_entrant(_rule_policy(raw))
     if actor is not None:
@@ -111,28 +106,26 @@ cdef ArenaEntrant _arena_entrant(dict raw, dict actor):
             null_share is not None, 0.0 if null_share is None else null_share,
             sml_proof_config(_json_text(raw["proof"])),
         )
-    return make_model_search_arena_entrant(source, _search_config(raw["search"]))
+    return make_model_search_arena_entrant(
+        source, _search_config(raw["search"]), _search_belief(raw.get("belief")))
 
 
 def _validate_policy(dict policy):
-    """Raise unless a resolved evaluation policy is a valid native arena player."""
     _require_valid(validate_entrant(_arena_entrant(policy, None)))
 
 
 def _validate_clocked_policy(dict policy):
-    """Raise unless a resolved evaluation policy can play a time-controlled arena."""
     _require_valid(validate_clocked_entrant(_arena_entrant(policy, None)))
 
 
-cdef dict _arena_games(const vector[ArenaStartResult]& starts, size_t players):
-    """One matchup of `players` entrants' games as typed columns written once natively
-    (`write_arena_games`): `[start, rotation]` per game, per-player results `[start,
-    rotation, player]`, physical-seat facts `[start, rotation, seat]`, work `[start,
-    rotation, player, ARENA_WORK_FIELDS]`; every game's exposed choice keys and behavior
-    log-probabilities as Arrow lists over the games in start-major order."""
-    import numpy as np
+cdef dict _arena_games(
+    const vector[ArenaStartResult]& starts, size_t players, bint record_choices
+):
+    """`ArenaGames` columns, written once natively (`write_arena_games`)."""
     import pyarrow as pa
-    cdef ArenaGameCounts counts = count_arena_games(starts)
+    cdef ArenaGameCounts counts
+    if record_choices:
+        counts = count_arena_games(starts)
     cdef ArenaGameColumns columns
     cdef size_t start_count = starts.size()
     games = (start_count, players)
@@ -141,15 +134,10 @@ cdef dict _arena_games(const vector[ArenaStartResult]& starts, size_t players):
         "episode_seed": np.empty(games, dtype=np.uint64),
         "terminal_reason": np.empty(games, dtype=np.uint8),
         "result": np.empty((*games, players), dtype=np.uint8),
-        "final_prestige": np.empty((*games, PLAYER_COUNT), dtype=np.uint16),
-        "purchased_cards": np.empty((*games, PLAYER_COUNT), dtype=np.uint8),
+        "final_prestige": np.empty((*games, players), dtype=np.uint16),
+        "purchased_cards": np.empty((*games, players), dtype=np.uint8),
         "work": np.empty((*games, players, len(ARENA_WORK_FIELDS)), dtype=np.uint64),
     }
-    choice_offsets = np.empty(start_count * players + 1, dtype=np.int64)
-    key_offsets = np.empty(counts.choices + 1, dtype=np.int64)
-    keys = np.empty(counts.key_bytes, dtype=np.uint8)
-    log_probability = np.empty(counts.choices, dtype=np.float64)
-    has_log_probability = np.empty(counts.choices, dtype=np.bool_)
     columns.start_coordinate = <uint64_t*>_data(out["start_coordinate"])
     columns.episode_seed = <uint64_t*>_data(out["episode_seed"])
     columns.terminal_reason = <uint8_t*>_data(out["terminal_reason"])
@@ -157,41 +145,52 @@ cdef dict _arena_games(const vector[ArenaStartResult]& starts, size_t players):
     columns.final_prestige = <uint16_t*>_data(out["final_prestige"])
     columns.purchased_cards = <uint8_t*>_data(out["purchased_cards"])
     columns.work = <uint64_t*>_data(out["work"])
-    columns.choice_offsets = <int64_t*>_data(choice_offsets)
-    columns.key_offsets = <int64_t*>_data(key_offsets)
-    columns.keys = <char*>_data(keys)
-    columns.log_probability = <double*>_data(log_probability)
-    columns.has_log_probability = <uint8_t*>_data(has_log_probability)
+    if record_choices:
+        choice_offsets = np.empty(start_count * players + 1, dtype=np.int64)
+        key_offsets = np.empty(counts.choices + 1, dtype=np.int64)
+        keys = np.empty(counts.key_bytes, dtype=np.uint8)
+        log_probability = np.empty(counts.choices, dtype=np.float64)
+        has_log_probability = np.empty(counts.choices, dtype=np.bool_)
+        columns.choice_offsets = <int64_t*>_data(choice_offsets)
+        columns.key_offsets = <int64_t*>_data(key_offsets)
+        columns.keys = <char*>_data(keys)
+        columns.log_probability = <double*>_data(log_probability)
+        columns.has_log_probability = <uint8_t*>_data(has_log_probability)
+    else:
+        columns.choice_offsets = NULL
+        columns.key_offsets = NULL
+        columns.keys = NULL
+        columns.log_probability = NULL
+        columns.has_log_probability = NULL
     with nogil:
         write_arena_games(starts, columns)
-    out["choices"] = pa.LargeListArray.from_arrays(
-        choice_offsets,
-        pa.LargeStringArray.from_buffers(
-            counts.choices, pa.py_buffer(key_offsets), pa.py_buffer(keys)
-        ),
-    )
-    out["choice_log_probabilities"] = pa.LargeListArray.from_arrays(
-        choice_offsets, pa.array(log_probability, mask=~has_log_probability)
-    )
+    if record_choices:
+        out["choices"] = pa.LargeListArray.from_arrays(
+            choice_offsets,
+            pa.LargeStringArray.from_buffers(
+                counts.choices, pa.py_buffer(key_offsets), pa.py_buffer(keys)
+            ),
+        )
+        out["choice_log_probabilities"] = pa.LargeListArray.from_arrays(
+            choice_offsets, pa.array(log_probability, mask=~has_log_probability)
+        )
+    else:
+        out["choices"] = None
+        out["choice_log_probabilities"] = None
     return out
 
 
-cdef dict _arena_rows(vector[vector[ArenaStartResult]]& matchups, bint privileged):
-    """The recorded rows of a run's matchups as one set of NumPy columns, each written once
-    natively (the native trajectories are released as they are copied)."""
-    import numpy as np
+cdef dict _arena_rows(vector[vector[ArenaStartResult]]& matchups):
+    """Recorded rows as NumPy columns, freeing native trajectories as copied."""
     cdef ArenaRowCounts counts = count_arena_rows(matchups)
     cdef ArenaRowColumns columns
-    layout = dict(EAT_LAYOUT)
+    layout = _EAT_LAYOUT
     decisions, candidates = counts.decisions, counts.candidates
     entities, width = layout["entity_count"], layout["entity_width"]
-    view_shapes = {
+    out = {name: np.empty(shape, dtype=dtype) for name, (shape, dtype) in {
         "entity_tokens": ((decisions, entities, width), np.float32),
         "entity_masks": ((decisions, entities), np.bool_),
         "unknown_cards": ((decisions, layout["card_count"]), np.bool_),
-    }
-    out = {name: np.empty(shape, dtype=dtype) for name, (shape, dtype) in {
-        **view_shapes,
         "game": ((decisions,), np.int64),
         "seat": ((decisions,), np.uint8),
         "phase": ((decisions,), np.uint8),
@@ -212,10 +211,6 @@ cdef dict _arena_rows(vector[vector[ArenaStartResult]]& matchups, bint privilege
         "tree_intent": ((candidates,), np.uint16),
         "null_take": ((candidates,), np.bool_),
     }.items()}
-    hidden = (
-        {name: np.empty(shape, dtype=dtype) for name, (shape, dtype) in view_shapes.items()}
-        if privileged else None
-    )
     columns.game = <int64_t*>_data(out["game"])
     columns.seat = <uint8_t*>_data(out["seat"])
     columns.phase = <uint8_t*>_data(out["phase"])
@@ -238,13 +233,8 @@ cdef dict _arena_rows(vector[vector[ArenaStartResult]]& matchups, bint privilege
     columns.tree_family = <uint8_t*>_data(out["tree_family"])
     columns.tree_intent = <uint16_t*>_data(out["tree_intent"])
     columns.null_take = <uint8_t*>_data(out["null_take"])
-    if hidden is not None:
-        columns.privileged_entity_tokens = <float*>_data(hidden["entity_tokens"])
-        columns.privileged_entity_masks = <uint8_t*>_data(hidden["entity_masks"])
-        columns.privileged_unknown_cards = <uint8_t*>_data(hidden["unknown_cards"])
     with nogil:
         write_arena_rows(matchups, columns)
-    out["privileged"] = hidden
     return out
 
 
@@ -265,7 +255,7 @@ def _run_arenas(
     call), `record` (whether its decisions return as training rows) and `allocation` (its
     resolved time allocation, `None` for the default); `arena_root`, `start_count`, a
     `selected_state_reader` (`None` plays initial setups, otherwise the `arena-start`
-    selection from a population of `state_count`), `privileged`, and `time_control`
+    selection from a population of `state_count`), `record_choices`, and `time_control`
     (`None`, or a resolved clock: `kind`, the `milliseconds` each player is allowed, and
     `simulated`, `None` for the host's time or resolved per-work costs). Returns every
     matchup's games as typed columns (`_arena_games`) and the run's recorded rows as one set
@@ -288,7 +278,7 @@ def _run_arenas(
         raise ValueError("concurrent_games must be a positive uint16")
     if not 0 < parallel_workers <= 0xffff:
         raise ValueError("parallel_workers must be a positive uint16")
-    # The streams' capsules stay referenced until native play has consumed them.
+    # Keep stream capsules alive until native play consumes them.
     capsules = []
     for matchup in matchups:
         if not 0 <= matchup["arena_root"] <= 0xffffffffffffffff:
@@ -314,7 +304,7 @@ def _run_arenas(
             capsules.append(reader.__arrow_c_stream__())
             request.selected_state_stream = _stream_pointer(capsules[-1], "selected_state_reader")
             request.state_count = matchup["state_count"]
-        request.privileged = matchup["privileged"]
+        request.record_choices = matchup.get("record_choices", True)
         request.clock.reset()
         time_control = matchup["time_control"]
         if time_control is not None:
@@ -327,20 +317,21 @@ def _run_arenas(
                 clock.simulated = optional[SimulatedTime](_simulated_time(time_control["simulated"]))
             request.clock = optional[ArenaClock](clock)
         requests.push_back(request)
-    recorded = [m for m in matchups if any(e["record"] for e in m["entrants"])]
-    privileged = {bool(m["privileged"]) for m in recorded}
-    if len(privileged) > 1:
-        raise ValueError("recorded matchups disagree on the privileged view")
+    has_recorded = any(e["record"] for m in matchups for e in m["entrants"])
     native_concurrent, native_workers = concurrent_games, parallel_workers
-    # Native play holds no Python state: other Python threads run meanwhile.
+    # Native play touches no Python state.
     with nogil:
         results = run_arenas(
             native_catalog, max_game_plies, native_library, requests,
             native_concurrent, native_workers,
         )
     games = [
-        _arena_games(results[index], len(matchups[index]["entrants"]))
+        _arena_games(
+            results[index],
+            len(matchups[index]["entrants"]),
+            matchups[index].get("record_choices", True),
+        )
         for index in range(results.size())
     ]
-    rows = _arena_rows(results, privileged == {True}) if recorded else None
+    rows = _arena_rows(results) if has_recorded else None
     return games, rows

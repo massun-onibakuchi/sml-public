@@ -11,7 +11,7 @@
 namespace cppsml {
 namespace {
 
-// Per-thread counts of one decision's tree, reused across decisions.
+// Per-thread, reused across decisions.
 struct TreeCounts {
     std::array<std::size_t, kActionFamilyCount> family_intents{};
     std::vector<std::size_t> intent_leaves;
@@ -33,14 +33,11 @@ ValidationResult validate_stage_reference(const StageReference& reference) {
     return ValidationResult{true, {}};
 }
 
-void stage_reference(
+void write_stage_reference_masses(
     const std::span<const ActionNode> nodes,
     const StageReference& reference,
     const std::span<StageLogMass> out) {
     if (out.size() != nodes.size()) throw std::logic_error("stage reference is not aligned");
-    if (const ValidationResult valid = validate_stage_reference(reference); !valid) {
-        throw std::invalid_argument(valid.message);
-    }
     TreeCounts& counts = TreeCounts::local();
     counts.family_intents.fill(0);
     counts.intent_leaves.assign(nodes.size(), 0);
@@ -77,9 +74,12 @@ void stage_reference(
 std::vector<double> exploration_law(
     const std::span<const ActionNode> nodes,
     const StageReference& reference) {
+    if (const ValidationResult valid = validate_stage_reference(reference); !valid) {
+        throw std::invalid_argument(valid.message);
+    }
     thread_local std::vector<StageLogMass> masses;
     masses.resize(nodes.size());
-    stage_reference(nodes, reference, masses);
+    write_stage_reference_masses(nodes, reference, masses);
     std::vector<double> law(nodes.size());
     for (std::size_t index = 0; index < nodes.size(); ++index) {
         const StageLogMass& mass = masses[index];
@@ -88,18 +88,9 @@ std::vector<double> exploration_law(
     return law;
 }
 
-std::string_view policy_law_name(const PolicyLaw law) {
-    switch (law) {
-        case PolicyLaw::Leaf: return "leaf";
-        case PolicyLaw::Staged: return "staged";
-    }
-    return {};
-}
-
 PolicyLaw policy_law_named(const std::string_view name) {
-    for (const PolicyLaw law : {PolicyLaw::Leaf, PolicyLaw::Staged}) {
-        if (name == policy_law_name(law)) return law;
-    }
+    if (name == "leaf") return PolicyLaw::Leaf;
+    if (name == "staged") return PolicyLaw::Staged;
     throw std::invalid_argument("unknown policy law: " + std::string(name));
 }
 
@@ -110,7 +101,7 @@ void write_law_logits(
     if (scores.size() != nodes.size()) throw std::logic_error("policy scores are not aligned");
     if (law == PolicyLaw::Leaf) return;
     constexpr double kAbsent = -std::numeric_limits<double>::infinity();
-    // Per intent and per family: the best member and the log-sum-exp above it.
+    // Per intent/family: best member and log-sum-exp above it.
     thread_local std::vector<double> intent_best;
     thread_local std::vector<double> intent_credit;
     std::array<double, kActionFamilyCount> family_best;
@@ -130,8 +121,7 @@ void write_law_logits(
         const std::size_t intent = nodes[index].intent;
         intent_credit[intent] += std::exp(static_cast<double>(scores[index]) - intent_best[intent]);
     }
-    // An intent's members share its family, so each present intent is read once, at its
-    // first member.
+    // Each intent read once, at its first member.
     for (std::size_t index = 0; index < nodes.size(); ++index) {
         const std::size_t intent = nodes[index].intent;
         const auto family = static_cast<std::size_t>(nodes[index].family);

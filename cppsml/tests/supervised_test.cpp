@@ -13,9 +13,8 @@
 #include <filesystem>
 #include <vector>
 
-// Every gem is held, all three reserves are full and nothing is affordable, so the
-// actor's only move is the forced pass, its only cleanup is empty, and the pass
-// reaches the cap: the episode ends without a single discretionary decision.
+// Gems held, reserves full, nothing affordable: only a forced pass and empty cleanup until the
+// cap.
 TEST(SupervisedTest, AnEpisodeOfForcedDecisionsEndsWithNoRecord) {
     const auto catalog = splendor::Catalog::load(
         CPPSML_CATALOG);

@@ -1,8 +1,7 @@
-// What this browser keeps: every started game's full log (the board's archive) and the
-// player's preferences.
+// Browser storage: every started game's full log and the player's preferences.
 
 import { engineError, type Engine } from "./engine.js";
-import type { BackendPreference } from "./inference.js";
+import type { Backend, BackendPreference } from "./inference.js";
 import { LOG_CONTRACT } from "./match.js";
 
 export interface Preferences {
@@ -11,7 +10,12 @@ export interface Preferences {
   effects: boolean;
 }
 
-// A preference added later reads as its default in records stored before it.
+export interface PreferencesView extends Preferences {
+  webgpu: boolean;
+  active_backend: Backend | null;
+}
+
+// Preferences added later read as defaults in older records.
 const DEFAULT_PREFERENCES: Preferences = { backend: "auto", table: "3d", effects: true };
 
 function request<T>(operation: IDBRequest<T>): Promise<T> {
@@ -21,8 +25,7 @@ function request<T>(operation: IDBRequest<T>): Promise<T> {
   return promise;
 }
 
-// Version 2 drops version 1's upload queue and its per-browser identifier, kept in the
-// preferences record, which therefore resets.
+// Version 2 drops v1's upload queue and per-browser ID, resetting preferences.
 function openDatabase(): Promise<IDBDatabase> {
   const opening = indexedDB.open("sml-web", 2);
   opening.onupgradeneeded = () => {
@@ -79,8 +82,7 @@ export class Store {
     });
   }
 
-  // A game's full log replaces its earlier versions; the log stays JSON text, as the native
-  // match wrote it. Games of an earlier schema keep their own records and list unreadable.
+  // Earlier-schema games keep their records and list unreadable.
   async saveGame(gameId: string, log: string): Promise<void> {
     await this.run("games", "readwrite", (store) => store.put({ game_id: gameId, log }));
   }
@@ -102,9 +104,7 @@ interface StoredGame {
   log?: unknown;
 }
 
-// Every archived game, newest first, and each agent's ordinary record against humans, as
-// JSON text: the native listing the localhost archive serves (`splendor::play::log_summary`,
-// `archive_records`).
+// The native listing the localhost archive serves, newest first.
 export function listing(engine: Engine, games: StoredGame[]): string {
   const entries: string[] = [];
   const summaries: string[] = [];

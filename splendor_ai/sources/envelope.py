@@ -1,4 +1,4 @@
-"""Publication and verification of durable PV source envelopes."""
+"""Publish and verify durable PV source envelopes."""
 
 from __future__ import annotations
 
@@ -15,13 +15,12 @@ from splendor_ai.artifacts.scalars import (
     sha256_digest,
     uint,
 )
-from splendor_ai.artifacts.envelope import open_manifest, verify_inventory, verify_payload
-from splendor_ai.artifacts.identity import canonical_json_bytes, manifest_payload_sha256
+from splendor_ai.artifacts.envelope import open_manifest, seal_manifest, verify_inventory, verify_payload
+from splendor_ai.artifacts.identity import manifest_payload_sha256
 from splendor_ai.artifacts.parquet import part_descriptor
 from splendor_ai.starts.states import resolve_start_source
 
-# The row-target contracts every PV source declares: the candidate-aligned policy target
-# and the terminal WDL.
+# Declared row targets.
 POLICY_TARGET_CONTRACT = "sml-candidate-policy-target-v1"
 VALUE_TARGET_CONTRACT = "sml-terminal-wdl-v1"
 
@@ -73,7 +72,7 @@ def publish_pv_source_manifest(
     decision_rows: int,
     source: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Publish one PV source manifest after its Parquet payloads are closed."""
+    """Publish after payloads close."""
     manifest: dict[str, Any] = {
         "artifact_contract": artifact_contract,
         **game_identity(),
@@ -97,8 +96,7 @@ def publish_pv_source_manifest(
         },
         "source": source,
     }
-    manifest["payload_sha256"] = manifest_payload_sha256(manifest)
-    (root / "manifest.json").write_bytes(canonical_json_bytes(manifest))
+    (root / "manifest.json").write_bytes(seal_manifest(manifest))
     return manifest
 
 
@@ -110,11 +108,9 @@ def _verify_manifest(
     episode_schema_id: str,
     decision_schema_id: str,
     verify_source: Callable[[Any], None],
+    forks: bool,
 ) -> dict[str, list[Mapping[str, Any]]]:
-    """Decide everything a durable PV manifest decides without its payload bytes.
-
-    Returns each table's declared file descriptors.
-    """
+    """Check all but payload bytes; return each table's declared files."""
     closed(manifest, _MANIFEST_FIELDS, f"{kind} manifest")
     if manifest["artifact_contract"] != artifact_contract:
         raise ValueError(f"unsupported {kind} artifact contract")
@@ -128,7 +124,7 @@ def _verify_manifest(
     }.items():
         if manifest[field] != expected:
             raise ValueError(f"manifest {field} is incompatible")
-    if resolve_start_source(manifest["start_source"]) != manifest["start_source"]:
+    if resolve_start_source(manifest["start_source"], forks=forks) != manifest["start_source"]:
         raise ValueError("manifest start_source is not resolved")
     uint(manifest["max_game_plies"], 32, "max_game_plies", positive=True)
     decimal_uint(manifest["execution_root"], 64, "execution_root")
@@ -178,8 +174,9 @@ def verify_pv_envelope(
     episode_schema_id: str,
     decision_schema_id: str,
     verify_source: Callable[[Any], None],
+    forks: bool = False,
 ) -> tuple[Path, Mapping[str, Any], dict[str, list[Path]]]:
-    """Verify one PV source manifest, its provenance, and its payload parts."""
+    """Only a fork-playing source (search self-play) accepts a `forks` start source."""
     root, manifest = open_manifest(path, "artifact")
     declared = _verify_manifest(
         manifest,
@@ -188,6 +185,7 @@ def verify_pv_envelope(
         episode_schema_id=episode_schema_id,
         decision_schema_id=decision_schema_id,
         verify_source=verify_source,
+        forks=forks,
     )
     paths = {
         table: [_verify_part(root, entry, table) for entry in entries]

@@ -8,14 +8,10 @@ namespace cppsml {
 
 namespace {
 
-// A settled stop needs this many new simulations of the decision: fewer cannot measure
-// the search's rate.
+// Fewer new simulations cannot measure the rate.
 constexpr std::uint64_t kSettleSimulations = 32;
-// An extension never takes more than this share of the bank.
 constexpr double kExtensionBankShare = 1.0 / 3.0;
-// The rate window is this share of the soft budget.
 constexpr double kRateWindowShare = 0.125;
-// A choice challenges the leader only with this share of the leader's visits.
 constexpr double kChallengerSupport = 0.125;
 
 ValidationResult invalid(const char* message) { return ValidationResult{false, message}; }
@@ -26,7 +22,6 @@ ValidationResult validate_time_allocation(const TimeAllocation& allocation) {
     if (!std::isfinite(allocation.horizon_turns) || allocation.horizon_turns <= 0.0) {
         return invalid("time allocation horizon_turns must be positive");
     }
-    // A share of the bank below one is what keeps the bank from running out.
     if (!std::isfinite(allocation.minimum_turns_to_go) || allocation.minimum_turns_to_go <= 1.0) {
         return invalid("time allocation minimum_turns_to_go must exceed one");
     }
@@ -144,7 +139,6 @@ bool TurnTimer::due(const SearchProgress& progress) {
         window_simulations_ = work.simulations;
     }
     if (turn_ms >= hard_ms_) return finish(TurnTimerEnd::Budget);
-    // Only a selection by visits is read from the root's visit standing.
     const bool judged = progress.selects_by_visits;
     const bool past_soft = turn_ms >= soft_ms_;
     const bool extends = judged && hard_ms_ > soft_ms_;
@@ -160,8 +154,7 @@ bool TurnTimer::due(const SearchProgress& progress) {
         extended_ = true;
     }
     if (!settles) return false;
-    // What the turn can still add: an unstable root may search on to the hard budget, and
-    // the simulations in flight land wherever they were sent.
+    // Unstable roots may run to the hard budget; in-flight simulations land wherever sent.
     const double rate =
         std::max(static_cast<double>(work.simulations) / decision_ms, window_rate_);
     const double left_ms = (unstable && extends ? hard_ms_ : soft_ms_) - turn_ms;

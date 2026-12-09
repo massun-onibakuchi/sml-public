@@ -128,8 +128,10 @@ Resolved [teacher](rule-policy.md#resolution) JSON is exact provenance.
 
 [self_play.py](../../splendor_ai/sources/self_play.py) owns `search_self_play` provenance:
 one leaf-law generator of either [actor kind](experiment-system.md#actors), supported
-resolved search, optional [playout cap](self-play-loop.md#playout-cap), and nullable loop
-identity/generation.
+resolved search, optional [playout cap](self-play-loop.md#playout-cap), nullable loop
+identity/generation, and an optional `belief` (`temperature`, `floor`) under which every
+search [tracks concealed reserves](search.md#belief-tracking) with the generator as its
+self-model. A source without the member searched under the uniform prior.
 
 ## Publication invariants
 

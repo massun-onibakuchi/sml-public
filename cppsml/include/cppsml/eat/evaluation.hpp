@@ -18,8 +18,7 @@
 #include <string>
 #include <vector>
 
-// The `sml-eat-onnx-interface-v4` batch of EAT feature rows and its outputs, independent of
-// the runtime that evaluates it (native ONNX Runtime or a browser's).
+// `sml-eat-onnx-interface-v4` batch and outputs, runtime-independent (native ORT or browser).
 namespace cppsml {
 
 struct EvaluationBatch {
@@ -30,8 +29,8 @@ struct EvaluationBatch {
     std::vector<std::array<float, 3>> wdl_logits;
 };
 
-// Reusable buffers for a runtime that evaluates an EAT graph outside C++. Pack the
-// pending decisions, then decode that same batch's padded scores and WDL logits.
+// Buffers for non-C++ runtimes: pack, then decode the same batch's padded scores and WDL
+// logits.
 struct EatExternalBatch {
     void pack(std::span<const SearchEvaluationInput> leaves, const Catalog& catalog);
     std::span<SearchEvaluation> decode(
@@ -55,14 +54,13 @@ private:
     std::vector<SearchEvaluation> evaluations_;
 };
 
-// Executes independent row work; an empty loop means sequential execution.
+// Empty loop = sequential.
 using RowLoop = std::function<void(std::size_t, const std::function<void(std::size_t)>&)>;
 
 float wdl_scalar(const std::array<float, 3>& logits);
 
 namespace internal {
 
-// The product of `factors`, rejecting a `size_t` overflow of tensor `field`.
 inline std::size_t checked_product(
     const std::initializer_list<std::size_t> factors,
     const char* field) {
@@ -78,29 +76,22 @@ inline std::size_t checked_product(
 
 }  // namespace internal
 
-// Packs `rows` into `batch`'s `sml-eat-onnx-interface-v4` tensors,
-// row-major, padded to the widest row and reusing its buffers. A padded candidate has zero
-// tokens, null references, no eligible noble and a false action mask. `loop` writes each
-// row's slices, padding included, then calls `written(row)`, so rows may run concurrently.
-//
-// `Batch` holds `batch_size`, `candidate_width` and one resizable contiguous buffer per
-// input tensor, named as the graph inputs.
-template <typename Batch, typename Written>
+// Row-major, padded to the widest row (zero tokens, null references, no eligible noble, false
+// mask); rows may run concurrently. `Batch` has `batch_size`, `candidate_width` and one buffer
+// per input, named as the graph inputs.
+template <typename Batch>
 void pack_eat_batch(
     const std::span<const EatFeatureRow* const> rows,
     const RowLoop& loop,
-    Batch& batch,
-    const Written& written) {
+    Batch& batch) {
     using internal::checked_product;
     if (rows.empty()) {
         throw std::invalid_argument("EAT ONNX evaluation batch is empty");
     }
     std::size_t width = 0;
     for (const EatFeatureRow* row : rows) {
-        if (row->candidate_action_tokens.empty()
-            || row->candidate_action_tokens.size() != row->entity_reference_indices.size()
-            || row->candidate_action_tokens.size() != row->eligible_nobles.size()) {
-            throw std::invalid_argument("EAT feature row candidate alignment is invalid");
+        if (row->candidate_action_tokens.empty()) {
+            throw std::invalid_argument("EAT feature row has no candidates");
         }
         width = std::max(width, row->candidate_action_tokens.size());
     }
@@ -157,7 +148,6 @@ void pack_eat_batch(
             }
             batch.action_masks[flat] = 1;
         }
-        written(index);
     };
     if (loop) {
         loop(count, write);
@@ -166,11 +156,9 @@ void pack_eat_batch(
     }
 }
 
-// The search evaluation of `input` from its row of an `sml-eat-onnx-interface-v4` batch's
-// outputs: the leading `input.choices.size()` scores of its padded policy row as the
-// actor's `law` logits (`write_law_logits` over the choices' action tree), and its
-// actor-relative loss/draw/win logits as a scalar placed at the acting seat and negated
-// for the other seat (two-player zero-sum). Search validates what it installs.
+// Leading `input.choices.size()` scores are the actor's `law` logits (`write_law_logits`);
+// actor-relative loss/draw/win logits become a scalar at the acting seat, negated for the other
+// (zero-sum). Search validates what it installs.
 inline void decode_eat_evaluation(
     const SearchEvaluationInput& input,
     const std::span<const float> policy_row,

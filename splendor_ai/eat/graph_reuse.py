@@ -1,22 +1,11 @@
 """Reuse of this process's last exported EAT graph for new weights of the same model.
 
-The exported graph of an EAT model is a function of its configuration and parameter shapes,
-not of its weights: every initializer is a parameter, a structural constant, or a constant
-the ONNX optimizer folded from parameters alone (a transpose, a selected row, a product).
-A repeated export of one configuration therefore rebinds the parameters, and recomputes
-each folded constant from its unoptimized subgraph with the optimizer's own ONNX reference
-kernels, instead of tracing and optimizing again. The rebound graph is byte-identical to a
-fresh export; the caller's parity probes still validate every export.
-
-Planning classifies initializers using the unoptimized graph and the template's own weights,
-then checks the rebinding differentially: a copy of the model with every floating tensor
-perturbed is traced afresh and must equal its rebound graph
-byte for byte, which exposes merged or weight-dependent constants the structure cannot show.
-A configuration that fails either step, or any later rebinding, stays on the tracing path for
-the rest of the process. A template whose own weights contain two identical tensors is never
-kept, since the optimizer may have merged them. The process retains one template: its
-optimized graph and a copy of its weights.
+Initializers are parameters, structural constants or parameter-only folds, so a repeat
+export rebinds parameters and recomputes folds, byte-identical to tracing. A perturbed
+copy traced afresh must match its rebinding; any failure, or a template with duplicate
+tensors (possibly merged), keeps tracing for the process.
 """
+
 from __future__ import annotations
 
 import copy
@@ -37,7 +26,7 @@ _LOG = logging.getLogger(__name__)
 class _Template:
     key: tuple
     graph: onnx.ModelProto  # optimized, before export metadata
-    source: dict[str, np.ndarray]  # the template's own parameter and buffer values
+    source: dict[str, np.ndarray]
     planned: bool = False
     folds: dict[str, ReferenceEvaluator] = field(default_factory=dict)
     structural: set[str] = field(default_factory=set)
@@ -45,13 +34,12 @@ class _Template:
 
 _lock = threading.Lock()
 _last: _Template | None = None
-_declined: set[tuple] = set()  # configurations whose graph cannot be rebound exactly
+_declined: set[tuple] = set()
 
-# Inputs these operators read for their static shape or element type only: an initializer
-# behind them depends on no tensor value there.
+# Shape/dtype-only inputs.
 _STRUCTURAL_INPUTS = {"Shape": (0,), "Size": (0,), "CastLike": (1,)}
 
-Trace = Callable[[torch.nn.Module, bool], onnx.ModelProto]  # (model, optimize) -> graph
+Trace = Callable[[torch.nn.Module, bool], onnx.ModelProto]
 
 
 def _state(model: torch.nn.Module) -> dict[str, np.ndarray]:
@@ -63,17 +51,22 @@ def _key(model: torch.nn.Module, state: dict[str, np.ndarray]) -> tuple:
 
 
 def _distinct(state: dict[str, np.ndarray]) -> bool:
-    seen = set()
+    buckets: dict[tuple[tuple[int, ...], str], list[np.ndarray]] = {}
     for value in state.values():
-        identity = (value.shape, value.dtype.str, np.ascontiguousarray(value).tobytes())
-        if identity in seen:
-            return False
-        seen.add(identity)
+        buckets.setdefault((value.shape, value.dtype.str), []).append(value)
+    for group in buckets.values():
+        if len(group) < 2:
+            continue
+        seen = set()
+        for value in group:
+            raw = np.ascontiguousarray(value).tobytes()
+            if raw in seen:
+                return False
+            seen.add(raw)
     return True
 
 
 def remember(model: torch.nn.Module, graph: onnx.ModelProto) -> None:
-    """Keep a fresh export's graph as its configuration's template."""
     global _last
     state = _state(model)
     key = _key(model, state)
@@ -88,11 +81,14 @@ def remember(model: torch.nn.Module, graph: onnx.ModelProto) -> None:
         _last = _Template(key, template, {name: value.copy() for name, value in state.items()})
 
 
-def _fold(name: str, raw: onnx.ModelProto, parameters: set[str]) -> onnx.ModelProto | None | bool:
-    """The parameter-only program computing `name`; None for a structural constant; False when
-    its provenance is unproven or it reads a model input."""
-    producers = {output: node for node in raw.graph.node for output in node.output}
-    initializers = {item.name: item for item in raw.graph.initializer}
+def _fold(
+    name: str,
+    raw: onnx.ModelProto,
+    parameters: set[str],
+    producers: dict[str, onnx.NodeProto],
+    initializers: dict[str, onnx.TensorProto],
+) -> onnx.ModelProto | None | bool:
+    """Parameter-only program for `name`; None if structural; False if unproven."""
     needed, used, constants, structural = set(), set(), set(), False
     pending = [name]
     while pending:
@@ -110,7 +106,7 @@ def _fold(name: str, raw: onnx.ModelProto, parameters: set[str]) -> onnx.ModelPr
             structural |= bool(skipped)
             pending.extend(item for index, item in enumerate(node.input) if index not in skipped)
         else:
-            return False  # a model input, or a name the optimizer introduced
+            return False
     if not used:
         return None
     if structural:
@@ -134,13 +130,73 @@ def _encoded(value: np.ndarray, item: onnx.TensorProto) -> bytes | None:
     return np.ascontiguousarray(value).tobytes()
 
 
+def _fused_unsqueeze_axes(
+    item: onnx.TensorProto,
+    optimized: onnx.GraphProto,
+    raw: onnx.GraphProto,
+    parameters: dict[str, np.ndarray],
+    producers: dict[str, onnx.NodeProto],
+    literals: dict[str, onnx.TensorProto],
+) -> bool:
+    if item.data_type != onnx.TensorProto.INT64 or tuple(item.dims) != (2,):
+        return False
+    if any(output.name == item.name for output in optimized.output):
+        return False
+    if any(a.HasField("g") or a.graphs for node in optimized.node for a in node.attribute):
+        return False
+    dynamic = parameters.keys() | {value.name for value in raw.input}
+
+    def axis(name):
+        if name in dynamic:
+            return None
+        tensor = literals.get(name)
+        if tensor is not None:
+            if tensor.data_location == onnx.TensorProto.EXTERNAL:
+                return None
+            value = onnx.numpy_helper.to_array(tensor)
+        else:
+            constant = producers.get(name)
+            if constant is None or constant.domain or constant.op_type != "Constant":
+                return None
+            if len(constant.attribute) != 1:
+                return None
+            attribute = constant.attribute[0]
+            if attribute.name == "value_ints":
+                value = np.array(attribute.ints, dtype=np.int64)
+            elif attribute.name == "value" and attribute.t.data_location != onnx.TensorProto.EXTERNAL:
+                value = onnx.numpy_helper.to_array(attribute.t)
+            else:
+                return None
+        return int(value[0]) if value.dtype == np.int64 and value.shape == (1,) and value[0] >= 0 else None
+
+    def unsqueeze(node):
+        return node is not None and not node.domain and node.op_type == "Unsqueeze" and len(node.input) == 2
+
+    uses = [node for node in optimized.node if item.name in node.input]
+    for node in uses:
+        if not unsqueeze(node) or node.input[1] != item.name or node.input[0] == item.name:
+            return False
+        outer = producers.get(node.output[0])
+        if not unsqueeze(outer):
+            return False
+        inner = producers.get(outer.input[0])
+        if not unsqueeze(inner):
+            return False
+        first, second = axis(inner.input[1]), axis(outer.input[1])
+        if first is None or second is None:
+            return False
+        axes = sorted((first + (second <= first), second))
+        if _encoded(np.array(axes, dtype=np.int64), item) != item.raw_data:
+            return False
+    return bool(uses)
+
+
 def _prove(template: _Template, unoptimized: onnx.ModelProto) -> str | None:
-    """Classify optimized initializers as parameters, structural constants, or reproducible
-    folds. Return the reason to reject a template that cannot be classified."""
-    consumed = {item.name for item in unoptimized.graph.initializer} & set(template.source)
-    known = {item.name for item in unoptimized.graph.initializer} | {
-        output for node in unoptimized.graph.node for output in node.output}
-    weight_types = {value.dtype for value in template.source.values()}
+    """Returns the rejection reason, if any."""
+    producers = {output: node for node in unoptimized.graph.node for output in node.output}
+    initializers = {item.name: item for item in unoptimized.graph.initializer}
+    consumed = set(initializers) & set(template.source)
+    known = set(initializers) | set(producers)
     accounted = set()
     for item in template.graph.graph.initializer:
         if not item.HasField("raw_data") or item.data_location == onnx.TensorProto.EXTERNAL:
@@ -151,11 +207,14 @@ def _prove(template: _Template, unoptimized: onnx.ModelProto) -> str | None:
             accounted.add(item.name)
             continue
         if item.name not in known:
-            if onnx.helper.tensor_dtype_to_np_dtype(item.data_type) in weight_types:
-                return f"optimizer-introduced initializer {item.name} has a weight type"
+            if not _fused_unsqueeze_axes(
+                item, template.graph.graph, unoptimized.graph, template.source,
+                producers, initializers,
+            ):
+                return f"optimizer-introduced initializer {item.name} has no traced provenance"
             template.structural.add(item.name)
             continue
-        program = _fold(item.name, unoptimized, consumed)
+        program = _fold(item.name, unoptimized, consumed, producers, initializers)
         if program is False:
             return f"initializer {item.name} has no parameter-only provenance"
         if program is None:
@@ -173,7 +232,7 @@ def _prove(template: _Template, unoptimized: onnx.ModelProto) -> str | None:
 
 
 def _perturbed(model: torch.nn.Module) -> torch.nn.Module:
-    """A copy with every floating tensor moved independently (caller RNG untouched)."""
+    """Caller RNG untouched."""
     other = copy.deepcopy(model)
     generator = torch.Generator().manual_seed(0x5EED)
     with torch.no_grad():
@@ -213,10 +272,7 @@ def _plan(template: _Template, model: torch.nn.Module, trace: Trace) -> str | No
 
 
 def refreshed(model: torch.nn.Module, trace: Trace) -> onnx.ModelProto | None:
-    """`model`'s graph rebuilt from its configuration's template, or None to trace afresh.
-
-    A configuration's first rebinding plans its template with one unoptimized and one
-    optimized trace."""
+    """None: trace afresh."""
     global _last
     state = _state(model)
     with _lock:
@@ -230,7 +286,7 @@ def refreshed(model: torch.nn.Module, trace: Trace) -> onnx.ModelProto | None:
                     raise RuntimeError(reason)
                 template.planned = True
             return _rebind(template, state)
-        except Exception as error:  # any planning or rebinding failure keeps the tracing path
+        except Exception as error:  # failure keeps tracing
             _LOG.warning("EAT ONNX export keeps tracing this configuration: %s", error)
             _declined.add(template.key)
             _last = None

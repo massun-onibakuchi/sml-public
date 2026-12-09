@@ -66,59 +66,6 @@ ValidationResult validate_sure_win_query(const SureWinQuery& query) {
     return ValidationResult{true, {}};
 }
 
-SureWinResult prove_sure_win(
-    const PlayerView& view,
-    const SureWinQuery& query,
-    const std::uint32_t max_game_plies,
-    const Catalog& catalog) {
-    if (const ValidationResult result = validate_sure_win_query(query); !result) {
-        throw std::invalid_argument("invalid sure-win query: " + result.message);
-    }
-    const Decision& decision = view.decision();
-    // Some compatible world must hold the decision; the view itself lacks the other seats'
-    // concealed identities, which no choice of the prover reads.
-    require_player_count(decision.state);
-    Decision world = decision;
-    for (std::uint8_t seat = 0; seat < kPlayerCount; ++seat) {
-        internal::fill_concealed(world.state, seat, catalog);
-    }
-    if (const ValidationResult result = validate_decision(world, max_game_plies, catalog); !result) {
-        throw std::invalid_argument("invalid sure-win decision: " + result.message);
-    }
-    internal::ProofSolver solver(max_game_plies, catalog);
-    const auto outcome = solve_win(solver, internal::decision_node(decision), view.observer(), query);
-    SureWinResult result;
-    result.nodes = outcome.nodes;
-    switch (outcome.status) {
-        case internal::ProofStatus::Proven:
-            result.status = SureWinStatus::WinProven;
-            result.choice = outcome.choice;
-            break;
-        case internal::ProofStatus::Disproven:
-            result.status = SureWinStatus::NoForcedWin;
-            break;
-        case internal::ProofStatus::Unknown:
-            result.status = SureWinStatus::Unknown;
-            break;
-    }
-    return result;
-}
-
-LosingChoiceResult prove_losing_choice(
-    const PlayerView& view,
-    const TurnChoice& choice,
-    const SureWinQuery& query,
-    const std::uint32_t max_game_plies,
-    const Catalog& catalog) {
-    if (const ValidationResult result = validate_sure_win_query(query); !result) {
-        throw std::invalid_argument("invalid sure-win query: " + result.message);
-    }
-    const Decision& decision = acting_decision(view);
-    internal::ProofSolver solver(max_game_plies, catalog);
-    const auto total_budget = std::uint64_t{query.node_budget} * (kPlayerCount - 1);
-    return solve_loss(solver, decision, choice, query, total_budget, max_game_plies, catalog);
-}
-
 struct ProofSession::Impl {
     std::uint32_t max_game_plies;
     const Catalog& catalog;

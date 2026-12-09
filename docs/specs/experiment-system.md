@@ -124,8 +124,7 @@ whose identity is the payload digest and whose logits follow the actor's policy 
 NNUE policy is a leaf law). An evaluator that serializes its calls on an accelerator (an
 EAT graph on CUDA) is opened per driver worker; any other is shared. Worker and batch
 defaults are GPU-sized only when some actor of a run runs on a GPU provider. Arenas
-whose models are all NNUE default to one live game per worker; NNUE shares weights
-across player configurations, not trees or batch ordering. Operations
+whose models are all NNUE default to one live game per worker. Operations
 bound to one family's training (the self-play loop's EAT learner, PPO) require their
 family's kind.
 
@@ -167,9 +166,15 @@ whether or not its training rows are recorded.
 
 ### Arena execution
 
-Arena workers batch pending raw decisions per player configuration beside search leaves,
-then apply results in slot order. A rule policy decides every exposed MAIN and CLEANUP
-decision of its seat from its view ([selection](rule-policy.md#selection)).
+An arena worker makes one request per actor per step, combining its pending raw
+decisions, search leaves and belief updates across seats and matchups. Sharing an
+evaluator does not share a seat's search tree, tracker or decoder. A rule policy decides every exposed MAIN and CLEANUP
+decision of its seat from its view ([selection](rule-policy.md#selection)). A search
+player with a `belief` (`{temperature, floor}`) [tracks](search.md#belief-tracking) the
+other seats' concealed reserves under its own evaluator: workers batch every believing
+slot's tracker views per evaluator into one call, and a slot's search starts only after
+its tracker folded every exposed choice. On a clock that folding is the searching player's
+decision time ([time-controlled arenas](#time-controlled-arenas)).
 
 ## Artifact identity and publication
 
@@ -206,6 +211,8 @@ Every operation resolves exactly one start source:
 - `initial_setup`: the native deterministic ordinary setup; its coordinate is the
   derived setup seed.
 - `supplied_states`: a nonempty `sml-start-state-set-v2`; its coordinate is artifact-local.
+- `forks` (search self-play only): a supplied-state set whose starts may carry a first choice,
+  which each orientation plays unsearched before searching; group `g` plays start `g`.
 
 A start address is `{start_source, start_coordinate}` with a complete artifact
 reference, never a locator. Address equality proves reuse of an authored location,
@@ -223,7 +230,8 @@ states with `current_player=(starting_player+game_ply) mod 2`.
 ### Supplied start-state artifact
 
 `sml-start-state-set-v2` contains a manifest and Zstandard `states/part-NNNNN.parquet`
-parts with contiguous `{start_coordinate, state}` rows. The manifest binds game/catalog/
+parts with contiguous `{start_coordinate, state, first_choice}` rows (`sml-start-states-v3`;
+`first_choice` is null for a plain start). The manifest binds game/catalog/
 decision contracts, safety limit, counts and payloads.
 [states.py](../../splendor_ai/starts/states.py) owns the exact schema.
 
@@ -332,6 +340,8 @@ Splitting follows these rules:
 - Both orientations and all decisions stay together. One start address MUST reach
   at most one split across all sources/routes. Equal states at different addresses
   still require experimenter judgment.
+  `group_id` is local to a source; a cross-source start address uses the start source
+  and `start_coordinate`.
 
 Sampling follows splitting and pools each split. Exact closed fields are owned by
 [split.py](../../splendor_ai/preparation/split.py) and
@@ -440,7 +450,8 @@ lose). Two-player evidence reads a start's rotations as a pair that swaps A/B se
 orientation is the rotation, A's seat, and scores are A's. Retain pair outcomes, terminal
 facts by physical seat, termination reasons, seeds/settings, each player's
 [leaf batch](search.md#leaf-batches), per player completed turns, searched decisions,
-chosen blind reservations and null moves, actual simulation work and clock time.
+chosen blind reservations and null moves, actual simulation work, belief-tracker work
+(updates, evaluations, calls) and clock time.
 `budget_matched` requires two searched actors under one configuration. Diagnostics are not
 promotion records. Per-game records exist only in published evidence; aggregating callers
 read the typed result columns.
@@ -495,7 +506,10 @@ simulations, so evaluator speed, leaf batch and time allocation count toward str
 
 - Searched players search [open-ended](search.md#open-ended-invocations) on their own
   reused trees until their [turn timer](versus.md#time-allocation) ends each decision;
-  nobody ponders; forced decisions are free, whoever's they are.
+  nobody ponders; forced decisions are free, whoever's they are. A believing player's
+  exposed decision starts its clock before its tracker folds the opponents' queued
+  choices: those updates and the belief they yield are that decision's time, which its
+  turn timer counts before the search starts.
 - Each player has its own time allocation, the default unless the request names one:
   two allocations of one bank are compared by playing them against each other.
 - An exhausted bank loses (`timeout` termination); turn overtime costs nothing.
@@ -505,7 +519,8 @@ simulations, so evaluator speed, leaf batch and time allocation count toward str
 - **Simulated time.** The request may instead charge work: a fixed cost per completed
   simulation (positive, so an evaluation-free search still ends), per evaluator row and
   per evaluator call of a searched decision, describing one game searching alone on some
-  host at the run's leaf batch; a raw-policy decision costs one call of one row, a rule
+  host at the run's leaf batch; a tracker update before a believing player's search costs
+  one call of its hypothesis rows; a raw-policy decision costs one call of one row, a rule
   turn nothing. A deferring evaluator's priors rows and calls are rows and calls too, so
   its row cost is the average over its utility and priors rows. Games then depend on the
   run's settings only, as an evaluation arena's do: workers advance concurrent games and
@@ -527,12 +542,16 @@ simulations, so evaluator speed, leaf batch and time allocation count toward str
 - An independent supervisor starts before allocation and enforces deadlines after
   controller exit. Release targets only the ledger's allocation and succeeds only on
   authoritative absence; inconclusive release preserves the ledger and blocks replacement.
-- A unit starts only with its full configured timeout remaining. Submission is
+- A unit starts only with its own full timeout remaining. Submission is
   idempotent and fenced by campaign/unit/execution identity. Durable output, not remote
   process status, proves completion; republish sealed output without recomputing the unit.
+- A running campaign's plan may only grow. The controller rereads it before each unit, so
+  appended units run on the held allocation; a plan that changes the campaign, session,
+  deadline, inputs or an earlier unit is rejected and the running plan continues.
 - Capabilities are bounded by object/method. Resume rechecks current-campaign outputs:
   optional-output 404 means unpublished; auth, expiry and transport failures are errors.
   Create-only publication never replaces completed bytes.
+  Campaign directory inputs are staged at create-only keys.
 - Snapshots contain added/content-changed durable outputs, not dirty worktrees or hidden
   interrupted publications. Failed progress is evidence, not restored work. A unit may
   explicitly publish atomically committed resumable progress at timeout; host loss still

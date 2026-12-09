@@ -6,7 +6,7 @@ from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 @pytest.fixture(scope="session")
 def checkpoint(tmp_path_factory: pytest.TempPathFactory):
-    """A one-step learner checkpoint of a tiny EAT model on one teacher game."""
+    """Tiny one-step EAT learner checkpoint."""
     from splendor_ai.eat.config import resolve_eat_model_config
     from splendor_ai.preparation.cache import prepare_training_cache
     from splendor_ai.artifacts.identity import canonical_json_bytes, sha256_bytes

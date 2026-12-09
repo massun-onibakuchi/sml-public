@@ -18,8 +18,7 @@ constexpr const char* kPuct = R"({"contract":"sml-puct-v12","simulation_budget":
   "reuse_tree":true,"cleanup":{"minimum_visits":2,"additional_simulations":16},"model_simulations":1,
   "proof":{"horizon_turns":2,"root_node_budget":1000,"entry_node_budget":100}})";
 
-// Every boundary hands configurations over as JSON: the canonical form reads back as the
-// same configuration, integral doubles stay doubles, and an absent prior opening is null.
+// Integral doubles stay doubles; an absent prior opening is null.
 TEST(ConfigJson, SearchConfigurationsRoundTripThroughTheirCanonicalForm) {
     const cppsml::SearchConfig puct = cppsml::parse_search_config(Json::parse(kPuct));
     EXPECT_TRUE(cppsml::validate_search_config(puct).valid);
@@ -32,6 +31,43 @@ TEST(ConfigJson, SearchConfigurationsRoundTripThroughTheirCanonicalForm) {
     Json::Object& members = bare.as_object("search");
     std::erase_if(members, [](const auto& member) { return member.first == "prior_opening"; });
     EXPECT_TRUE(cppsml::search_config_json(cppsml::parse_search_config(bare)).at("prior_opening").is_null());
+
+    EXPECT_EQ(canonical.find("world_leaves"), nullptr);
+    members.emplace_back("world_leaves", Json("own"));
+    const cppsml::SearchConfig valued = cppsml::parse_search_config(bare);
+    EXPECT_EQ(std::get<cppsml::PuctSearchConfig>(valued).world_leaves, cppsml::WorldLeaves::Own);
+    EXPECT_EQ(cppsml::search_config_json(valued).at("world_leaves").dump(), R"("own")");
+    members.back().second = Json("own_known");
+    const cppsml::SearchConfig known = cppsml::parse_search_config(bare);
+    EXPECT_EQ(std::get<cppsml::PuctSearchConfig>(known).world_leaves, cppsml::WorldLeaves::OwnKnown);
+    EXPECT_EQ(cppsml::search_config_json(known).at("world_leaves").dump(), R"("own_known")");
+    members.back().second = Json("public");
+    EXPECT_THROW(static_cast<void>(cppsml::parse_search_config(bare)), std::invalid_argument);
+
+    // Banded world-leaf calibration and multi-card belief round-trip canonically.
+    Json banded = Json::parse(kPuct);
+    banded.as_object("search").emplace_back("world_leaves", Json("own"));
+    banded.as_object("search").emplace_back(
+        "world_leaf_calibration",
+        Json(Json::Object{{"scale", Json(1.03)}, {"bias", Json(-0.09)},
+                          {"two_plus_bias", Json(-0.11)}, {"progress_bias", Json(-0.05)}}));
+    const cppsml::SearchConfig cal_cfg = cppsml::parse_search_config(banded);
+    EXPECT_TRUE(cppsml::validate_search_config(cal_cfg).valid);
+    EXPECT_EQ(cppsml::parse_search_config(cppsml::search_config_json(cal_cfg)), cal_cfg);
+    EXPECT_EQ(cppsml::search_config_json(cal_cfg).at("world_leaf_calibration").at("two_plus_bias").dump(), "-0.11");
+
+    const auto belief1 = cppsml::parse_search_belief(Json::parse(R"({"temperature":1.0,"floor":0.01})"));
+    ASSERT_TRUE(belief1);
+    EXPECT_EQ(belief1->max_concealed, 1U);
+    EXPECT_EQ(cppsml::search_belief_json(belief1).find("max_concealed"), nullptr);
+    const auto belief3 = cppsml::parse_search_belief(
+        Json::parse(R"({"temperature":1.0,"floor":0.01,"max_concealed":3})"));
+    ASSERT_TRUE(belief3);
+    EXPECT_EQ(belief3->max_concealed, 3U);
+    EXPECT_EQ(cppsml::parse_search_belief(cppsml::search_belief_json(belief3)), belief3);
+    EXPECT_THROW(static_cast<void>(cppsml::parse_search_belief(
+                     Json::parse(R"({"temperature":1.0,"floor":0.01,"max_concealed":4})"))),
+                 std::invalid_argument);
 
     const Json gumbel = Json::parse(R"({"contract":"sml-gumbel-alphazero-v8","simulation_budget":32,
       "max_considered_candidates":16,"improvement_scale":1,"reuse_tree":false,"model_simulations":0,"proof":null})");

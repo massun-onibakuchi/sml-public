@@ -13,9 +13,13 @@
 
 namespace cppsml {
 
-// Runs index loops on the calling thread plus `helpers` resident threads that sleep between
-// loops. One caller at a time. Items run in no particular order or thread, so a loop body
-// must touch only state its own index owns; results then do not depend on the pool size.
+namespace internal {
+// A worker's share of the process CPU budget, including the calling thread.
+std::size_t threads_per_worker(std::size_t workers);
+}  // namespace internal
+
+// Caller plus `helpers` resident threads; one caller at a time. Bodies run in any order and
+// thread, so must touch only state their index owns.
 class TaskPool {
 public:
     explicit TaskPool(const std::size_t helpers) {
@@ -35,9 +39,7 @@ public:
     TaskPool(const TaskPool&) = delete;
     TaskPool& operator=(const TaskPool&) = delete;
 
-    // Calls `body(index)` for each index in [0, count), unless a call throws, and waits for
-    // started calls to finish. After a failure, indices may be skipped; the exception of
-    // the lowest index that threw is rethrown.
+    // After a throw, indices may be skipped; the lowest throwing index's exception is rethrown.
     template <typename Body>
     void for_each(const std::size_t count, Body&& body) {
         using Callable = std::remove_reference_t<Body>;

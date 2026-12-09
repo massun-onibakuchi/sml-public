@@ -1,4 +1,3 @@
-"""PV source artifacts: native self-play and supervised episodes, their envelopes and
-decision payloads."""
+"""PV source artifacts: self-play and supervised episodes, envelopes, payloads."""
 
 __all__: list[str] = []

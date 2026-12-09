@@ -15,8 +15,8 @@ from splendor_ai.actors.published import located_actor
 from splendor_ai.bindings import ARENA_WORK_FIELDS, PUCT_CONTRACT, SEARCH_POLICY_CONTRACT
 from splendor_ai.bindings.onnx_runtime import execution_info
 from splendor_ai.arena.play import resolve_execution, play_initial_setups
-from splendor_ai.arena.statistics import pair_statistics
-from splendor_ai.artifacts.output import atomic_output, replace_file
+from splendor_ai.arena.statistics import PARITY_SCORE, paired_t_interval
+from splendor_ai.artifacts.output import atomic_output, replace_json
 from splendor_ai.artifacts.kinds import ACTOR_KINDS
 from splendor_ai.policies.search import require_deterministic_puct, resolve_search
 from splendor_ai.artifacts.scalars import artifact_ref, closed, finite, json_uint, uint
@@ -57,7 +57,7 @@ def _resolve(raw: Mapping[str, Any]) -> dict[str, Any]:
         )
         if not low < high:
             raise ValueError(f"{name} needs low < high")
-        # The search's native validator owns parameter semantics, including negative FPU.
+        # Native validator owns parameter semantics (negative FPU allowed).
         for value in (low, high):
             resolve_search({**baseline, name: value})
         space[name] = {"low": low, "high": high}
@@ -99,24 +99,19 @@ def _resolve(raw: Mapping[str, Any]) -> dict[str, Any]:
     return resolved
 
 
-def _save_json(path: Path, value: Any) -> None:
-    replace_file(path, (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode())
-
-
 def _statistics(scores: np.ndarray) -> dict[str, Any]:
-    """One observation per setup, averaging actors before computing uncertainty."""
-    from scipy.stats import t
-
+    """One observation per setup, actors averaged first."""
     pooled = scores.mean(axis=0)
-    stats = pair_statistics(pooled)
-    half_width = float(t.isf(0.025, len(pooled) - 1)) * stats["standard_error"]
+    interval = paired_t_interval(pooled, alpha=0.025, minimum_pairs=2)
     return {
-        **stats,
+        "sample_mean": interval["sample_mean"],
+        "sample_sd": interval["sample_sd"],
+        "standard_error": interval["standard_error"],
         "setup_count": len(pooled),
         "actor_scores": scores.mean(axis=1).tolist(),
         "confidence_level": 0.95,
-        "lower_bound": max(0.0, stats["sample_mean"] - half_width),
-        "upper_bound": min(1.0, stats["sample_mean"] + half_width),
+        "lower_bound": max(0.0, interval["lower_bound"]),
+        "upper_bound": min(1.0, interval["upper_bound"]),
     }
 
 
@@ -133,22 +128,17 @@ def _cell(
             root=root, pairs=pairs, max_game_plies=max_game_plies, catalog_path=catalog_path,
             workers=workers, concurrent=concurrent, leaf_batch=leaf_batch,
         )
-        summary = {
+        summary = json.loads(json.dumps({
             "candidate": candidate, "baseline": baseline, "model": model.artifact_ref,
             "root": str(root), "pairs": pairs, "wall_seconds": time.monotonic() - started,
             "aggregate": games.aggregate(), **games.work_summary(),
             "work_by_player": games.work.sum(axis=(0, 1)).tolist(),
             "work_fields": list(ARENA_WORK_FIELDS),
-        }
+        }, allow_nan=False))
         with atomic_output(path, "tuning cell") as temporary:
-            np.savez_compressed(
-                temporary / "games.npz", pair_scores=games.pair_scores(),
-                start_coordinate=games.start_coordinate, episode_seed=games.episode_seed,
-                result=games.result, terminal_reason=games.terminal_reason,
-                final_prestige=games.final_prestige, purchased_cards=games.purchased_cards,
-                work=games.work,
-            )
-            _save_json(temporary / "summary.json", summary)
+            scores = games.write_archive(temporary / "games.npz")
+            replace_json(temporary / "summary.json", summary, sort_keys=True)
+        return scores, games.start_coordinate, summary
     summary = json.loads((path / "summary.json").read_text())
     expected = {"candidate": candidate, "baseline": baseline, "model": model.artifact_ref,
                 "root": str(root), "pairs": pairs}
@@ -164,12 +154,8 @@ def tune_search(
     concurrent_games: int | None = None, parallel_workers: int | None = None,
     leaf_batch: int = 1,
 ) -> dict[str, Any]:
-    """Run/resume one serial TPE study; native arena workers provide the parallelism.
-
-    Each actor's candidate plays the same actor's frozen baseline. The objective is
-    equally weighted across actors and seat-swapped setups. Confirmation never feeds
-    the sampler. A study directory has one writer; changing its protocol is an error.
-    """
+    """Run/resume one serial TPE study of candidates against each actor's frozen baseline.
+    Confirmation never feeds the sampler; a study directory has one writer and protocol."""
     import optuna
     from optuna.distributions import FloatDistribution
     from optuna.trial import TrialState
@@ -182,7 +168,7 @@ def tune_search(
         if digest not in model_locations:
             raise ValueError(f"missing tuning model locator: {digest}")
         models[digest] = located_actor(ref, model_locations[digest], "tuning model")
-    # ONNX Runtime's resolved execution binds a study of ONNX actors; integer actors need none.
+    # ONNX execution binds an ONNX study; integer actors need none.
     info = (
         execution_info() if any(model.uses_onnx_runtime for model in models.values()) else None
     )
@@ -193,7 +179,7 @@ def tune_search(
                       "leaf_batch": leaf_batch, "onnx": info,
                       "optuna_version": optuna.__version__, "numpy_version": np.__version__},
     }
-    # Provider chains contain tuples in memory and arrays in persisted JSON.
+    # Normalize tuples to JSON arrays.
     protocol = json.loads(json.dumps(protocol, allow_nan=False))
     destination = Path(output).absolute()
     protocol_path = destination / "protocol.json"
@@ -202,7 +188,7 @@ def tune_search(
             raise ValueError("study directory does not match the requested protocol/execution")
     else:
         destination.mkdir(parents=True)
-        _save_json(protocol_path, protocol)
+        replace_json(protocol_path, protocol, sort_keys=True)
     result_path = destination / "result.json"
     if result_path.exists():
         return json.loads(result_path.read_text())
@@ -237,7 +223,7 @@ def tune_search(
 
     for frozen in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
         if set(frozen.params) != parameters:
-            # An interruption during ask() can leave an incompletely sampled trial.
+            # Interrupted ask() can leave a partial trial.
             study.tell(frozen.number, state=TrialState.FAIL)
             continue
         stats, _, _ = evaluate(
@@ -245,7 +231,6 @@ def tune_search(
             f"trial-{frozen.number:04d}", "tuning",
         )
         study.tell(frozen.number, stats["sample_mean"])
-    # Recover interrupted initial-point queuing as well as interrupted evaluations.
     for point in initial:
         if not any(
             trial.params == point or trial.system_attrs.get("fixed_params") == point
@@ -266,7 +251,7 @@ def tune_search(
         stats, _, _ = evaluate(candidate, f"trial-{trial.number:04d}", "tuning")
         study.tell(trial, stats["sample_mean"])
 
-    # The baseline is a control observation, never a changed-parameter finalist.
+    # The baseline is a control, never a finalist.
     candidates = [
         trial for trial in study.get_trials(states=(TrialState.COMPLETE,))
         if any(trial.params[name] != resolved["baseline"][name] for name in parameters)
@@ -279,23 +264,27 @@ def tune_search(
     selection_path = destination / "selection.json"
     if selection_path.exists() and json.loads(selection_path.read_text()) != selection:
         raise ValueError("frozen finalist differs from the study winner")
-    _save_json(selection_path, selection)
-    _, tuning_starts, _ = evaluate(candidate, f"trial-{best.number:04d}", "tuning")
+    replace_json(selection_path, selection, sort_keys=True)
+    with np.load(
+        destination / f"trial-{best.number:04d}/actor-0/games.npz", allow_pickle=False
+    ) as arrays:
+        tuning_starts = arrays["start_coordinate"]
     confirmation, heldout_starts, summaries = evaluate(candidate, "confirmation", "confirmation")
     if np.intersect1d(tuning_starts, heldout_starts).size:
         raise ValueError("confirmation setups overlap tuning setups")
+    improved = confirmation["lower_bound"] > PARITY_SCORE
     result = {
         "contract": _CONTRACT, "selection": selection, "confirmation": confirmation,
         "confirmation_cells": summaries,
-        "confirmed_improvement": confirmation["lower_bound"] > 0.5,
-        "recommended_search": candidate if confirmation["lower_bound"] > 0.5 else resolved["baseline"],
+        "confirmed_improvement": improved,
+        "recommended_search": candidate if improved else resolved["baseline"],
         "baseline": resolved["baseline"],
         "trials": [{"number": trial.number, "parameters": trial.params, "score": trial.value}
                    for trial in study.get_trials(states=(TrialState.COMPLETE,))],
         "scope": "same-actor baseline opponents, fixed budget; not a deployment promotion",
         "locator": str(destination),
     }
-    _save_json(result_path, result)
+    replace_json(result_path, result, sort_keys=True)
     return result
 
 

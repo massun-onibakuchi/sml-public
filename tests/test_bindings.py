@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,6 +23,18 @@ from splendor_ai.bindings import STANDARD_CATALOG as CATALOG
 
 def test_native_seed_vector() -> None:
     assert derive64(0, "setup", (0,)) == 18121471032913467554
+
+
+def test_eat_rejects_changed_cards_instead_of_reusing_the_standard_pool_table(tmp_path: Path) -> None:
+    from splendor_ai.bindings._cppsml import _eat_pool_card_tokens
+
+    _eat_pool_card_tokens(str(CATALOG))
+    catalog = json.loads(CATALOG.read_bytes())
+    catalog["cards"][0][3] += 1
+    alternate = tmp_path / "catalog.json"
+    alternate.write_text(json.dumps(catalog))
+    with pytest.raises(ValueError, match="standard catalog"):
+        _eat_pool_card_tokens(str(alternate))
 
 
 def test_native_eat_feature_arrow_surface_is_runnable() -> None:
@@ -74,7 +88,6 @@ def test_native_eat_feature_arrow_surface_is_runnable() -> None:
     for row in features.to_pylist():
         assert len(row["entity_tokens"]) == ENTITY_COUNT * ENTITY_WIDTH
         assert len(row["entity_masks"]) == ENTITY_COUNT
-        # A fresh setup leaves 78 of the 90 cards in the deck.
         assert len(row["unknown_cards"]) == CARD_COUNT
         assert sum(row["unknown_cards"]) == 78
         assert row["decision_context"] == [1.0, 0.0]
@@ -105,10 +118,7 @@ def _eat_flat_probe(
     context: tuple[float, float] = (0.0, 1.0),
     eligible: object | None = None,
 ) -> None:
-    """The runtime library path is unloadable on purpose: a batch the native
-    interface accepts only fails afterwards with RuntimeError, so ValueError
-    proves the reference rules rejected the tensors themselves.
-    """
+    """Unloadable runtime library: only the reference rules can raise ValueError."""
     from splendor_ai.bindings._cppsml import _evaluate_eat_onnx_flat
 
     entities = np.zeros((1, ENTITY_COUNT, ENTITY_WIDTH), dtype=np.float32)
@@ -161,7 +171,6 @@ def test_native_eat_interface_enforces_entity_reference_rules() -> None:
         ([[[_KINDLESS_MARKET_ROW, -1], [-1, -1]]], "absent entity or one of another kind"),
         ([[[-1, _ABSENT_NOBLE_ROW], [-1, -1]]], "absent or non-noble"),
         ([[[-1, _KINDLESS_NOBLE_ROW], [-1, -1]]], "absent or non-noble"),
-        # A tier-summary target must carry the tier kind; a card row there is rejected.
         ([[[_CARDLIKE_TIER_ROW, -1], [-1, -1]]], "another kind"),
     )
     for references, message in rejected:
@@ -170,12 +179,10 @@ def test_native_eat_interface_enforces_entity_reference_rules() -> None:
 
 
 def test_native_eat_interface_routes_nobles_by_phase() -> None:
-    """MAIN routes an eligible set of present nobles; CLEANUP names one noble."""
     eligible = np.zeros((1, 2, 3), dtype=np.uint8)
     eligible[0, 0, 0] = 1
     with pytest.raises(RuntimeError, match="ONNX Runtime"):
         _eat_flat_probe([[[_MARKET_ROW, -1], [-1, -1]]], context=(1.0, 0.0), eligible=eligible)
-    # A blind reservation targets a tier summary row of the tier kind.
     with pytest.raises(RuntimeError, match="ONNX Runtime"):
         _eat_flat_probe([[[_TIER_ROW, -1], [-1, -1]]], context=(1.0, 0.0), eligible=eligible)
     absent = eligible.copy()
@@ -195,7 +202,6 @@ def test_native_eat_interface_routes_nobles_by_phase() -> None:
 
 
 def test_privileged_features_identify_the_other_seats_concealed_reserve() -> None:
-    """A critic row names the card the actor cannot see; the actor row does not."""
     import json
     import random
 
@@ -212,7 +218,6 @@ def test_privileged_features_identify_the_other_seats_concealed_reserve() -> Non
 
     episode = AnalysisEpisode(Catalog(CATALOG), PLAYER_COUNT, 120, 7, 8)
     chooser = random.Random(7)
-    # Let the first seat reserve blind once, then reach the other seat's next decision.
     while True:
         assert not episode.is_terminal()
         keys = episode.choices()
@@ -231,8 +236,7 @@ def test_privileged_features_identify_the_other_seats_concealed_reserve() -> Non
 
     seen = episode.features()
     privileged = episode.privileged_features()
-    # The opponent (relative seat 1) reserve rows: the actor's view carries no attributes
-    # beyond tier and ownership, the privileged view the card itself.
+    # Actor view: tier and ownership only.
     rows = slice(
         RESERVE_ROW_BASE + RESERVE_SLOTS_PER_PLAYER,
         RESERVE_ROW_BASE + 2 * RESERVE_SLOTS_PER_PLAYER,
@@ -245,15 +249,13 @@ def test_privileged_features_identify_the_other_seats_concealed_reserve() -> Non
     assert (privileged_rows[:, CONCEALED_COLUMN] == seen_rows[:, CONCEALED_COLUMN]).all()
     assert (privileged_rows[:, SEAT_COLUMN_BASE + 1] == 1.0).all()
     assert not np.array_equal(seen_rows[hidden], privileged_rows[hidden])
-    # The identified card leaves the pool: fewer unknown cards, and the tier summary's
-    # pool size equals its deck count only under the privileged view.
+    # Pool size equals deck count only when privileged.
     assert privileged["unknown_cards"].sum() == seen["unknown_cards"].sum() - hidden.sum()
     assert (privileged["unknown_cards"] <= seen["unknown_cards"]).all()
     tiers = privileged["entity_tokens"][TIER_ROW_BASE : TIER_ROW_BASE + 3]
     assert (tiers[:, POOL_SIZE_COLUMN] == tiers[:, DECK_COUNT_COLUMN]).all()
     seen_tiers = seen["entity_tokens"][TIER_ROW_BASE : TIER_ROW_BASE + 3]
     assert (seen_tiers[:, POOL_SIZE_COLUMN] > seen_tiers[:, DECK_COUNT_COLUMN]).any()
-    # The decision itself is unchanged.
     for name in ("candidate_action_tokens", "entity_reference_indices", "eligible_nobles",
                  "decision_context", "entity_masks"):
         assert np.array_equal(privileged[name], seen[name]), name

@@ -52,13 +52,13 @@ Decision decision_of(const duel::Board& b, const Catalog& catalog) {
 duel::Choice encode(const TurnChoice& c, const State& state) {
     duel::Choice out{};
     out.noble = absent;
-    if (c.phase == DecisionPhase::Cleanup) {
+    if (c.is_cleanup()) {
         out.kind = duel::Kind::Cleanup;
-        out.returned = c.returned;
-        if (c.noble_slot) out.noble = state.noble_ids[*c.noble_slot].value();
+        out.returned = c.returned();
+        if (const auto slot = c.noble_slot()) out.noble = state.noble_ids[*slot].value();
         return out;
     }
-    const auto& p = c.primary;
+    const auto p = c.primary();
     switch (p.family) {
         case PrimaryFamily::Take: out.kind = duel::Kind::Take; out.delta = p.token_delta; break;
         case PrimaryFamily::ReserveBlind: out.kind = duel::Kind::ReserveDeck; out.slot = *p.source_tier - 1; break;
@@ -85,10 +85,16 @@ private:
 
 class SmlPlayer final : public duel::Player {
 public:
-    SmlPlayer(const char* catalog, const ActorSource& actor, const char* ort, unsigned batch, unsigned cap, bool greedy, const Json& tactics)
-        : cap_(cap), batch_(batch), catalog_(Catalog::load(catalog)), evaluator_(open_actor(actor, catalog_, {ort}).evaluator) {
+    // Positive `budget`: root and model simulations per decision, no tree reuse or clock. Zero
+    // searches until deadline.
+    SmlPlayer(const char* catalog, const ActorSource& actor, const ActorRuntime& runtime, unsigned batch, unsigned cap,
+              bool greedy, const Json& tactics, std::uint32_t budget)
+        : cap_(cap), batch_(batch), budget_(budget), catalog_(Catalog::load(catalog)),
+          evaluator_(open_actor(actor, catalog_, runtime).evaluator) {
         if (!greedy) {
-            PuctSearchConfig config{.simulation_budget = 128, .c_puct = 0.75, .reuse_tree = true, .model_simulations = 128};
+            const std::uint32_t simulations = budget ? budget : 128;
+            PuctSearchConfig config{.simulation_budget = simulations, .c_puct = 0.75, .reuse_tree = budget == 0,
+                                    .model_simulations = simulations};
             if (!tactics.is_null()) {
                 tactics.closed({"proof", "cleanup"}, "sml tactics");
                 config.proof = parse_proof_config(tactics.at("proof"));
@@ -102,24 +108,30 @@ public:
         const auto d = decision_of(b, catalog_);
         const auto choices = decision_choices(d, cap_, catalog_);
         const auto view = observe_actor(d);
-        if (warm || !search_) {
+        // Skip expired CLEANUP search: root proof and readiness work would still run.
+        const bool expired = !warm && search_ && !budget_ && b.cleanup && duel::now_ms() >= end;
+        if (warm || !search_ || expired) {
             const SearchEvaluationInput input{view, choices, EvaluationNeed::Policy};
             const auto evaluations = warm && search_ && batch_ > 1
                 ? evaluator_->evaluate(std::vector<SearchEvaluationInput>(batch_, input))
                 : evaluator_->evaluate({&input, 1});
             const auto& logits = evaluations.front().policy_logits;
-            return encode(choices.at(std::ranges::max_element(logits) - logits.begin()), d.state);
+            auto result = encode(choices.at(std::ranges::max_element(logits) - logits.begin()), d.state);
+            result.expired = expired;
+            return result;
         }
         if (choices.size() == 1) return encode(choices.front(), d.state);
         Deadline limit(end);
-        const auto report = search_->run_open_ended(view, 2ULL * b.ply + b.cleanup, b.ply,
-            SearchStop{}, std::numeric_limits<std::uint32_t>::max(), &limit);
+        const auto seed = 2ULL * b.ply + b.cleanup;
+        const auto report = budget_ ? search_->run(view, seed, b.ply)
+            : search_->run_open_ended(view, seed, b.ply, SearchStop{}, std::numeric_limits<std::uint32_t>::max(), &limit);
         auto result = encode(report.selected_choice, d.state);
         result.simulations = report.completed_simulations;
+        result.model_simulations = report.model_simulations;
         return result;
     }
 private:
-    std::uint32_t cap_, batch_;
+    std::uint32_t cap_, batch_, budget_;
     Catalog catalog_;
     std::shared_ptr<SearchEvaluator> evaluator_;
     std::unique_ptr<SearchSession> search_;
@@ -127,26 +139,38 @@ private:
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 12) throw std::invalid_argument("expected catalog graph actor-json ort-library batch cap seed seat turn-ms mode tactics-json");
-    const std::string mode = argv[10];
+    if (argc != 8) throw std::invalid_argument("expected catalog graphs-json actor-json ort-library settings-json seed seat");
+    const auto settings = Json::parse(argv[5]);
+    settings.closed({"mode", "turn_ms", "cap", "leaf_batch", "sml_tactics", "sml_threads", "sml_reserve_ms",
+                     "sml_budget", "sr_iterations", "sr_threads", "sr_reserve_ms"}, "match settings");
+    const std::string mode = settings.at("mode").as_string("mode");
     if (mode != "search" && mode != "greedy") throw std::invalid_argument("expected search or greedy");
-    const auto batch = Json::parse(argv[5]).as_uint("leaf batch", 32, true);
-    const auto cap = Json::parse(argv[6]).as_uint("cap", 32, true);
     const auto actor = parse_actor_source(Json::parse(argv[3]));
     const auto provider = onnx_execution_info(argv[4]).resolved_provider;
     duel::Conditions conditions;
-    conditions.setup = Json::parse(argv[7]).as_uint("seed");
-    conditions.sml_seat = Json::parse(argv[8]).as_uint("seat", 1);
-    conditions.turn_ms = Json::parse(argv[9]).as_uint("turn ms", 32, true);
-    conditions.cap = cap;
+    conditions.setup = Json::parse(argv[6]).as_uint("seed");
+    conditions.sml_seat = Json::parse(argv[7]).as_uint("seat", 1);
+    conditions.turn_ms = settings.at("turn_ms").as_uint("turn ms", 32, true);
+    conditions.cap = settings.at("cap").as_uint("cap", 32, true);
     conditions.greedy = mode == "greedy";
-    conditions.leaf_batch = batch;
+    conditions.leaf_batch = settings.at("leaf_batch").as_uint("leaf batch", 32, true);
     conditions.actor_id = actor.identity;
-    conditions.sml_provider = actor_uses_onnx_runtime(actor) ? provider : "NNUE";
+    conditions.sml_provider = std::holds_alternative<EatOnnxActorFiles>(actor.files) ? provider : "NNUE";
+    conditions.sml_threads = settings.at("sml_threads").as_uint("sml threads", 32, true);
+    conditions.sml_budget = settings.at("sml_budget").as_uint("sml budget", 32);
     conditions.sr_cuda = provider != "CPUExecutionProvider";
-    const auto tactics = Json::parse(argv[11]);
+    conditions.sr_iterations = settings.at("sr_iterations").as_uint("SplendoRust iterations", 32, true);
+    conditions.sr_threads = settings.at("sr_threads").as_uint("SplendoRust threads", 32, true);
+    conditions.sml_reserve_ms = static_cast<double>(settings.at("sml_reserve_ms").as_uint("sml reserve ms", 32));
+    conditions.sr_reserve_ms = static_cast<double>(settings.at("sr_reserve_ms").as_uint("SplendoRust reserve ms", 32));
+    const auto& tactics = settings.at("sml_tactics");
     conditions.sml_tactics = tactics.dump();
-    SmlPlayer player(argv[1], actor, argv[4], batch, cap, conditions.greedy, tactics);
+    // Per evaluation, ONNX Runtime (CPU) or feature extraction (CUDA) may use `sml_threads`
+    // threads.
+    const ActorRuntime runtime{argv[4], conditions.sml_threads, conditions.sml_threads};
+    SmlPlayer player(argv[1], actor, runtime,
+                     conditions.leaf_batch, conditions.cap,
+                     conditions.greedy, tactics, conditions.sml_budget);
     const auto result = duel::game(player, argv[1], argv[2], argv[4], conditions);
     std::cout << std::string(result) << '\n';
 } catch (const std::exception& e) {

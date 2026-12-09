@@ -1,12 +1,7 @@
-"""The NNUE-form networks in float form (docs/specs/nnue.md#fitting).
+"""NNUE-form networks in float form (docs/specs/nnue.md#fitting).
 
-The native layouts own what a row means and publish it as row tables. This module owns how
-rows share fitted parameters: every inference table is a fixed linear map (a *fold*) of the
-fitted parameters, so sharing can change without touching a layout, an extractor or a
-weights format. `NnueValueNetwork.table()`, `NnuePolicyNetwork.state_table()` and
-`NnuePolicyNetwork.choice_table()` are exactly what the native quantizers round. A fold is
-part of its network's state, so a trained model reopens without the row tables it was
-built from.
+Inference tables are fixed linear maps (*folds*) of fitted parameters, exactly what the native
+quantizers round. Folds are network state, so a trained model reopens without row tables.
 """
 
 from __future__ import annotations
@@ -25,17 +20,16 @@ from torch import nn
 from splendor_ai.bindings import _cppsml as _native
 from splendor_ai.nnue.config import resolve_nnue_model_config
 
-# A tail weight this large still fits int8 at the coarsest scale the quantizer accepts.
+# Fits int8 at the coarsest quantizer scale.
 _TAIL_WEIGHT_LIMIT = 127.0 / 64.0
-# Rows a frame activates, roughly: sets the table's initial scale.
+# ~Active rows per frame; initial scale.
 _TYPICAL_ACTIVE_ROWS = 150
-# Choice rows a choice lists, roughly: sets the choice table's initial scale.
+# ~Rows per choice; initial scale.
 _TYPICAL_CHOICE_ROWS = 30
 
 
 class _Fold(nn.Module):
-    """`table[row_index[i]] += parameters[parameter_index[i]]` for every pair `i`, over a
-    table of `rows` rows and `parameters` fitted parameters."""
+    """`table[row_index[i]] += parameters[parameter_index[i]]`."""
 
     def __init__(self, rows: int, parameters: int, row_index: np.ndarray | torch.Tensor,
                  parameter_index: np.ndarray | torch.Tensor) -> None:
@@ -44,21 +38,32 @@ class _Fold(nn.Module):
         self.register_buffer("row_index", torch.as_tensor(row_index, dtype=torch.int64))
         self.register_buffer("parameter_index", torch.as_tensor(parameter_index, dtype=torch.int64))
         self.rows, self.parameters = rows, parameters
+        self._bag_plan: tuple[torch.device, torch.Tensor, torch.Tensor] | None = None
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._bag_plan = None
+        super()._load_from_state_dict(*args, **kwargs)
 
     @classmethod
     def from_state(cls, state: Mapping[str, torch.Tensor], prefix: str) -> _Fold:
-        """The fold a module saved under `prefix`."""
         rows, parameters = (int(value) for value in state[prefix + "shape"])
         return cls(rows, parameters, state[prefix + "row_index"], state[prefix + "parameter_index"])
 
     def fold(self, parameters: torch.Tensor) -> torch.Tensor:
-        """The table `[rows, *]` of fitted `parameters` `[parameters, *]`."""
-        if parameters.device.type == "cpu" and parameters.ndim == 2:
-            # Reduce each row directly into the result, without gathering a wide
-            # parameter vector per contribution. Stable grouping keeps sum order.
-            rows, order = self.row_index.sort(stable=True)
-            starts = torch.searchsorted(rows, torch.arange(self.rows, device=rows.device))
-            return F.embedding_bag(self.parameter_index[order], parameters, starts, mode="sum")
+        if parameters.ndim <= 2 and parameters.device.type != "mps":
+            plan = self._bag_plan
+            if plan is None or plan[0] != parameters.device:
+                # Stable grouping keeps sum order and eliminates CUDA index_add atomics.
+                rows, order = self.row_index.sort(stable=True)
+                starts = torch.searchsorted(rows, torch.arange(self.rows, device=rows.device))
+                plan = (parameters.device, self.parameter_index.index_select(0, order), starts)
+                self._bag_plan = plan
+            _, ordered_params, starts = plan
+            if parameters.ndim == 1:
+                return F.embedding_bag(
+                    ordered_params, parameters.unsqueeze(1), starts, mode="sum"
+                ).squeeze(1)
+            return F.embedding_bag(ordered_params, parameters, starts, mode="sum")
         table = parameters.new_zeros(self.rows, *parameters.shape[1:])
         return table.index_add(0, self.row_index, parameters[self.parameter_index])
 
@@ -71,8 +76,7 @@ class _FoldBuilder:
         self._parameters: list[np.ndarray] = []
 
     def increments(self, rows: np.ndarray, group: np.ndarray) -> None:
-        """Rows of ordered groups, ascending within each group: the k-th row of a group
-        reads the parameters of its first k rows."""
+        """A group's k-th row reads its first k rows' parameters."""
         if len(rows) == 0:
             return
         position = np.arange(len(rows))
@@ -84,7 +88,6 @@ class _FoldBuilder:
         self.parameters += len(rows)
 
     def classes(self, rows: np.ndarray, key: np.ndarray) -> None:
-        """One parameter per distinct `key` row, shared by every row with that key."""
         if len(rows) == 0:
             return
         _, inverse = np.unique(key, axis=0, return_inverse=True)
@@ -105,7 +108,6 @@ class _FoldBuilder:
 
 
 def _ranges(spans: np.ndarray) -> np.ndarray:
-    """`0..s-1` for each span `s`, concatenated."""
     ends = np.cumsum(spans)
     return np.arange(int(ends[-1]) if len(ends) else 0) - np.repeat(ends - spans, spans)
 
@@ -115,20 +117,12 @@ def _column(table: pa.Table, name: str) -> np.ndarray:
 
 
 def _is(table: pa.Table, name: str) -> np.ndarray:
-    """Rows of `table` whose family is `name`."""
     return pc.equal(table.column("family"), name).to_numpy(zero_copy_only=False)
 
 
 def _state_rows(builder: _FoldBuilder, table: pa.Table, offset: int = 0) -> None:
-    """The state layout's sharing, its rows numbered from `offset`.
-
-    - A count's rows are increments: the row of value `k` is the sum of the parameters of
-      values `1..k`, so neighbouring values share what they have in common.
-    - A card relation row is the sum of two parameters selected by the card's attributes:
-      (seat offset, zone, tier and bonus colour, deficit) and (seat offset, zone, prestige,
-      deficit). Ninety cards share twenty-one attribute classes per deficit.
-    - Every other row is its own parameter.
-    """
+    """Counts are increments; a card relation row sums two attribute-class parameters;
+    other rows are their own."""
     ordered = _column(table, "ordered").astype(bool)
     relation = _is(table, "card_relation")
     group = _column(table, "group")
@@ -144,20 +138,14 @@ def _state_rows(builder: _FoldBuilder, table: pa.Table, offset: int = 0) -> None
     builder.free(offset + np.nonzero(~ordered & ~relation)[0])
 
 
-def nnue_row_sharing(row_table: pa.Table) -> _Fold:
-    """How fitted parameters fold into the rows of one native state layout
-    (`nnue_row_table`); see `_state_rows`."""
+def _nnue_row_sharing(row_table: pa.Table) -> _Fold:
     builder = _FoldBuilder(row_table.num_rows)
     _state_rows(builder, row_table)
     return builder.build()
 
 
-def nnue_choice_sharing(row_table: pa.Table, choice_row_table: pa.Table) -> _Fold:
-    """How fitted parameters fold into the choice layout: its state rows as
-    `nnue_row_sharing` shares them, then its identity rows (`nnue_choice_row_table`):
-    ordered identity counts (gold paid, returns, eligible nobles) are increments, every
-    other identity row is its own parameter.
-    """
+def _nnue_choice_sharing(row_table: pa.Table, choice_row_table: pa.Table) -> _Fold:
+    """State rows as `_nnue_row_sharing`; ordered identity counts are increments."""
     state = row_table.num_rows
     builder = _FoldBuilder(state + choice_row_table.num_rows)
     _state_rows(builder, row_table)
@@ -170,18 +158,13 @@ def nnue_choice_sharing(row_table: pa.Table, choice_row_table: pa.Table) -> _Fol
 
 def _accumulate(table: torch.Tensor, bias: torch.Tensor, rows: torch.Tensor,
                 offsets: torch.Tensor) -> torch.Tensor:
-    """Clipped accumulators `[bags, width]`: bag `i` sums the table rows
-    `rows[offsets[i]:offsets[i + 1]]` onto the bias."""
+    """Clipped `[bags, width]`: bias plus each bag's rows."""
     return (F.embedding_bag(rows, table, offsets, mode="sum") + bias).clamp(0.0, 1.0)
 
 
 class NnueValueNetwork(nn.Module):
-    """One accumulator per frame, a shared clipped tail, one score per seat.
-
-    A frame's accumulator is the bias plus the table rows active in it. The tail reads the
-    frame's clipped accumulator beside the mean of the other frames' and gives the frame's
-    seat a score; the softmax of the scores over the seated seats is their win shares.
-    """
+    """Per-frame accumulators, a shared clipped tail, one score per seat (softmax: win
+    shares)."""
 
     def __init__(self, sharing: _Fold, seat_offsets: int, width: int = 256,
                  hidden: tuple[int, int] = (32, 32)) -> None:
@@ -199,18 +182,15 @@ class NnueValueNetwork(nn.Module):
         return self.sharing.fold(self.parameters_table)
 
     def forward(self, rows: torch.Tensor, offsets: torch.Tensor, decisions: int, seats: int) -> torch.Tensor:
-        """Scores `[decisions, seats]`: frame `j` of a decision is seat `(actor + j) mod seats`.
-
-        Frames are numbered `decision * seats + j`; frame `f` holds the active rows
-        `rows[offsets[f]:offsets[f + 1]]` (`offsets` holds each frame's start).
-        """
+        """Scores `[decisions, seats]`; frame `decision * seats + j` is seat `(actor +
+        j) mod seats`."""
         return self.scores_from_table(self.table(), rows, offsets, decisions, seats)
 
     def scores_from_table(
         self, table: torch.Tensor, rows: torch.Tensor, offsets: torch.Tensor,
         decisions: int, seats: int,
     ) -> torch.Tensor:
-        """Score frames with a folded table, reusable while the parameters are frozen."""
+        """Reusable while parameters are frozen."""
         lanes = _accumulate(table, self.bias, rows, offsets).view(decisions, seats, -1)
         others = (lanes.sum(1, keepdim=True) - lanes) / max(seats - 1, 1)
         hidden = self.layer1(torch.cat([lanes, others], -1)).clamp(0.0, 1.0)
@@ -218,20 +198,13 @@ class NnueValueNetwork(nn.Module):
 
     @torch.no_grad()
     def clip_tail_(self) -> None:
-        """Keeps every tail weight inside the range an int8 weight can hold."""
         for layer in (self.layer1, self.layer2, self.output):
             layer.weight.clamp_(-_TAIL_WEIGHT_LIMIT, _TAIL_WEIGHT_LIMIT)
 
 
 class NnuePolicyNetwork(nn.Module):
-    """A clipped accumulator `h` of the actor's frame on its own table, and one logit per
-    choice: the signed sum, over the choice's rows (`nnue_choice_rows`), of the row's score
-    `<E_r, h> + b_r`.
-
-    A choice's rows are its consequence (rows it adds to the actor's frame, +1, and removes,
-    -1) and its identity, so its logit is a bilinear score of the decision and the
-    consequence, linear in the rows a choice changes and nonlinear in the decision.
-    """
+    """Choice logit: signed sum over its rows (`nnue_choice_rows`) of `<E_r, h> + b_r`,
+    `h` the clipped actor accumulator."""
 
     def __init__(self, state_sharing: _Fold, choice_sharing: _Fold,
                  seat_offsets: int, width: int = 1024) -> None:
@@ -253,24 +226,20 @@ class NnuePolicyNetwork(nn.Module):
         return self.choice_sharing.fold(self.choice_parameters)
 
     def row_scores(self, rows: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
-        """Every choice row's score `[decisions, choice rows]` for each decision whose
-        actor frame holds `rows[offsets[i]:offsets[i + 1]]`."""
+        """Choice row scores `[decisions, choice rows]`."""
         h = _accumulate(self.state_table(), self.bias, rows, offsets)
         sharing = self.choice_sharing
         bias = sharing.fold(self.choice_bias)
         if h.device.type == "cpu" and h.shape[0] <= h.shape[1] and not torch.is_autocast_enabled("cpu"):
-            # Each choice row is a sum of fitted vectors. Project the smaller
-            # parameter table first, then sum batch-length scores instead of
-            # width-length vectors. Keep the wide GEMM for larger batches.
+            # Small batches project the smaller parameter table first.
             return sharing.fold(self.choice_parameters @ h.T).T + bias
         return h @ self.choice_table().T + bias
 
     def forward(self, rows: torch.Tensor, offsets: torch.Tensor, entry_rows: torch.Tensor,
                 entry_signs: torch.Tensor, entry_choices: torch.Tensor,
                 choice_decisions: torch.Tensor) -> torch.Tensor:
-        """Logits `[choices]`. Entry `e` adds `entry_signs[e]` times the score of row
-        `entry_rows[e]` to choice `entry_choices[e]`, which belongs to decision
-        `choice_decisions[choice]`."""
+        """Logits `[choices]`: entry `e` adds `entry_signs[e]` times row
+        `entry_rows[e]`'s score."""
         scores = self.row_scores(rows, offsets)
         width = scores.shape[1]
         flat = choice_decisions[entry_choices] * width + entry_rows
@@ -279,10 +248,8 @@ class NnuePolicyNetwork(nn.Module):
 
 
 class NnuePolicyValueModel(nn.Module):
-    """The value and policy networks of one resolved `sml-nnue-policy-value-v1`
-    configuration, fitted jointly by one learner and exported as one actor."""
+    """Jointly fitted networks of one `sml-nnue-policy-value-v1` configuration."""
 
-    # The policy network's logits are a leaf law: their softmax is the policy.
     policy_law = "leaf"
 
     def __init__(self, config: Mapping[str, Any], value: NnueValueNetwork,
@@ -297,8 +264,6 @@ class NnuePolicyValueModel(nn.Module):
 def build_nnue_model(
     config: Mapping[str, Any], parameter_seed: int, *, catalog_path: str | Path
 ) -> NnuePolicyValueModel:
-    """A fresh model of `config` whose folds share parameters by the native row tables of
-    the catalog at `catalog_path`, its parameters drawn from `parameter_seed`."""
     if isinstance(parameter_seed, bool) or not isinstance(parameter_seed, int):
         raise TypeError("parameter_seed must be a uint64")
     if not 0 <= parameter_seed < 1 << 64:
@@ -309,10 +274,10 @@ def build_nnue_model(
     choice_table = _native._nnue_choice_row_table(seats)
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(parameter_seed)
-        value = NnueValueNetwork(nnue_row_sharing(row_table), seats, resolved["value"]["width"],
+        value = NnueValueNetwork(_nnue_row_sharing(row_table), seats, resolved["value"]["width"],
                                  tuple(resolved["value"]["hidden"]))
-        policy = NnuePolicyNetwork(nnue_row_sharing(row_table),
-                                   nnue_choice_sharing(row_table, choice_table), seats,
+        policy = NnuePolicyNetwork(_nnue_row_sharing(row_table),
+                                   _nnue_choice_sharing(row_table, choice_table), seats,
                                    resolved["policy"]["width"])
     return NnuePolicyValueModel(resolved, value, policy)
 
@@ -320,11 +285,10 @@ def build_nnue_model(
 def load_nnue_model(
     config: Mapping[str, Any], state: Mapping[str, torch.Tensor]
 ) -> NnuePolicyValueModel:
-    """The model of `config` holding `state`, its folds included: no row table is read."""
+    """Folds included; reads no row table."""
     resolved = resolve_nnue_model_config(config)
     seats = resolved["seat_offsets"]
-    # The checkpoint supplies every parameter and buffer. Allocate their destinations
-    # without drawing random weights or borrowing mutable storage from the checkpoint.
+    # No random init, no aliasing of checkpoint storage.
     with torch.device("meta"):
         value = NnueValueNetwork(_Fold.from_state(state, "value.sharing."), seats,
                                  resolved["value"]["width"], tuple(resolved["value"]["hidden"]))
@@ -343,6 +307,4 @@ __all__ = [
     "NnueValueNetwork",
     "build_nnue_model",
     "load_nnue_model",
-    "nnue_choice_sharing",
-    "nnue_row_sharing",
 ]

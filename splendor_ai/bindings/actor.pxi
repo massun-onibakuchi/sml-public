@@ -14,6 +14,4 @@ cdef extern from *:
 
 
 cdef ActorSource _actor_source(dict actor) except *:
-    """The native source of a published actor's `native` description
-    (`cppsml::parse_actor_source`)."""
     return sml_actor_source(_json_text(actor))

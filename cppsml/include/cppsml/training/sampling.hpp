@@ -5,11 +5,9 @@
 #include <optional>
 #include <string_view>
 
-// Training row selection and order over borrowed identity columns; no Python objects.
 namespace cppsml {
 
-// sml-cache-sampling-v1 over aligned identity columns. Writes one 0/1 byte per row,
-// retaining payload order. Inputs are borrowed for the call.
+// sml-cache-sampling-v1: one 0/1 byte per row, payload order kept. Inputs borrowed.
 void select_retained_rows(
     std::uint64_t seed,
     std::optional<std::uint64_t> group_quota,
@@ -20,10 +18,9 @@ void select_retained_rows(
     std::size_t row_count,
     std::uint8_t* retain);
 
-// sml-group-split-v2 over start coordinates: the code (0 train, 1 validation, 2 test) of
-// each coordinate's SHA-256 address `prefix + decimal(coordinate) + suffix`, the address's
-// canonical bytes around its quoted coordinate, read as a big-endian integer modulo
-// `train + validation + test` (positive) and placed by the cumulative weights.
+// sml-group-split-v2: code (0 train, 1 validation, 2 test) from SHA-256 of `prefix +
+// decimal(coordinate) + suffix` as big-endian integer mod `train + validation + test`, placed
+// by cumulative weights.
 void assign_split_groups(
     std::string_view prefix,
     std::string_view suffix,
@@ -34,8 +31,8 @@ void assign_split_groups(
     std::size_t count,
     std::uint8_t* codes);
 
-// One epoch's training row order of `[0, row_count)`, written into `rows`: a Fisher-Yates
-// shuffle drawing `derive64(sample_order_seed, "training-row-order", [epoch, position])`.
+// Fisher-Yates shuffle of `[0, row_count)` drawing `derive64(sample_order_seed,
+// "training-row-order", [epoch, position])`.
 void training_permutation(
     std::uint64_t sample_order_seed,
     std::uint64_t epoch_index,

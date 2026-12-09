@@ -12,7 +12,6 @@ namespace {
 constexpr std::uint32_t kColors = kGemColorCount;
 constexpr std::uint32_t kGold = static_cast<std::uint32_t>(Color::Gold);
 
-// Seat-count rows of one offset, in `NnueSeatVariable` order.
 constexpr std::uint32_t kSeatPrestige = 0;
 constexpr std::uint32_t kSeatBonus = kSeatPrestige + kNnuePrestigeCap;
 constexpr std::uint32_t kSeatGem = kSeatBonus + kColors * kNnueBonusCap;
@@ -29,7 +28,6 @@ constexpr std::uint32_t kBankRows = kBankGold + kNnueGoldCap;
 constexpr std::uint32_t kDeckBands = static_cast<std::uint32_t>(kNnueDeckBands.size());
 constexpr std::uint32_t kDeckRows = kTierCount * kDeckBands;
 
-// Turn rows, in `NnueTurnVariable` order.
 constexpr std::uint32_t kTurnActor = 0;
 constexpr std::uint32_t kTurnStarter = kTurnActor + kMaxPlayers;
 constexpr std::uint32_t kTurnSeats = kTurnStarter + kMaxPlayers;
@@ -46,8 +44,7 @@ constexpr std::uint32_t kReserveStride = kReserveConcealed + kNnueReserveCap;
 constexpr std::uint32_t kCardRelationStride = kCardCount * kNnueDeficitRows;
 constexpr std::uint32_t kNobleRelationStride = kNobleCount * kNnueDeficitRows;
 
-// Active rows of one frame at `seats` seats: per seat its counts, buying powers, reserve
-// rows, card relations and noble relations; then the bank, decks, nobles, turn and market.
+// Per seat: counts, buying powers, reserves, card and noble relations; then shared rows.
 constexpr std::size_t active_bound(const std::size_t seats) {
     const std::size_t nobles = seats + 1;
     return seats * (8 + 2 * kColors + kColors + (kReserveSlotsPerPlayer + 1)
@@ -56,7 +53,7 @@ constexpr std::size_t active_bound(const std::size_t seats) {
 }
 static_assert(active_bound(kMaxPlayers) <= kNnueMaxActiveRows);
 
-// The row of a positive count: `first + min(count, cap) - 1`.
+// Row of a positive count: `first + min(count, cap) - 1`.
 struct Rows {
     std::uint16_t* out;
     std::uint16_t count{};
@@ -67,7 +64,7 @@ struct Rows {
     }
 };
 
-// Same feature definitions as Rows, but retain empty slots for positional comparison.
+// Keeps empty slots for positional comparison.
 struct FactSlots {
     std::uint16_t* out;
     std::uint32_t base;
@@ -78,7 +75,7 @@ struct FactSlots {
     }
 };
 
-// One seat's rows without their offset term: a frame adds `offset * stride` per family.
+// Without offset term: a frame adds `offset * stride` per family.
 struct SeatRows {
     std::array<std::uint16_t, 16> counts{};
     std::array<std::uint16_t, kColors> power{};
@@ -110,7 +107,7 @@ void emit_seat(const nnue_internal::NnueBoard& board, const PlayerState& player,
 
     std::array<std::uint32_t, kTierCount> hidden{};
     std::uint32_t held = 0, concealed = 0;
-    for (const std::optional<Reserve>& slot : player.reserves) {
+    for (const auto& slot : player.reserves) {
         if (!slot) {
             reserve.absent();
             reserve_relation.absent();
@@ -136,7 +133,7 @@ void emit_seat(const nnue_internal::NnueBoard& board, const PlayerState& player,
     counts.counted(kSeatReserves, held, kNnueReserveCap);
     counts.counted(kSeatNobles, player.noble_count, kNnueNobleCountCap);
 
-    for (const std::optional<std::uint16_t>& card : board.market) {
+    for (const OptionalCardId card : board.market) {
         if (!card) {
             market_relation.absent();
             continue;
@@ -144,7 +141,7 @@ void emit_seat(const nnue_internal::NnueBoard& board, const PlayerState& player,
         market_relation.add(*card * kNnueDeficitRows + std::min<std::uint32_t>(
             purchase_deficit(player, catalog.card(*card)), kNnueDeficitRows - 1));
     }
-    for (const std::optional<std::uint16_t>& noble : board.nobles) {
+    for (const OptionalCardId noble : board.nobles) {
         if (!noble) {
             noble_relation.absent();
             continue;
@@ -209,7 +206,6 @@ std::vector<NnueRowInfo> NnueRowLayout::rows() const {
     std::vector<NnueRowInfo> out;
     out.reserve(size_);
     std::uint32_t group = 0, pool = 0;
-    // One count: `cap` rows of ascending value in a group and pool of their own.
     const auto count = [&](NnueRowInfo info, const std::uint32_t cap) {
         info.ordered = true;
         info.group = group++;
@@ -263,7 +259,6 @@ std::vector<NnueRowInfo> NnueRowLayout::rows() const {
                        .pool = pool, .pool_capacity = noble_capacity});
     }
     ++pool;
-    // One exclusive group of turn rows per operand kind; flags are groups of their own.
     const auto turn = [&](const NnueTurnVariable which, const std::int16_t value) {
         out.push_back({.family = NnueFamily::Turn, .variable = static_cast<std::uint8_t>(which),
                        .value = value, .group = group, .pool = pool, .pool_capacity = 1});
@@ -314,7 +309,6 @@ std::vector<NnueRowInfo> NnueRowLayout::rows() const {
                .seat_offset = seat},
               kNnueReserveCap);
     }
-    // One group per (seat, card) or (seat, noble): its deficit rows exclude each other.
     const auto relation = [&](NnueRowInfo info, const std::uint16_t capacity) {
         info.group = group++;
         info.pool = pool;
@@ -375,7 +369,6 @@ NnueBoard nnue_board(const PlayerView& view, const Catalog& catalog, const NnueR
 
 namespace {
 
-// Rows every frame shares: the bank, the decks, the nobles and the market.
 template <class Sink>
 void shared_rows(const NnueBoard& board, const NnueRowLayout& layout, Sink& shared) {
     const std::uint32_t bank = layout.base(NnueFamily::Bank);
@@ -388,17 +381,16 @@ void shared_rows(const NnueBoard& board, const NnueRowLayout& layout, Sink& shar
         while (band < kDeckBands && board.deck[tier] >= kNnueDeckBands[band]) ++band;
         shared.counted(layout.base(NnueFamily::Deck) + tier * kDeckBands, band, kDeckBands);
     }
-    for (const std::optional<std::uint16_t>& noble : board.nobles) {
+    for (const OptionalCardId noble : board.nobles) {
         if (noble) shared.add(layout.base(NnueFamily::Noble) + *noble);
         else shared.absent();
     }
-    for (const std::optional<std::uint16_t>& card : board.market) {
+    for (const OptionalCardId card : board.market) {
         if (card) shared.add(layout.base(NnueFamily::Market) + *card);
         else shared.absent();
     }
 }
 
-// One seat's rows at `offset` from the frame's seat.
 void offset_rows(const SeatRows& seat, const std::uint32_t offset, const NnueRowLayout& layout, Rows& rows) {
     add_all(rows, layout.base(NnueFamily::SeatCount) + offset * kSeatStride, seat.counts.data(), seat.count_rows);
     add_all(rows, layout.base(NnueFamily::BuyingPower) + offset * kPowerStride, seat.power.data(), seat.power_rows);
@@ -428,7 +420,7 @@ void nnue_frames(
     Rows shared{out.frames[0].rows.data()};
     shared_rows(board, layout, shared);
 
-    // Seats still to move in this round, the actor included.
+    // Actor included.
     const std::uint32_t to_go = (starter + seats - actor - 1) % seats + 1;
     const std::uint32_t turn = layout.base(NnueFamily::Turn);
     out.count = frame_count;

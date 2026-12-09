@@ -1,6 +1,6 @@
-"""Resolved rule-policy configurations: the native parser owns their closed JSON shapes and
-canonical form (`cppsml::parse_rule_policy`), the native validator their semantics
-(docs/specs/rule-policy.md)."""
+"""Rule-policy resolvers: `cppsml::parse_rule_policy` owns shapes, docs/specs/rule-policy.md
+semantics.
+"""
 
 from __future__ import annotations
 
@@ -26,13 +26,11 @@ RULE_POLICY_CONTRACTS = frozenset({
 
 
 def resolve_teacher(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """One exact resolved teacher configuration, the only rule policy that supplies
-    supervised targets."""
+    """The only rule policy supplying supervised targets."""
     return _resolve_rule_policy(raw, teacher=True)
 
 
 def resolve_rule_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
-    """One exact resolved rule-policy configuration of any rule contract."""
     return _resolve_rule_policy(policy)
 
 

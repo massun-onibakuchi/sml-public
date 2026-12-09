@@ -12,10 +12,10 @@
 #include <utility>
 #include <vector>
 
-// Endgame decision states built from ordinary setup, shared by the search and proof tests.
+// Endgame states from ordinary setup, shared by search and proof tests.
 namespace cppsml::fixtures {
 
-// The most prestigious card whose cost the bank covers and one player's ten-token hand holds.
+// Most prestigious card the bank and a ten-token hand cover.
 inline std::uint16_t scoring_card(
     const splendor::Catalog& catalog,
     const splendor::State& state,
@@ -50,9 +50,9 @@ inline void hand_cost_to(
     }
 }
 
-// The round-closing seat to move, the best affordable visible card short of the target.
-// With `starting_cards`, the starting seat has triggered the endgame at the target with that
-// many cards, so every candidate ends the game and that card ties on prestige.
+// Closer to move; returns the best affordable visible card short of the target. With
+// `starting_cards`, the starter has already triggered the endgame with that many cards, so the
+// card ties on prestige.
 inline std::pair<splendor::State, std::uint16_t> closer_can_score(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies,
@@ -87,8 +87,7 @@ inline std::pair<splendor::State, std::uint16_t> closer_can_score(
     return {std::move(state), card};
 }
 
-// The starting seat to move while the closer holds an affordable reserved card that wins
-// on its reply whatever the starting seat does.
+// Starter to move; the closer's reserved card wins on its reply regardless.
 inline splendor::State closer_threatens_win(
     const splendor::Catalog& catalog, const std::uint32_t max_game_plies) {
     using namespace cppsml;
@@ -108,8 +107,7 @@ inline splendor::State closer_threatens_win(
     return state;
 }
 
-// The starting seat to move holding the cost of the best affordable visible card, which
-// takes it to the target; the closer, far behind, then loses with every reply.
+// Starter to move can buy the card reaching the target; the closer then loses.
 inline std::pair<splendor::State, std::uint16_t> starter_can_close(
     const splendor::Catalog& catalog, const std::uint32_t max_game_plies) {
     using namespace cppsml;
@@ -130,8 +128,7 @@ inline std::pair<splendor::State, std::uint16_t> starter_can_close(
     return {std::move(state), card};
 }
 
-// The closer to move holding the cost of two visible scoring cards, either of which takes it
-// to the target, so more than one candidate wins outright.
+// Closer to move can afford two target-reaching visible cards.
 inline splendor::State closer_can_score_twice(
     const splendor::Catalog& catalog, const std::uint32_t max_game_plies) {
     using namespace cppsml;

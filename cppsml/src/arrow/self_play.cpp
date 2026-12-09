@@ -1,6 +1,6 @@
 #include "cppsml/arrow/self_play.hpp"
 #include "cppsml/arrow/states.hpp"
-#include "cppsml/episode/start.hpp"
+#include "cppsml/common/start.hpp"
 
 #include "schema_internal.hpp"
 #include "self_play_internal.hpp"
@@ -22,12 +22,8 @@
 namespace cppsml::arrow {
 namespace {
 
-// One self-play run played on a background thread into two source-ordered Arrow streams.
-// Each episode's decisions become one compact array the moment it finishes, so its
-// records never outlive it; the decision stream hands those arrays out in source order
-// as soon as every earlier episode has finished and releases them to its consumer. The
-// episode stream yields one array once the run has finished, so a consumer reads the
-// decision stream first.
+// Each finished episode's decisions are compacted immediately and handed out in source order
+// once all earlier episodes finish; episodes stream after the run ends.
 class SelfPlayStream final : public SelfPlayEpisodeSink {
 public:
     SelfPlayStream(
@@ -37,10 +33,10 @@ public:
         const std::string& runtime_library_path,
         const SearchConfig& search_config,
         const std::optional<PlayoutCap>& playout_cap,
+        const std::optional<SearchBeliefConfig>& belief,
         const std::uint64_t execution_root,
         std::vector<EpisodeStart> starts,
-        const std::uint16_t concurrent_games,
-        const std::uint16_t parallel_workers)
+        const SelfPlayExecution execution)
         : catalog_(std::move(catalog)),
           run_(catalog_,
                max_game_plies,
@@ -48,10 +44,10 @@ public:
                runtime_library_path,
                search_config,
                playout_cap,
+               belief,
                execution_root,
                std::move(starts),
-               concurrent_games,
-               parallel_workers),
+               execution),
           decisions_(run_.episode_count()),
           episodes_(run_.episode_count()) {
         for (ArrowArray& array : decisions_) array.release = nullptr;
@@ -93,7 +89,6 @@ public:
         ready_.notify_all();
     }
 
-    // The next nonempty episode's decisions in source order, or the end of the stream.
     int next_decisions(ArrowArray* out, std::string& error) {
         std::unique_lock lock(mutex_);
         while (true) {
@@ -113,7 +108,6 @@ public:
         }
     }
 
-    // Every episode in source order as one array, once the run has finished.
     int next_episodes(ArrowArray* out, std::string& error) {
         std::unique_lock lock(mutex_);
         ready_.wait(lock, [this] { return finished_; });
@@ -169,7 +163,7 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::vector<ArrowArray> decisions_;
-    // Set once an episode finishes; its decisions are then final.
+    // Set once an episode finishes; decisions then final.
     std::vector<std::optional<SelfPlayEpisodeRecord>> episodes_;
     std::size_t next_job_{};
     bool finished_{};
@@ -244,19 +238,27 @@ ArrowStreamPair generate_self_play_arrow(
     const std::string& runtime_library_path,
     const SearchConfig& search_config,
     const std::optional<PlayoutCap>& playout_cap,
+    const std::optional<SearchBeliefConfig>& belief,
     const std::uint64_t execution_root,
     const std::uint64_t group_count,
     void* selected_state_stream,
     const std::uint64_t state_count,
-    const std::uint16_t concurrent_games,
-    const std::uint16_t parallel_workers) {
+    const std::string& start_domain,
+    const SelfPlayExecution execution) {
     Catalog catalog = Catalog::load(catalog_path);
+    if (selected_state_stream && start_domain != "group-start" && start_domain != "fork-start") {
+        throw std::invalid_argument("self-play start domain is group-start or fork-start");
+    }
     std::vector<EpisodeStart> starts = selected_state_stream
         ? decode_selected_start_states(
               selected_state_stream,
               selected_start_coordinates(
-                  execution_root, "group-start", 0, group_count, state_count))
+                  execution_root, start_domain, 0, group_count, state_count),
+              start_domain == "fork-start" ? ForkStarts::Accept : ForkStarts::Reject)
         : self_play_initial_setup_starts(catalog, max_game_plies, execution_root, group_count);
+    if (start_domain == "fork-start" && group_count != state_count) {
+        throw std::invalid_argument("a fork run plays every start of its set once");
+    }
     auto state = std::make_shared<SelfPlayStream>(
         std::move(catalog),
         max_game_plies,
@@ -264,10 +266,10 @@ ArrowStreamPair generate_self_play_arrow(
         runtime_library_path,
         search_config,
         playout_cap,
+        belief,
         execution_root,
         std::move(starts),
-        concurrent_games,
-        parallel_workers);
+        execution);
     ArrowStreamPair output;
     output.decisions = make_stream(state, true);
     try {

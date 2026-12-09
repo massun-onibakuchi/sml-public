@@ -24,7 +24,7 @@ constexpr std::string_view kMagic = "SMLNNUP1";
 constexpr std::uint32_t kMaxWidth = 4096;
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-// The loader bounds the sum of absolute products in int32, including partial sums.
+// Loader bounds absolute-product sums, partials included, in int32.
 __attribute__((target("avx2")))
 std::int32_t policy_dot_avx2(const std::int16_t* a, const std::int16_t* b, std::uint32_t width) {
     __m256i sums = _mm256_setzero_si256();
@@ -58,7 +58,6 @@ void require_width(const std::uint32_t width) {
     }
 }
 
-// Every guarantee a network relies on: shapes, scales, and no overflow by construction.
 void require_valid(const NnuePolicyWeights& weights) {
     require_width(weights.width);
     const NnueChoiceLayout layout(weights.seat_offsets);
@@ -104,9 +103,8 @@ NnuePolicyWeights quantize_nnue_policy(const NnuePolicyFloatWeights& weights) {
     return out;
 }
 
-void save_nnue_policy(const NnuePolicyWeights& weights, const Catalog& catalog,
-                      const std::filesystem::path& path) {
-    require_valid(weights);
+void write_policy_file(const NnuePolicyWeights& weights, const Catalog& catalog,
+                       const std::filesystem::path& path) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot write " + path.string());
     out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
@@ -170,8 +168,7 @@ void NnuePolicyNetwork::logits(const PlayerView& view, const std::span<const Tur
                                const NnueFrame& actor_frame, std::vector<float>& out) const {
     const std::uint32_t width = weights_.width;
     const std::size_t rows = layout_.size();
-    // Per-thread scratch: clipped accumulator and each row's score with the call that
-    // computed it, so a row shared by several choices is scored once per call.
+    // Rows shared by several choices are scored once per call.
     struct Scratch {
         std::vector<std::int16_t> active;
         std::vector<float> score;
@@ -223,7 +220,7 @@ NnuePolicyQuantization write_nnue_policy_weights(
     const std::string& output_path) {
     const Catalog catalog = Catalog::load(catalog_path);
     const NnuePolicyWeights integers = quantize_nnue_policy(weights);
-    save_nnue_policy(integers, catalog, output_path);
+    write_policy_file(integers, catalog, output_path);
     return {integers.fraction_bits, integers.choice_shift,
             nnue_internal::integer_accumulator_bound(NnueRowLayout(integers.seat_offsets), integers.width,
                                                      integers.table, integers.bias),

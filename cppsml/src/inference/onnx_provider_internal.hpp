@@ -11,7 +11,7 @@ struct OrtApi;
 
 namespace cppsml::internal {
 
-// Bounded execution profiles, not model-interface limits or runtime tuning knobs.
+// Bounded execution profiles, not interface limits.
 inline constexpr std::size_t kTensorRtRowCap = 512;
 inline constexpr std::size_t kTensorRtInitialWidth = 554;
 inline constexpr std::size_t kTensorRtWorkspaceBytes = 1073741824ULL;
@@ -25,7 +25,7 @@ struct OnnxExecution {
     bool permits_cuda_fp16;
 };
 
-// Queries only the already-loaded ORT core. Does not initialize CUDA or load TensorRT.
+// Loaded ORT core only; no CUDA/TensorRT initialization.
 OnnxExecution resolve_onnx_execution(const OrtApi* api);
 std::size_t tensorrt_profile_width(std::size_t candidate_width);
 std::size_t tensorrt_profile_rows(std::size_t profile_width);
@@ -34,16 +34,13 @@ using ProviderOptions = std::vector<std::pair<std::string, std::string>>;
 ProviderOptions cuda_provider_options();
 ProviderOptions tensorrt_provider_options(
     const std::filesystem::path& cache_directory, std::size_t profile_width);
-// A build session also writes the engine as an embedded EPContext model, whose later
-// sessions skip ORT's whole-graph TensorRT parse.
+// Also writes an embedded EPContext model that skips ORT's graph parse later.
 ProviderOptions tensorrt_build_options(
     const std::filesystem::path& cache_directory, std::size_t profile_width,
     const std::filesystem::path& context_model);
 
-// A per-key cross-process first-use fence. Session construction and its first successful
-// Run must both happen while this object is alive. No lock is held across ordinary Runs.
-// An incomplete key starts its build from the shared timing cache of the same stack and
-// configuration; completion publishes the build's timing cache back atomically.
+// Per-key cross-process first-use fence: hold across session construction and first successful
+// Run only. Builds seed from and atomically publish the shared timing cache.
 class TensorRtCacheLock {
 public:
     TensorRtCacheLock(
@@ -57,7 +54,6 @@ public:
     TensorRtCacheLock& operator=(const TensorRtCacheLock&) = delete;
 
     const std::filesystem::path& directory() const noexcept { return directory_; }
-    // The sealed EPContext model of a completed key; written by its build session.
     std::filesystem::path context_model() const;
     bool completed() const noexcept { return completed_; }
     void complete();

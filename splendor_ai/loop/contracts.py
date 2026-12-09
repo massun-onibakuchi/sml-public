@@ -25,7 +25,7 @@ from splendor_ai.artifacts.scalars import (
     json_uint,
     uint,
 )
-from splendor_ai.artifacts.identity import canonical_json_bytes, locate, sha256_bytes
+from splendor_ai.artifacts.identity import canonical_json_bytes, canonical_json_sha256, locate
 from splendor_ai.preparation.policy_targets import (
     SELF_PLAY_POLICY_TARGET_CONTRACTS,
     policy_target_contract,
@@ -139,11 +139,7 @@ def generation_seeds(loop_seed: int | str, generation: int) -> tuple[int, int, i
 
 
 def challenger_training_settings(resolved: ResolvedLoop, generation: int) -> dict[str, Any]:
-    """One generation's challenger training settings.
-
-    The batch order derives from the generation root, so successive fits draw independent
-    orders even when their replay windows hold nearly equal row counts.
-    """
+    """Batch order derives from the generation root, so fits draw independent orders."""
     loop = resolved.definition
     settings = loop["challenger_training"]
     generation_root = generation_seeds(loop["loop_seed"], generation)[0]
@@ -159,7 +155,6 @@ def challenger_training_settings(resolved: ResolvedLoop, generation: int) -> dic
 def self_play_request(
     resolved: ResolvedLoop, generation: int, generator: Mapping[str, str]
 ) -> dict[str, Any]:
-    """The incumbent's self-play generation request for one generation."""
     loop = resolved.definition
     return {
         "contract": SELF_PLAY_REQUEST_CONTRACT,
@@ -175,7 +170,6 @@ def self_play_request(
 
 
 def arena_request(resolved: ResolvedLoop, generation: int) -> dict[str, Any]:
-    """The frozen paired arena request of one generation, gate or monitor."""
     loop = resolved.definition
     return {
         "max_game_plies": loop["max_game_plies"],
@@ -237,8 +231,7 @@ def _preflight(resolved: ResolvedLoop) -> None:
         np.bincount(assign_groups(split, None, anchor_source, anchor_coordinates), minlength=3)
         if anchor_source is not None else np.zeros(3, dtype=np.int64)
     )
-    # Assign the whole schedule once; repeated supplied starts share the hash, but
-    # every occurrence still counts toward its generation and replay window.
+    # Repeated starts still count toward their generation and window.
     codes = assign_groups(
         split, None, loop["self_play"]["start_source"], self_schedules
     )
@@ -257,7 +250,6 @@ def resolve_loop(
     raw: Mapping[str, Any],
     artifact_locations: Mapping[str, str | Path],
 ) -> ResolvedLoop:
-    """Resolve all loop inputs, verify compatibility, and preflight the bound."""
     closed(raw, _LOOP_FIELDS, "self-play loop")
     if raw["contract"] != _LOOP_CONTRACT:
         raise ValueError("unsupported self-play loop contract")
@@ -336,17 +328,10 @@ def resolve_loop(
             "loop challenger sample order derives from each generation root; "
             "remove optimization.sample_order_seed"
         )
-    resolved_training = resolve_training_settings(
-        {
-            **training,
-            "optimization": {**training["optimization"], "sample_order_seed": 0},
-        }
-    )
-    del resolved_training["optimization"]["sample_order_seed"]
+    resolved_training = resolve_training_settings(training, generation_sample_order=True)
     if resolved_training["model"]["resolved_config"] != initial_checkpoint.model_config:
         raise ValueError("challenger model is incompatible with the incumbent")
-    # Every eligible replay row trains; the preflight's nonempty-split guarantee
-    # counts scheduled groups, which a sampling recipe could empty.
+    # No sampling: preflight's nonempty-split guarantee counts scheduled groups.
     if resolved_training["preparation"]["sampling"] is not None:
         raise ValueError("loop challenger preparation must not sample its replay")
     policy_target = resolved_training["preparation"]["policy_target_contract"]
@@ -355,7 +340,7 @@ def resolve_loop(
     ):
         raise ValueError("visit-derived policy targets require self-play sources only")
     if not isinstance(policy_target, str):
-        # A softened target's frozen reference must be located before any collection.
+        # Locate a softened target's frozen reference before any collection.
         open_entropy_reference(policy_target["reference"], artifact_locations)
 
     arena = raw["arena"]
@@ -417,7 +402,7 @@ def resolve_loop(
     }
     result = ResolvedLoop(
         definition=definition,
-        identity=sha256_bytes(canonical_json_bytes(definition)),
+        identity=canonical_json_sha256(definition),
         generation_bound=generation_bound,
         initial_actor=actor,
         initial_checkpoint=initial_checkpoint,

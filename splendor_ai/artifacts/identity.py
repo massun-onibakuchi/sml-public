@@ -1,4 +1,4 @@
-"""Canonical JSON and payload identities for durable experiment artifacts."""
+"""Canonical JSON and payload identities."""
 
 from __future__ import annotations
 
@@ -11,12 +11,11 @@ import rfc8785
 
 
 @dataclass(frozen=True)
-class PublishedArtifact:
-    """An installed artifact root, its verified manifest, and its payload parts."""
+class ManifestArtifact:
+    """Identified by its verified manifest, not its locator."""
 
     root: Path
     manifest: Mapping[str, Any]
-    parts: Mapping[str, tuple[Path, ...]]
 
     @property
     def artifact_ref(self) -> dict[str, str]:
@@ -34,6 +33,11 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def canonical_json_sha256(value: Any) -> str:
+    """RFC 8785; no fields omitted."""
+    return sha256_bytes(canonical_json_bytes(value))
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -45,11 +49,11 @@ def sha256_file(path: Path) -> str:
 def manifest_payload_sha256(manifest: Mapping[str, Any]) -> str:
     unsigned = dict(manifest)
     unsigned.pop("payload_sha256", None)
-    return sha256_bytes(canonical_json_bytes(unsigned))
+    return canonical_json_sha256(unsigned)
 
 
 def locate(reference: Mapping[str, str], locations: Mapping[str, str | Path]) -> Path:
-    """The execution-supplied location of a referenced artifact, keyed by payload digest."""
+    """Keyed by payload digest."""
     try:
         return Path(locations[reference["payload_sha256"]])
     except KeyError as error:
@@ -59,8 +63,9 @@ def locate(reference: Mapping[str, str], locations: Mapping[str, str | Path]) ->
 
 
 __all__ = [
-    "PublishedArtifact",
+    "ManifestArtifact",
     "canonical_json_bytes",
+    "canonical_json_sha256",
     "locate",
     "manifest_payload_sha256",
     "sha256_bytes",

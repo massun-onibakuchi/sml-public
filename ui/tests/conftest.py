@@ -11,7 +11,7 @@ MAX_GAME_PLIES = 160
 
 @pytest.fixture(scope="session")
 def onnx_actor(tmp_path_factory: pytest.TempPathFactory):
-    """A seeded, untrained actor exported from its weights: every valid artifact plays."""
+    """Untrained: every valid artifact plays."""
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     from splendor_ai.training.checkpoint import export_onnx_model
@@ -37,26 +37,20 @@ def onnx_actor(tmp_path_factory: pytest.TempPathFactory):
 
 @pytest.fixture
 def board_url(onnx_actor, tmp_path):
-    from splendor_ai.policies.search import resolve_search
+    from splendor_ai.policies.deployed import board_play
     from ui.board import make_board_server
-    from ui.models import Actor, BoardSetup
+    from ui.models import Actor, BoardSetup, resolve_operators
 
-    search = resolve_search(
-        {
-            "contract": "sml-puct-v12",
-            "simulation_budget": 16,
-            "c_puct": 0.75,
-            "prior_temperature": 1.0,
-            "fpu_reduction": 0.0,
-            "root_noise": None,
-            "move_selection": {"temperature": 0.0, "opening": None},
-            "reuse_tree": True,
-            "cleanup": {"minimum_visits": 2, "additional_simulations": 0},
-            "model_simulations": 16,
-            "proof": None,
-        }
-    )
-    setup = BoardSetup(MAX_GAME_PLIES, search, 1, (Actor("Test actor @1", onnx_actor),))
+    # The deployed operators at a small budget.
+    small = {"simulation_budget": 16, "cleanup": {"minimum_visits": 2, "additional_simulations": 0},
+             "proof": None}
+    operators = {
+        family: {**operator, "search": {
+            **operator["search"], **small,
+            "model_simulations": min(16, operator["search"]["model_simulations"])}}
+        for family, operator in board_play().items()}
+    setup = BoardSetup(
+        MAX_GAME_PLIES, resolve_operators(operators), 1, (Actor("Test actor @1", onnx_actor),))
     server = make_board_server(setup, archive=tmp_path / "games", host="127.0.0.1", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

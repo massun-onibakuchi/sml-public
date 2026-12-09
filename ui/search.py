@@ -1,5 +1,4 @@
-"""Search agent of a published actor for one seat of a `splendor_play` match, whose host
-owns the game, clocks and persistence."""
+"""Search agent of a published actor for one seat of a `splendor_play` match."""
 from __future__ import annotations
 
 import threading
@@ -37,7 +36,7 @@ class _Search:
             stop = _SearchStop()
             with self._lock:
                 self._slice = stop
-            # Publish before checking cancellation: an end either sees this stop or is seen.
+            # Set the stop before checking cancellation: an end either sees it or is seen.
             if self._job.ended:
                 stop.request()
             ticker = threading.Timer(_SLICE_SECONDS, stop.request)
@@ -58,9 +57,11 @@ class ActorAgent:
     def __init__(self, setup: BoardSetup, actor: Actor, seat: int, catalog_path: str | Path,
                  runtime_library_path: str) -> None:
         self._seat = seat
+        operator = setup.operators[actor.family]
         self._player = _TurnSearchPlayer(
-            str(catalog_path), setup.max_game_plies, actor.artifact.native,
-            runtime_library_path, dict(setup.search), setup.leaf_batch,
+            str(catalog_path), setup.max_game_plies, seat, actor.artifact.native,
+            runtime_library_path, dict(operator["search"]), operator["belief"],
+            setup.leaf_batches[actor.family],
         )
 
     def warm(self, episode: Episode) -> None:

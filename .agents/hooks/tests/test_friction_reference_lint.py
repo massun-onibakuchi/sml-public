@@ -1,9 +1,9 @@
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 HOOKS = Path(__file__).resolve().parents[1]
-import sys
 sys.path.insert(0, str(HOOKS))
 spec = importlib.util.spec_from_file_location("friction_reference_lint", HOOKS / "friction_reference_lint.py")
 lint = importlib.util.module_from_spec(spec)

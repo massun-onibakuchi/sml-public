@@ -10,14 +10,10 @@
 
 namespace {
 
-// The declared reference: uniform over the families present, over a family's intents and
-// over an intent's parameters, so its product measure sums to one; a null share moves the
-// null's mass within the take family and nowhere else.
 TEST(ActionLaw, StageReferenceIsUniformPerStageWithADeclaredNullShare) {
     using splendor::ActionFamily;
     using splendor::ActionNode;
-    // Take: the null (intent 0), a gain of two returns (1), a gain of one (2); a purchase
-    // of two payments (3); a reservation (4).
+    // Take: null (0), gain two returns (1), gain one (2); buy two payments (3); reserve (4).
     const std::vector<ActionNode> nodes{
         {ActionFamily::Take, 0, true}, {ActionFamily::Take, 1, false},
         {ActionFamily::Take, 1, false}, {ActionFamily::Take, 2, false},
@@ -36,17 +32,14 @@ TEST(ActionLaw, StageReferenceIsUniformPerStageWithADeclaredNullShare) {
     for (std::size_t index = 4; index < nodes.size(); ++index) {
         EXPECT_NEAR(shared[index], uniform[index], 1e-12);
     }
-    // A null alone in its family holds all of it.
     const std::vector<ActionNode> lone{{ActionFamily::Take, 0, true}, {ActionFamily::Buy, 1, false}};
     EXPECT_NEAR(cppsml::exploration_law(lone, {0.25})[0], 0.5, 1e-12);
     EXPECT_FALSE(cppsml::validate_stage_reference({1.0}));
     EXPECT_FALSE(cppsml::validate_stage_reference({0.0}));
 }
 
-// The staged law is the tree's nested softmax with each group scored by its best member:
-// a member no better than its intent's best changes no other leaf's probability and not its
-// group's mass, and a decision of singleton intents in one family (CLEANUP) keeps the leaf
-// law.
+// Adding a no-better member leaves other leaves and the group mass unchanged; CLEANUP keeps the
+// leaf law.
 TEST(ActionLaw, StagedLawScoresEachGroupByItsBestMember) {
     using splendor::ActionFamily;
     using splendor::ActionNode;
@@ -63,8 +56,8 @@ TEST(ActionLaw, StagedLawScoresEachGroupByItsBestMember) {
         cppsml::write_law_logits(PolicyLaw::Staged, nodes, scores);
         return softmax(scores);
     };
-    // Take: gain 0 with returns scored 1 and 0, gain 1 scored .5; buy: card 2 with payments
-    // scored 2 and -1; reserve: card 3 scored -.5.
+    // Take: gain 0 returns scored 1, 0; gain 1 .5; buy card 2 payments 2, -1; reserve card 3
+    // -.5.
     std::vector<ActionNode> nodes{
         {ActionFamily::Take, 0, false}, {ActionFamily::Take, 0, false},
         {ActionFamily::Take, 1, false}, {ActionFamily::Buy, 2, false},
@@ -89,8 +82,6 @@ TEST(ActionLaw, StagedLawScoresEachGroupByItsBestMember) {
     for (std::size_t index = 0; index < nodes.size(); ++index) {
         EXPECT_NEAR(law[index], expected[index], 1e-6) << index;
     }
-    // A third return no better than the gain's best: the other leaves keep their masses and
-    // the gain keeps its total.
     nodes.insert(nodes.begin() + 2, {ActionFamily::Take, 0, false});
     scores.insert(scores.begin() + 2, 1.0F);
     const std::vector<double> refined = staged(nodes, scores);
@@ -98,7 +89,6 @@ TEST(ActionLaw, StagedLawScoresEachGroupByItsBestMember) {
     for (std::size_t index = 3; index < nodes.size(); ++index) {
         EXPECT_NEAR(refined[index], law[index - 1], 1e-6) << index;
     }
-    // CLEANUP: one family of singleton intents; the leaf law leaves scores untouched.
     const std::vector<ActionNode> cleanup{
         {ActionFamily::Cleanup, 0, false}, {ActionFamily::Cleanup, 1, false},
         {ActionFamily::Cleanup, 2, false}};

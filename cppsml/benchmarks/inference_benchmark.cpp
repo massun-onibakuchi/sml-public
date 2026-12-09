@@ -1,4 +1,4 @@
-// Diagnostic: where does native search time go, and how far does inference batching amortize it?
+// Diagnostic: native search time breakdown and inference batching amortization.
 #include "cppsml/eat/features.hpp"
 #include "splendor/detail/episode.hpp"
 #include "cppsml/episode/self_play.hpp"
@@ -40,7 +40,6 @@ std::string required_environment(const char* name) {
     return value;
 }
 
-// Turn starts of uniform staged playouts, from their fifth turn to their twenty-fourth.
 std::vector<splendor::State> sample_states(
     const splendor::Catalog& catalog,
     const std::uint32_t max_game_plies,
@@ -81,8 +80,7 @@ std::vector<const cppsml::EatFeatureRow*> row_pointers(
     return pointers;
 }
 
-// `row` with exactly `width` legal candidates, repeating complete candidate rows
-// cyclically so references and eligible-noble sets stay aligned.
+// Repeats whole candidate rows cyclically so references and eligible sets stay aligned.
 cppsml::EatFeatureRow with_width(const cppsml::EatFeatureRow& row, const std::size_t width) {
     cppsml::EatFeatureRow widened = row;
     widened.candidate_action_tokens.clear();
@@ -97,9 +95,8 @@ cppsml::EatFeatureRow with_width(const cppsml::EatFeatureRow& row, const std::si
     return widened;
 }
 
-// Fits one-thread Run() time = call + rows * row_cost + legal_cells * legal_cost
-// + padding_cells * padding_cost by least squares, over chunks of narrow rows plus one
-// wide row, and prints the packed CPU evaluator's call cost in padding cells.
+// Least-squares fit of one-thread Run() time = call + rows * row_cost + legal_cells *
+// legal_cost + padding_cells * padding_cost; prints call cost in padding cells.
 void calibrate_chunk_policy(
     const cppsml::EatOnnxEvaluator& evaluator, const cppsml::EatFeatureRow& row) {
     constexpr std::size_t terms = 4;
@@ -137,7 +134,6 @@ void calibrate_chunk_policy(
             }
         }
     }
-    // Gaussian elimination on the normal equations.
     for (std::size_t pivot = 0; pivot < terms; ++pivot) {
         for (std::size_t row_index = pivot + 1; row_index < terms; ++row_index) {
             const double factor = normal[row_index][pivot] / normal[pivot][pivot];
@@ -160,7 +156,6 @@ void calibrate_chunk_policy(
               << " call_cost_cells=" << std::lround(cost[0] / cost[3]) << '\n';
 }
 
-// Every self-play decision of a run, in source order.
 struct SelfPlayRows final : cppsml::SelfPlayEpisodeSink {
     explicit SelfPlayRows(const std::size_t episodes) : by_episode(episodes) {}
 
@@ -195,17 +190,16 @@ std::vector<cppsml::SelfPlayDecisionRecord> self_play_decisions(
         catalog, max_game_plies,
         cppsml::ActorSource{cppsml::EatOnnxActorFiles{graph, cppsml::PolicyLaw::Leaf},
                             "benchmark-identity"},
-        runtime, settings, std::nullopt, 7,
+        runtime, settings, std::nullopt, std::nullopt, 7,
         cppsml::self_play_initial_setup_starts(catalog, max_game_plies, 7, group_count),
-        concurrent, parallel_workers);
+        {concurrent, parallel_workers});
     SelfPlayRows rows(run.episode_count());
     const std::atomic<bool> stop{false};
     run.run(rows, stop);
     return rows.decisions();
 }
 
-// Epoch timestamps let a host monitor align GPU samples with the measured region
-// (not setup, engine build or warmup). CPU is process core-equivalents, not host %.
+// Epoch timestamps align host GPU samples with the measured region. CPU is core-equivalents.
 struct Region {
     Clock::time_point start = Clock::now();
     std::clock_t cpu = std::clock();
@@ -252,8 +246,7 @@ void profile_batches(const splendor::Catalog& catalog, const std::string& graph,
     }
 }
 
-// Compare providers on the same addressed roots, not on trajectories that diverge
-// once a move changes. One root per uniform playout, varying its ply within the window.
+// Same roots across providers, not diverging trajectories.
 void root_results(const splendor::Catalog& catalog, const std::string& graph,
                   const std::string& runtime) {
     constexpr std::uint32_t cap = 160;
@@ -317,7 +310,6 @@ int main(int argc, char** argv) {
         CPPSML_CATALOG);
     constexpr std::uint32_t max_game_plies = 160;
 
-    // One real feature row at a controlled (B,K), for engine-profile coverage.
     if (argc == 4 && std::string(argv[1]) == "shape") {
         const std::size_t b = std::stoul(argv[2]), k = std::stoul(argv[3]);
         if (!b || !k) return 2;
@@ -423,7 +415,6 @@ int main(int argc, char** argv) {
     const std::vector<splendor::State> states = sample_states(
         catalog, max_game_plies, kStates);
 
-    // Per-state CPU cost that inference batching does NOT remove.
     constexpr std::size_t kCpuRepeats = 40;
     std::vector<std::vector<splendor::TurnChoice>> batches;
     batches.reserve(kStates);
@@ -489,8 +480,7 @@ int main(int argc, char** argv) {
                   << " rows_per_second=" << (calls * batch) / (elapsed / 1000.0) << '\n';
     }
 
-    // Does concurrency recover throughput beyond one already-batched call? The 128 row
-    // batch is the shipped collection width, where the intra-op pool amortizes.
+    // 128 rows is the shipped collection width.
     for (const std::size_t batch : {std::size_t{1}, std::size_t{32},
                                     std::size_t{128}}) {
         for (const std::size_t threads : {
@@ -518,7 +508,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // End-to-end self-play at the retained loop's resolved PUCT settings.
     const cppsml::PuctSearchConfig puct{
         32,
         1.5,

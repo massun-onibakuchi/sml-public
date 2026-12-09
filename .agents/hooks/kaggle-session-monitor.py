@@ -1,9 +1,5 @@
-"""Kaggle run monitor: arms on the Kaggle CLI; probes recent account runs' status.
-
-Agents start Kaggle compute only through `kaggle kernels push` (saved batch runs), so the probe
-checks every account kernel whose latest run started inside `RUN_WINDOW`; all finished stays
-silent. Lifecycle and adapters: `resource_monitor`.
-"""
+"""Inspect recent account kernels after CLI activity; a failed listing is not evidence of
+completion."""
 
 from __future__ import annotations
 
@@ -15,14 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from resource_monitor import PROBE_FAILED, Observation, ProviderCli, ResourceMonitor
+from resource_monitor import PROBE_FAILED, REPO, Observation, ProviderCli, ResourceMonitor
 from shell_invocations import invocations
 
-CLI = ProviderCli(
-    ("uv", "run", "--isolated", "--frozen", "--only-group", "kaggle", "--python", "3.12", "kaggle"),
-    timeout_seconds=20,
-)
-# Kaggle ends a run after at most 12 hours; the margin covers queueing.
+# Bare CLI authentication fails under OpenSSL 3.5+.
+CLI = ProviderCli((str(REPO / "scripts/kaggle/kaggle"),), timeout_seconds=20)
+# Window allows for queueing beyond Kaggle’s 12-hour run limit.
 RUN_WINDOW = timedelta(hours=24)
 LIST_PAGE_SIZE = 50
 LIST_ARGS = (
@@ -44,22 +38,21 @@ MONITOR_PROMPT = f"""Finalize Kaggle runs before ending this turn.
    copy is verified.
 3. Every other run is not yours; do not stop it on your own. Report it and leave it running.
    Account ownership alone is not evidence that it belongs to you.
-4. The Kaggle CLI has no run-cancel command, and `kaggle kernels delete` deletes notebook
-   content; never use it as a stop. If you cannot stop an explicitly identified run of yours
-   through Kaggle's own session controls, stop nothing and report the run to the user.
+4. Stop a run with `{CLI.display} kernels cancel <owner/kernel-slug> [--version N]`.
+   `kaggle kernels delete` deletes notebook content; never use it as a stop. If the cancel
+   fails, stop nothing else and report the run to the user.
 5. Report every listed run, the action taken, and its evidence.
 
 Do this now rather than recommending it for later."""
 
 
 def is_kaggle_activity(command: str) -> bool:
-    """Return whether a shell command invokes the Kaggle CLI."""
     return any(Path(tokens[0]).name == "kaggle" for tokens in invocations(command))
 
 
 def _recent_kernels(stdout: str, now: datetime) -> list[str] | None:
-    """Return refs whose latest run started inside RUN_WINDOW; None when unparseable."""
-    # The CLI prints its update warning on stdout ahead of the JSON array.
+    """Latest-run refs within RUN_WINDOW; None on parse failure."""
+    # Update warnings precede JSON on stdout.
     start = next((m.start() for m in re.finditer(r"^\[", stdout, re.MULTILINE)), None)
     if start is None:
         return [] if "No kernels found" in stdout else None
@@ -75,7 +68,7 @@ def _recent_kernels(stdout: str, now: datetime) -> list[str] | None:
         if not isinstance(kernel, dict) or not isinstance(kernel.get("ref"), str):
             return None
         try:
-            # lastRunTime is naive UTC, set when a push starts the run.
+            # lastRunTime is naive UTC at push start.
             started = datetime.fromisoformat(str(kernel["lastRunTime"])).replace(tzinfo=timezone.utc)
         except (KeyError, ValueError):
             refs.append(kernel["ref"])  # Unknown start: inspect rather than assume finished.
@@ -86,7 +79,6 @@ def _recent_kernels(stdout: str, now: datetime) -> list[str] | None:
 
 
 def _unfinished(ref: str) -> str | None:
-    """Return a report line for an unfinished or uninspectable run; None when finished."""
     result = CLI.call("kernels", "status", ref)
     if isinstance(result, Observation):
         return f"- {ref}: status unavailable. {result.report}"
@@ -98,7 +90,6 @@ def _unfinished(ref: str) -> str | None:
 
 
 def run_probe(now: datetime | None = None) -> Observation | None:
-    """Return unfinished recent runs (or the probe failure); None when every recent run finished."""
     listing = CLI.call(*LIST_ARGS)
     if isinstance(listing, Observation):
         return listing

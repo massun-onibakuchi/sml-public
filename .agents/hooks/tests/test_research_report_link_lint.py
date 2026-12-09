@@ -1,5 +1,3 @@
-"""Unit coverage for the research/report link lint."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -16,9 +14,6 @@ assert SPEC is not None and SPEC.loader is not None
 lint = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = lint
 SPEC.loader.exec_module(lint)
-
-
-# ---- shared scanner (unit) --------------------------------------------------
 
 
 def test_spec_prose_flags_absolute_and_relative_links() -> None:
@@ -65,6 +60,17 @@ def test_root_document_flags_relative_links(target: str) -> None:
 def test_root_document_flags_reference_style_link() -> None:
     text = "See [audit].\n\n[audit]: reports/audit.md\n"
     assert [f.line for f in lint.scan_text("docs/guide.md", text)] == [3]
+
+
+@pytest.mark.parametrize("target", [
+    "./reports/",
+    "specs/../%72eports/timing.csv#results",
+    "https://github.com/massun-onibakuchi/sml/blob/main/docs/reports/timing.md",
+    "https://raw.githubusercontent.com/massun-onibakuchi/sml/main/docs/reports/timing.md",
+])
+def test_remote_compute_rejects_report_destinations(target: str) -> None:
+    text = f"[measurements]: {target}\n[contract](specs/model-training.md)\n"
+    assert [f.line for f in lint.scan_text("docs/remote-compute.md", text)] == [1]
 
 
 def test_other_markdown_is_not_prose_scope() -> None:
@@ -133,9 +139,6 @@ def test_code_flags_c_family_line_and_block_comments() -> None:
 
 
 def test_code_ignores_comment_markers_embedded_in_a_string_literal() -> None:
-    # Regression: the fixture content below is itself what earlier versions of this
-    # lint mistakenly flagged, because a naive "marker appears earlier on the line"
-    # check does not know the marker sits inside quotes, not a real comment.
     text = (
         'text = "# see docs/reports/2026-01-01-example.md for background"\n'
         'other = "x = 1  // docs/research/example.md"\n'
@@ -154,9 +157,6 @@ def test_research_report_and_artifacts_paths_are_excluded_from_scope() -> None:
     assert lint.in_scope("docs/reports/2026-01-01-example.md") is False
     assert lint.in_scope("artifacts/experiments/foo/scripts/protocol.py") is False
     assert lint.in_scope("scripts/example.py") is True
-
-
-# ---- diff selection (git-backed) -------------------------------------------
 
 
 def _git(cwd: Path, *args: str) -> None:

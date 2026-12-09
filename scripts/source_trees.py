@@ -1,8 +1,4 @@
-"""Tracked source files of a checkout at a git revision, for staging remote hosts.
-
-`git archive` leaves a submodule empty; the game submodule is added at the commit the
-revision pins, so a staged tree builds without GitHub access.
-"""
+"""`git archive` omits submodule contents; include the pinned game tree for offline builds."""
 from __future__ import annotations
 
 import io
@@ -26,9 +22,8 @@ def revision_files(
     *,
     keep: Callable[[str], bool] = lambda name: True,
 ) -> dict[str, SourceFile]:
-    """Tracked files of the checkout at `root` under `paths` (all, when empty) at `revision`
-    that `keep` accepts, plus every file of the game submodule at its pinned commit when
-    `paths` covers it."""
+    """Filter tracked files at `revision` by `paths` (empty means all) and `keep`. Include the
+    entire pinned game submodule if covered by `paths`."""
     def git(*args: str, cwd: Path = root) -> bytes:
         return subprocess.check_output(["git", *args], cwd=cwd)
 
